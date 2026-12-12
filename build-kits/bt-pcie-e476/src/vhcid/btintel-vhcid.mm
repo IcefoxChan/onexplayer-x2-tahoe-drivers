@@ -261,6 +261,7 @@ static void vhciInterestCallback(void *refCon, io_service_t service,
 
 - (instancetype)initWithVerbose:(BOOL)verbose;
 - (BOOL)connectKextAndBootIfNeeded:(NSString *)fwDir;
+- (void)fakeVendorCommandComplete:(uint16_t)opcode params:(const uint8_t *)params len:(size_t)plen;
 - (BOOL)startVhci;
 - (void)stopAll;
 - (BOOL)uploadBlob:(uint32_t)blobType path:(const std::string &)path;
@@ -317,7 +318,7 @@ static void kextAsyncRxCallback(void *refcon, IOReturn result, void **args, uint
 
     _strLang0   = { 4, kIOUSBDescriptorTypeString, 0x09, 0x04 };
     _strManuf   = makeUsbStringDescriptor("Intel Corp.");
-    _strProduct = makeUsbStringDescriptor("Intel Scorpius Peak PCIe Bluetooth");
+    _strProduct = makeUsbStringDescriptor("Bluetooth USB Host Controller");
     _strSerial  = makeUsbStringDescriptor("E476000E0001");
     return self;
 }
@@ -590,6 +591,10 @@ static void kextAsyncRxCallback(void *refcon, IOReturn result, void **args, uint
     qp.bytes.assign(raw, raw + pktData.length);
     qp.offset = 0;
 
+    if (_verbose) {
+        std::printf("[btintel-vhcid] RX type=%u len=%zu b0=0x%02x b1=0x%02x evtQ=%zu\n", pciePktType, qp.bytes.size(), qp.bytes.size()>0?qp.bytes[0]:0, qp.bytes.size()>1?qp.bytes[1]:0, _evtRxQueue.size());
+    }
+
     switch (pciePktType) {
     case BTINTEL_PCIE_HCI_EVT_PKT:
         if (_evtRxQueue.size() < 256)
@@ -609,6 +614,40 @@ static void kextAsyncRxCallback(void *refcon, IOReturn result, void **args, uint
     default:
         break;
     }
+}
+
+- (void)fakeVendorCommandComplete:(uint16_t)opcode params:(const uint8_t *)params len:(size_t)plen {
+    std::vector<uint8_t> evt = { 0x0E, 0x00, 0x01,
+                                 static_cast<uint8_t>(opcode & 0xFF),
+                                 static_cast<uint8_t>(opcode >> 8),
+                                 0x00 /* status: success */ };
+    if (opcode == 0xFC79) {
+        /* Broadcom Read Verbose Config Version Info: chip_id, target_id, build_base, build_num */
+        const uint8_t extra[] = { 0x3F /* chip_id -> BCM20702-class (USB) */, 0x00, 0x00, 0x00, 0x00, 0x00 };
+        evt.insert(evt.end(), extra, extra + sizeof(extra));
+    } else if (opcode == 0xFCFE) {
+        /* Apple/Broadcom "Read FW Info" (UHE-mode probe): infoType echo, then 0x02 = normal HCI mode (not UHE) */
+        if (params && plen > 0)
+            evt.insert(evt.end(), params, params + plen); /* echo infoType */
+        evt.push_back(0x02);
+        evt.push_back(0x02);
+        while (evt.size() < 6 + 32)
+            evt.push_back(0x00);
+    } else {
+        /* Generic: echo sub-opcode/params, then zero-pad so Broadcom parsers in
+         * bluetoothd (bcm_vsc.c) never underrun the return ByteStream. */
+        if (params && plen > 0)
+            evt.insert(evt.end(), params, params + plen);
+        while (evt.size() < 6 + 32)
+            evt.push_back(0x00);
+    }
+    evt[1] = static_cast<uint8_t>(evt.size() - 2);
+    if (_verbose)
+        std::printf("[btintel-vhcid] VSC 0x%04x p0=0x%02x plen=%zu -> synthesized Command Complete (len=%zu)\n", opcode, (params && plen) ? params[0] : 0, plen, evt.size());
+    NSData *d = [NSData dataWithBytes:evt.data() length:evt.size()];
+    dispatch_async(_vhciQueue, ^{
+        [self enqueueKextRxPacket:BTINTEL_PCIE_HCI_EVT_PKT data:d];
+    });
 }
 
 - (void)sendToKext:(uint32_t)pciePktType data:(const uint8_t *)bytes len:(size_t)len {
@@ -919,12 +958,14 @@ static void kextAsyncRxCallback(void *refcon, IOReturn result, void **args, uint
     _ep0InResponse.clear();
     _ep0InOffset    = 0;
 
-    if (_verbose && bmRT != 0x20) {
+    const bool isHciClassOut = (bmRT == 0x20 || bmRT == 0x21) && bReq == 0x00; /* BT spec uses 0x20 (device); macOS bluetoothd sends 0x21 (interface 0) */
+
+    if (_verbose && !isHciClassOut) {
         std::printf("[btintel-vhcid] EP0 SETUP bmRT=0x%02x bReq=0x%02x wVal=0x%04x wIdx=0x%04x wLen=%u\n",
                     bmRT, bReq, wValue, wIndex, wLength);
     }
 
-    if (bmRT == 0x20 && bReq == 0x00) {
+    if (isHciClassOut) {
         /* Bluetooth USB HCI Command Class Request (Host -> Controller, DATA OUT follows) */
         _ep0ClassHciOut = YES;
     } else if (bmRT == 0x80) {
@@ -1004,7 +1045,17 @@ static void kextAsyncRxCallback(void *refcon, IOReturn result, void **args, uint
                 std::printf("[btintel-vhcid] HCI CMD opcode=0x%04x plen=%u\n",
                             readLE16(buf), buf[2]);
             }
-            [self sendToKext:BTINTEL_PCIE_HCI_CMD_PKT data:buf len:sendLen];
+            const uint16_t opcode = readLE16(buf);
+            if ((opcode >> 10) == 0x3F) {
+                /* Vendor-specific (OGF 0x3F). macOS bluetoothd treats an "internal" USB
+                 * controller as Broadcom (BCM_4350C2) and issues Broadcom VSCs (e.g. 0xFC79
+                 * Read Verbose Config). Intel firmware rejects them (and some opcodes such as
+                 * 0xFC01 have different, destructive meanings on Intel), so never forward
+                 * bluetoothd VSCs to the Intel controller; synthesize Command Complete. */
+                [self fakeVendorCommandComplete:opcode params:buf + 3 len:(sendLen > 3 ? sendLen - 3 : 0)];
+            } else {
+                [self sendToKext:BTINTEL_PCIE_HCI_CMD_PKT data:buf len:sendLen];
+            }
         }
         [esm enqueueTransferCompletionForMessage:xfer
                                           status:IOUSBHostCIMessageStatusSuccess
@@ -1130,6 +1181,7 @@ static void kextAsyncRxCallback(void *refcon, IOReturn result, void **args, uint
 int main(int argc, const char *argv[]) {
     @autoreleasepool {
         NSString *fwDir = @"/Library/Application Support/IntelPCIeBT/firmware";
+        std::setvbuf(stdout, nullptr, _IOLBF, 0);
         BOOL verbose = NO;
 
         for (int i = 1; i < argc; ++i) {
