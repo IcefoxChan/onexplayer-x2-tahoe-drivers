@@ -1,0 +1,217 @@
+Subject: [PATCH 0068] NMXAccel: resample frames of HiDPI scaled modes onto the (rotated) panel
+
+Companion to NMXGPU patch 0117 (HiDPI scaled modes). With a scaled mode WindowServer composites frames of the mode's
+size (eg. 2880x1800 for "1440x900 HiDPI", 3840x2400 for "1920x1200 HiDPI", 1280x800 for the 1x low-res mode) while
+the panel keeps its native timing. NVDisplayPipe::iopCopyTail() used to refuse any source that was not exactly the
+scanout's (swapped) size; now:
+- the panel's logical size is q.width x q.height (q.height x q.width when NMX_SCANOUT_ROT_90/270); a source of any
+  other size between 320x200 and 4096x4096 is resampled while it is copied, with the same 270/90/180 rotation
+  mappings as 0066 (verified: at 1:1 nmxCopyScaled is bit-identical to nmxCopyRotated90/180/270 and the plain copy);
+- bilinear (fixed point, two channels per 32-bit op) by default, nearest with sysctl debug.nvaccel_iop_scale_filter=0;
+  written in 16x16 tiles so each write-combined destination row stays one 64-byte burst;
+- sysctl debug.nvaccel_iop_scale=0 refuses scaled frames again (old behaviour), debug.nvaccel_iop_scaled counts them;
+- a rotated or resampled frame is never re-copied raw as a VM-display front buffer (gNmxFront).
+Same-size frames (native 2560x1600, and "1280x800 HiDPI") take exactly the 0066 paths.
+
+Applies to: nullmoth/nvidia-macos-driver @ d96eaca + ericek + MeowXE3 nvidia-macos-driver patches + 0066 + 0067.
+diff --git a/kexts/NVRM/accel/nvrm-accel.cpp b/kexts/NVRM/accel/nvrm-accel.cpp
+index 985075d..56d4aa9 100644
+--- a/kexts/NVRM/accel/nvrm-accel.cpp
++++ b/kexts/NVRM/accel/nvrm-accel.cpp
+@@ -1002,6 +1002,10 @@ static SInt64 gCntIopCopyUs;       // MeowXE3: microseconds spent copying frames
+ static SInt64 gCntIopFlipUs;       // MeowXE3: microseconds spent in nmxScanoutFlip (total)
+ static int gIopFastCopy = 1;       // MeowXE3: 1 = memcpy rows (vectorised), 0 = the volatile word loop
+ static int gIopRotateOverride = -1;// MeowXE3: -1 = follow framebuffer flags, 0/90/180/270 = force rotation (deg; X2 = 270)
++static int gIopScale = 1;          // MeowXE3 HiDPI (0068): 1 = resample frames of a scaled mode onto the panel, 0 = refuse them
++static int gIopScaleFilter = 1;    // MeowXE3 HiDPI (0068): 1 = bilinear, 0 = nearest pixel (cheaper, blockier)
++static SInt64 gCntIopScaled;       // MeowXE3 HiDPI (0068): frames resampled onto the panel
++static SInt32 gIopScaleLogs;
+ static const OSSymbol *gSymScanBack = nullptr, *gSymScanFlip = nullptr;   // NMXGPU's panel flips
+ static SInt64 gCntIopOkHead[kNvMaxFB];
+ #define NVIOP_LOG_MAX 40
+@@ -1361,6 +1365,113 @@ static void nmxCopyRotated180(uint32_t *dst, unsigned dpr,
+     }
+ }
+ 
++/*
++ * MeowXE3 HiDPI (0068): resamples a frame of a scaled mode (src: SW x SH logical, stride spr uint32s) onto the panel
++ * buffer (dst: DW x DH physical, stride dpr uint32s), rotating it as nmxCopyRotated* do (rot 0/90/180/270). The panel's
++ * logical size is DW x DH, or DH x DW when rotated 90/270. Pixel centres are mapped (src = (dst + 0.5) * S / L - 0.5) in
++ * 1/256ths; bilinear blends the four neighbours two channels at a time (0x00FF00FF lanes), nearest takes one. Written
++ * in 16x16 tiles so every write-combined destination row is one contiguous 64-byte burst, like the rotated copies.
++ */
++struct NmxScaleTap { unsigned i0, i1, f; };
++struct NmxScaleAxis { unsigned long long step; unsigned S; };   // step = S/L in 16.16
++static inline NmxScaleAxis nmxScaleAxis(unsigned L, unsigned S)
++{
++    NmxScaleAxis a;
++    a.step = ((unsigned long long)S << 16) / L;
++    a.S = S;
++    return a;
++}
++static inline NmxScaleTap nmxScaleTap(unsigned l, const NmxScaleAxis &a, bool bilinear)
++{
++    NmxScaleTap t;
++    // centre of logical pixel l in source pixels, 1/256ths: (2l + 1) * step / 2^9 - 128
++    long long p = (long long)(((unsigned long long)(2u * l + 1u) * a.step) >> 9) - 128;
++    const long long maxp = (long long)(a.S - 1u) * 256;
++    if (!bilinear) p += 128;                                    // nearest: the source pixel holding the centre
++    if (p < 0) p = 0;
++    if (p > maxp) p = maxp;
++    t.i0 = (unsigned)(p >> 8);
++    t.f = bilinear ? (unsigned)(p & 255) : 0u;
++    t.i1 = (bilinear && t.i0 + 1u < a.S) ? t.i0 + 1u : t.i0;
++    return t;
++}
++static inline uint32_t nmxLerp(uint32_t a, uint32_t b, unsigned f)
++{
++    if (!f) return a;
++    const uint32_t g = 256u - f;
++    const uint32_t rb = (((a & 0x00FF00FFu) * g + (b & 0x00FF00FFu) * f) >> 8) & 0x00FF00FFu;
++    const uint32_t ag = (((a >> 8) & 0x00FF00FFu) * g + ((b >> 8) & 0x00FF00FFu) * f) & 0xFF00FF00u;
++    return rb | ag;
++}
++template <bool SWAP, bool BILINEAR>
++static void nmxCopyScaledT(uint32_t *dst, unsigned dpr, unsigned DW, unsigned DH,
++                           const uint32_t *src, unsigned spr, unsigned SW, unsigned SH, unsigned rot)
++{
++    const unsigned LW = SWAP ? DH : DW, LH = SWAP ? DW : DH;
++    const NmxScaleAxis ax = nmxScaleAxis(LW, SW), ay = nmxScaleAxis(LH, SH);
++    uint32_t tile[16][16];
++    NmxScaleTap colTap[16], rowTap[16];   // per destination column (dx) and row (dy) of the tile
++    for (unsigned dy0 = 0; dy0 < DH; dy0 += 16) {
++        const unsigned bh = (DH - dy0 < 16) ? (DH - dy0) : 16;
++        for (unsigned ty = 0; ty < bh; ty++) {
++            const unsigned dy = dy0 + ty;
++            // rot 0: ly = dy; 180: ly = LH-1-dy; 270: lx = LW-1-dy; 90: lx = dy
++            if (rot == 270u)      rowTap[ty] = nmxScaleTap((LW - 1u) - dy, ax, BILINEAR);
++            else if (rot == 90u)  rowTap[ty] = nmxScaleTap(dy, ax, BILINEAR);
++            else if (rot == 180u) rowTap[ty] = nmxScaleTap((LH - 1u) - dy, ay, BILINEAR);
++            else                  rowTap[ty] = nmxScaleTap(dy, ay, BILINEAR);
++        }
++        for (unsigned dx0 = 0; dx0 < DW; dx0 += 16) {
++            const unsigned bw = (DW - dx0 < 16) ? (DW - dx0) : 16;
++            for (unsigned tx = 0; tx < bw; tx++) {
++                const unsigned dx = dx0 + tx;
++                // rot 0: lx = dx; 180: lx = LW-1-dx; 270: ly = dx; 90: ly = LH-1-dx
++                if (rot == 270u)      colTap[tx] = nmxScaleTap(dx, ay, BILINEAR);
++                else if (rot == 90u)  colTap[tx] = nmxScaleTap((LH - 1u) - dx, ay, BILINEAR);
++                else if (rot == 180u) colTap[tx] = nmxScaleTap((LW - 1u) - dx, ax, BILINEAR);
++                else                  colTap[tx] = nmxScaleTap(dx, ax, BILINEAR);
++            }
++            for (unsigned ty = 0; ty < bh; ty++) {
++                uint32_t *out = tile[ty];
++                if (SWAP) {
++                    // rotated: the source column is fixed along a destination row, the source row follows dx
++                    const NmxScaleTap xt = rowTap[ty];
++                    for (unsigned tx = 0; tx < bw; tx++) {
++                        const NmxScaleTap &yt = colTap[tx];
++                        const uint32_t *r0 = src + (size_t)yt.i0 * spr;
++                        if (!BILINEAR) { out[tx] = r0[xt.i0]; continue; }
++                        const uint32_t *r1 = src + (size_t)yt.i1 * spr;
++                        out[tx] = nmxLerp(nmxLerp(r0[xt.i0], r0[xt.i1], xt.f), nmxLerp(r1[xt.i0], r1[xt.i1], xt.f), yt.f);
++                    }
++                } else {
++                    const NmxScaleTap yt = rowTap[ty];
++                    const uint32_t *r0 = src + (size_t)yt.i0 * spr;
++                    const uint32_t *r1 = src + (size_t)yt.i1 * spr;
++                    for (unsigned tx = 0; tx < bw; tx++) {
++                        const NmxScaleTap &xt = colTap[tx];
++                        if (!BILINEAR) { out[tx] = r0[xt.i0]; continue; }
++                        out[tx] = nmxLerp(nmxLerp(r0[xt.i0], r0[xt.i1], xt.f), nmxLerp(r1[xt.i0], r1[xt.i1], xt.f), yt.f);
++                    }
++                }
++            }
++            for (unsigned ty = 0; ty < bh; ty++)
++                memcpy(dst + (size_t)(dy0 + ty) * dpr + dx0, tile[ty], (size_t)bw * sizeof(uint32_t));
++        }
++    }
++}
++static void nmxCopyScaled(uint32_t *dst, unsigned dpr, unsigned DW, unsigned DH,
++                          const uint32_t *src, unsigned spr, unsigned SW, unsigned SH, unsigned rot, int filter)
++{
++    const bool swapped = (rot == 90u || rot == 270u);
++    if (swapped) {
++        if (filter) nmxCopyScaledT<true, true>(dst, dpr, DW, DH, src, spr, SW, SH, rot);
++        else        nmxCopyScaledT<true, false>(dst, dpr, DW, DH, src, spr, SW, SH, rot);
++    } else {
++        if (filter) nmxCopyScaledT<false, true>(dst, dpr, DW, DH, src, spr, SW, SH, rot);
++        else        nmxCopyScaledT<false, false>(dst, dpr, DW, DH, src, spr, SW, SH, rot);
++    }
++}
++
+ // Copies a frame (src, w x h, pitch) onto head's scan-out, or into the panel's back buffer and flips it on.
+ IOReturn NVDisplayPipe::iopCopyTail(IOService *fb, unsigned head, const volatile unsigned int *src, unsigned w, unsigned h,
+                                     unsigned pitch, bool fromRes)
+@@ -1376,12 +1487,16 @@ IOReturn NVDisplayPipe::iopCopyTail(IOService *fb, unsigned head, const volatile
+     if (ret != kIOReturnSuccess || !q.kva || q.pitch < 4 || !q.height) NVIOP_FAIL(kIOReturnNotReady, "framebuffer would not describe its scanout (0x%x kva %p pitch %u)", (unsigned)ret, q.kva, q.pitch);
+     const unsigned rot = nmxResolveRotation(q.flags);
+     const bool swapped = (rot == 90u || rot == 270u);
+-    if (swapped) {
+-        if (w != q.height || h != q.width)
+-            NVIOP_FAIL(kIOReturnBadArgument, "rotated(%u) source %ux%u does not match swapped scanout %ux%u",
+-                       rot, w, h, q.height, q.width);
+-    } else if (w != q.width || h != q.height) {
+-        NVIOP_FAIL(kIOReturnBadArgument, "source %ux%u is not the scanout's %ux%u", w, h, q.width, q.height);
++    // MeowXE3 HiDPI (0068): the panel's logical (upright) size; a frame of another size comes from a scaled mode
++    // (NMXGPU 0117: eg. 2880x1800 for "1440x900 HiDPI") and is resampled onto the native timing while it is copied
++    const unsigned lw = swapped ? q.height : q.width, lh = swapped ? q.width : q.height;
++    const bool scaled = (w != lw || h != lh);
++    if (scaled) {
++        if (!gIopScale)
++            NVIOP_FAIL(kIOReturnBadArgument, "source %ux%u is not the panel's %ux%u (rot %u) and scaling is off",
++                       w, h, lw, lh, rot);
++        if (w < 320 || h < 200 || w > 4096 || h > 4096 || (unsigned long long)w * 4 > pitch)
++            NVIOP_FAIL(kIOReturnBadArgument, "scaled source %ux%u pitch %u outside 320x200..4096x4096", w, h, pitch);
+     }
+ 
+     nvAccelIopHome(fb, head);
+@@ -1407,7 +1522,16 @@ IOReturn NVDisplayPipe::iopCopyTail(IOService *fb, unsigned head, const volatile
+     const unsigned spr = pitch / 4, dpr = q.pitch / 4;
+     volatile unsigned int *d = (volatile unsigned int *)q.kva;
+     const uint64_t tCopy = mach_absolute_time();
+-    if (rot == 90u) {
++    if (scaled) {
++        nmxCopyScaled((uint32_t *)d, dpr, q.width, q.height, (const uint32_t *)src, spr, w, h, rot, gIopScaleFilter);
++        const SInt64 ns = OSAddAtomic64(1, &gCntIopScaled);
++        if ((ns < 3 || ns == 600) && gIopScaleLogs < 8) {
++            OSIncrementAtomic(&gIopScaleLogs);
++            ALOG("iop: HiDPI frame #%lld: %ux%u resampled (%s) onto the %ux%u panel (rot %u) in %llu us", (long long)ns + 1,
++                 w, h, gIopScaleFilter ? "bilinear" : "nearest", q.width, q.height, rot,
++                 (unsigned long long)((mach_absolute_time() - tCopy) / 1000));
++        }
++    } else if (rot == 90u) {
+         nmxCopyRotated90((uint32_t *)d, dpr, (const uint32_t *)src, spr, w, h);
+     } else if (rot == 270u) {
+         nmxCopyRotated270((uint32_t *)d, dpr, (const uint32_t *)src, spr, w, h);
+@@ -1440,7 +1564,8 @@ IOReturn NVDisplayPipe::iopCopyTail(IOService *fb, unsigned head, const volatile
+     }
+     // the copy source of a VM display becomes its front buffer (a resource's memory can go away under us: not those)
+     if (gNmxVmDisplay && gNmxFrontLock) {
+-        if (fromRes) gNmxFront.src = nullptr;
++        // a rotated or resampled frame is not a plain copy of src: never re-copy it raw (0068)
++        if (fromRes || rot != 0u || scaled) gNmxFront.src = nullptr;
+         else { gNmxFront.pipe = this; gNmxFront.src = src; gNmxFront.w = w; gNmxFront.h = h; gNmxFront.pitch = pitch;
+                gNmxFront.dst = (volatile unsigned *)q.kva; gNmxFront.dpitch = q.pitch; }
+     }
+@@ -1555,6 +1680,11 @@ SYSCTL_INT(_debug, OID_AUTO, nvaccel_iop_fastcopy, CTLFLAG_RW | CTLFLAG_LOCKED,
+            "MeowXE3: 1 = copy frames with memcpy, 0 = the original volatile 32-bit loop");
+ SYSCTL_INT(_debug, OID_AUTO, nvaccel_iop_rotate, CTLFLAG_RW | CTLFLAG_LOCKED, &gIopRotateOverride, 0,
+            "MeowXE3: scanout copy rotation override (-1=framebuffer flags, 0/90/180/270 degrees; ONEXPLAYER X2=270)");
++SYSCTL_INT(_debug, OID_AUTO, nvaccel_iop_scale, CTLFLAG_RW | CTLFLAG_LOCKED, &gIopScale, 0,
++           "MeowXE3 HiDPI: 1 = resample frames of scaled (HiDPI) modes onto the panel, 0 = refuse them");
++SYSCTL_INT(_debug, OID_AUTO, nvaccel_iop_scale_filter, CTLFLAG_RW | CTLFLAG_LOCKED, &gIopScaleFilter, 0,
++           "MeowXE3 HiDPI: scaled-mode resampling, 1 = bilinear, 0 = nearest pixel");
++NVACCEL_CNT(nvaccel_iop_scaled,       gCntIopScaled,      "MeowXE3 HiDPI: frames of a scaled mode resampled onto the panel");
+ NVACCEL_CNT(nvaccel_iop_copy_skip,    gCntIopCopySkip,    "frames kept on the panel because the surface's newest pixels were not yet in system memory");
+ static int    gIopFlip = 0;
+ static SInt64 gCntIopFlip, gCntIopFlipHome, gCntIopFlipNo[8];
+@@ -1662,6 +1792,8 @@ static void nmxInstallVmSysctls(void)
+     sysctl_register_oid(&sysctl__debug_nvaccel_iop_src_res);    sysctl_register_oid(&sysctl__debug_nvaccel_iop_src_surf);
+     sysctl_register_oid(&sysctl__debug_nvaccel_iop_blank);      sysctl_register_oid(&sysctl__debug_nvaccel_iop_panel_flips);      sysctl_register_oid(&sysctl__debug_nvaccel_iop_copy_skip); sysctl_register_oid(&sysctl__debug_nvaccel_iop_copy_us); sysctl_register_oid(&sysctl__debug_nvaccel_iop_flip_us); sysctl_register_oid(&sysctl__debug_nvaccel_iop_fastcopy);
+     sysctl_register_oid(&sysctl__debug_nvaccel_iop_rotate);
++    sysctl_register_oid(&sysctl__debug_nvaccel_iop_scale);      sysctl_register_oid(&sysctl__debug_nvaccel_iop_scale_filter);
++    sysctl_register_oid(&sysctl__debug_nvaccel_iop_scaled);
+     sysctl_register_oid(&sysctl__debug_nvaccel_iop_flip);       sysctl_register_oid(&sysctl__debug_nvaccel_iop_flips);
+     sysctl_register_oid(&sysctl__debug_nvaccel_iop_flip_home);  sysctl_register_oid(&sysctl__debug_nvaccel_iop_flip_lock);
+     sysctl_register_oid(&sysctl__debug_nvaccel_iop_flip_novram); sysctl_register_oid(&sysctl__debug_nvaccel_iop_flip_stale);

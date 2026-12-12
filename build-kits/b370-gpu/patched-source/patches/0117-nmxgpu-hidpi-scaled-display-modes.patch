@@ -1,0 +1,360 @@
+Subject: [PATCH 0117] NMXGPU display: native HiDPI scaled modes (IOFBScalerInfo up/down sampling + detailed timings)
+
+ONEXPLAYER X2: the HSX0A23 override (DisplayVendorID-2278/DisplayProductID-a23) lists scale-resolutions
+(2560x1600 / 2880x1800 / 3360x2100 / 3840x2400 HiDPI, 1280x800 .. 1920x1200), but CoreDisplay installed none of
+them: IOFBScalerInfo only offered kIOScaleCanRotate (max 2560x2560) and NMXIntelGPUFB had no
+validateDetailedTiming/setDetailedTimings, so macOS saw exactly one mode (2560x1600 @ 120 Hz, 1x UI, no scaling).
+
+This patch (after 0116):
+1. IOFBScalerInfo: kIOScaleCanRotate | kIOScaleCanUpSamplePixels | kIOScaleCanDownSamplePixels, max 3840x3840
+   source pixels, so CoreDisplay's IOFBInstallScaledModes preflights the scale-resolutions entries.
+2. validateDetailedTiming(): accepts only the native timing itself (same active size, totals and pixel clock within
+   0.5%: the panel keeps its 2560x1600 @ 120 Hz scanout and the 270 deg Layer C rotation) with a scaled source size
+   of square pixels (native aspect within ~3%), 640x480 .. 3840 per side, at most 3840x2400 pixels, no insets and no
+   scaler rotation. The unscaled native timing is refused as before (no alias mode from matchFramebuffer).
+3. setDetailedTimings(): keeps up to 48 programmed modes (IDs 0x8000xxxx chosen by CoreDisplay); setDisplayMode(),
+   getCurrentDisplayMode(), getInformationForDisplayMode(), getPixelInformation() (bytesPerRow = 64-byte aligned
+   scaled width) and getTimingInfoForDisplayMode() (native timing + horizontalScaled/verticalScaled,
+   kIOScalingInfoValid) answer for them. getDisplayModes() still lists only mode 1 (reserved IDs are CoreDisplay's).
+   getStartupDisplayMode() is always mode 1.
+4. The four WindowServer VRAM slots are reserved for a 3840x2400 surface (falls back to the native size when that
+   much contiguous memory is not there at start).
+5. NVRAM meowxe3-no-scale=1 restores the exact single-mode behaviour of 0116.
+
+The scanout (nvScanoutInfo / nmxScanoutBack / getApertureRange) is unchanged: physical 1600x2560 + NMX_SCANOUT_ROT_270.
+Frames of a scaled mode (eg. 2880x1800 for "1440x900 HiDPI") are resampled + rotated by NMXAccel (patch 0068).
+"1280x800 HiDPI" draws 2560x1600 frames: no resampling at all.
+
+Applies to: gpu-port/xkpi after MeowXE3 0051..0113 + 0053 (ericek) + 0115 + 0116.
+diff --git a/gpu-port/xkpi/xnu/nmx_fb.cpp b/gpu-port/xkpi/xnu/nmx_fb.cpp
+index ee4ee42..8c16d66 100644
+--- a/gpu-port/xkpi/xnu/nmx_fb.cpp
++++ b/gpu-port/xkpi/xnu/nmx_fb.cpp
+@@ -57,6 +57,15 @@ enum { kFbNoConsole = 0x1, kFbNoVblank = 0x2, kFbNoPower = 0x4, kFbKeepBootFb =
+ #define NMX_SCANOUT_ROT_90    (1u << NMX_SCANOUT_ROT_SHIFT)  /* 90 deg CW image (panel mounted 90 CCW) */
+ #define NMX_SCANOUT_ROT_270   (2u << NMX_SCANOUT_ROT_SHIFT)  /* 270 deg CW / 90 CCW image (ONEXPLAYER X2 Left Rotation) */
+ #define NMX_SCANOUT_ROT_180   (3u << NMX_SCANOUT_ROT_SHIFT)  /* 180 deg inverted */
++/*
++ * HiDPI (patch 0117): CoreDisplay installs the scale-resolutions of the display override (DisplayVendorID-2278/
++ * DisplayProductID-a23) as detailed timings over the one native timing when IOFBScalerInfo offers up/down sampling.
++ * The panel keeps scanning out its native 2560x1600 (logical) @ 120 Hz timing; a scaled mode only changes the size of
++ * the frames WindowServer composites (eg. 2880x1800 for "1440x900 HiDPI"), which NMXAccel resamples while it copies
++ * (and rotates) them onto the panel (companion NMXAccel patch 0068). NVRAM meowxe3-no-scale=1 restores the single mode.
++ */
++static constexpr uint32_t kNmxScaleMaxW = 3840, kNmxScaleMaxH = 3840;      /* source pixels, either orientation */
++static constexpr uint64_t kNmxScaleMaxPixels = 3840ull * 2400ull;          /* 1920x1200 HiDPI */
+ struct NVRMVramRequest {
+     unsigned int version, flags;
+     unsigned long long size, actualSize, phys;
+@@ -248,6 +257,14 @@ class NMXGPUFB : public IOFramebuffer {
+     uint32_t fLogPitch = 0;                 /* logical XRGB8888 bytesPerRow */
+     uint32_t fRotFlags = 0;                 /* NMX_SCANOUT_ROT_* passed to NMXAccel */
+     uint64_t fFbTransform = 0;              /* Layer B: optional initial IOFBTransform (NVRAM meowxe3-fb-transform) */
++    /* HiDPI (0117): scaled modes CoreDisplay programs as detailed timings (setDetailedTimings) */
++    struct ScaledMode { IODisplayModeID id; uint32_t w, h; IODetailedTimingInformationV2 t; };
++    static constexpr unsigned kMaxScaledModes = 48;
++    bool fScaling = false;                  /* NVRAM meowxe3-no-scale=1 turns it off */
++    unsigned fScaledCount = 0;
++    ScaledMode fScaled[kMaxScaledModes];
++    IODisplayModeID fCurMode = 1;           /* 1 = the native mode, else a programmed detailed-timing mode */
++    ScaledMode fCur;                        /* copy of the programmed mode in use (survives a new timing list) */
+     IOService *fAccel = nullptr;            /* 0x200: the accelerator that armed this head (retained) */
+     volatile UInt32 fOpenedOnce = 0;
+     bool fFlipFailLogged = false;
+@@ -356,6 +373,11 @@ public:
+         int xform = nmx_xnu_nvram_int("meowxe3-fb-transform");
+         if (fRotateDeg == 0 && (xform == 3 || xform == 5 || xform == 6))
+             fFbTransform = (uint64_t)(xform & 0x7);
++        /* HiDPI (0117): scaled (HiDPI) modes are on unless NVRAM meowxe3-no-scale=1 */
++        fScaling = nmx_xnu_nvram_int("meowxe3-no-scale") != 1;
++        fCurMode = 1;
++        fScaledCount = 0;
++        bzero(&fCur, sizeof(fCur));
+         if (info.pclk_khz && info.htotal && info.vtotal) {
+             uint64_t mhz = (uint64_t)info.pclk_khz * 1000000ull / ((uint64_t)info.htotal * info.vtotal);   /* milli-Hz */
+             if (mhz >= 20000 && mhz <= 500000) {
+@@ -385,7 +407,17 @@ public:
+             unsigned long long physBytes = (unsigned long long)fInfo.pitch * fInfo.height;
+             unsigned long long logBytes = (unsigned long long)fLogPitch * fLogHeight;
+             unsigned long long slotBase = logBytes > physBytes ? logBytes : physBytes;
+-            nmxVramReserve((slotBase * 65 / 64 + PAGE_SIZE - 1) & ~(unsigned long long)(PAGE_SIZE - 1));
++            /* HiDPI (0117): WindowServer's display surfaces follow the scaled mode, up to 3840x2400 (or 2400x3840) */
++            unsigned long long slotWant = slotBase;
++            if (fScaling) {
++                unsigned long long l = (unsigned long long)((kNmxScaleMaxW * 4u + 63u) & ~63u) * (kNmxScaleMaxPixels / kNmxScaleMaxW);
++                unsigned long long p = (unsigned long long)(((uint32_t)(kNmxScaleMaxPixels / kNmxScaleMaxH) * 4u + 63u) & ~63u) * kNmxScaleMaxH;
++                unsigned long long sb = l > p ? l : p;
++                if (sb > slotWant) slotWant = sb;
++            }
++            nmxVramReserve((slotWant * 65 / 64 + PAGE_SIZE - 1) & ~(unsigned long long)(PAGE_SIZE - 1));
++            if (!gVramSlotBytes && slotWant != slotBase)    /* no contiguous run that large: the native-size slots */
++                nmxVramReserve((slotBase * 65 / 64 + PAGE_SIZE - 1) & ~(unsigned long long)(PAGE_SIZE - 1));
+             /* NVRMTiming: the record NMXAGDC's link-configuration answers (AGDC K5) read, as NMXVGAFB and NVRMFB
+                publish it: magic, pixel clock (Hz), h active/sync start/sync end/total, the same four vertically,
+                refresh (mHz), sync polarities */
+@@ -419,6 +451,14 @@ public:
+             uint32_t maxDim = fInfo.width > fInfo.height ? fInfo.width : fInfo.height;
+             si.maxHorizontalPixels = maxDim;
+             si.maxVerticalPixels = maxDim;
++            if (fScaling) {
++                /* HiDPI (0117): the scaled modes of scale-resolutions (CoreDisplay) need up and down sampling */
++                si.scalerFeatures |= kIOScaleCanUpSamplePixels | kIOScaleCanDownSamplePixels;
++                si.maxHorizontalPixels = kNmxScaleMaxW > maxDim ? kNmxScaleMaxW : maxDim;
++                si.maxVerticalPixels = kNmxScaleMaxH > maxDim ? kNmxScaleMaxH : maxDim;
++                FBLOG("HiDPI: scaled modes up to %ux%u pixels on the %ux%u timing (NVRAM meowxe3-no-scale=1 turns them off)",
++                      si.maxHorizontalPixels, si.maxVerticalPixels, fLogWidth, fLogHeight);
++            }
+             if (OSData *sd = OSData::withBytes(&si, sizeof(si))) { setProperty(kIOFBScalerInfoKey, sd); sd->release(); }
+             if (fFbTransform)
+                 setProperty("IOFBTransform", fFbTransform, 64);
+@@ -578,22 +618,147 @@ public:
+     IODeviceMemory *getVRAMRange() override { nmx_trace("publish: cb getVRAMRange", 0); return IODeviceMemory::withRange(fInfo.phys, fInfo.size); }
+     const char *getPixelFormats() override { return IO32BitDirectPixels "\0"; }
+     IOItemCount getDisplayModeCount() override { return 1; }
++    /* the driver's own mode only: CoreDisplay keeps its programmed (scaled) modes itself, IDs 0x8000xxxx (0117) */
+     IOReturn getDisplayModes(IODisplayModeID *modes) override { modes[0] = 1; return kIOReturnSuccess; }
++
++    /* the native timing as presented to macOS (Layer C: landscape when the panel is rotated 90/270) */
++    bool nativeTiming(IODetailedTimingInformationV2 &d) const {
++        bzero(&d, sizeof(d));
++        const nmx_fb_info &t = fInfo;
++        if (!t.pclk_khz || t.htotal <= t.width || t.vtotal <= t.height) return false;
++        d.pixelClock = d.minPixelClock = d.maxPixelClock = (uint64_t)t.pclk_khz * 1000;
++        if (fRotateDeg == 90 || fRotateDeg == 270) {
++            /* Layer C: present a pure native landscape timing so macOS never double-rotates */
++            d.horizontalActive = t.height;
++            d.horizontalBlanking = t.vtotal - t.height;
++            d.horizontalSyncOffset = t.vsync_start > t.height ? t.vsync_start - t.height : 0;
++            d.horizontalSyncPulseWidth = t.vsync_end > t.vsync_start ? t.vsync_end - t.vsync_start : 0;
++            d.verticalActive = t.width;
++            d.verticalBlanking = t.htotal - t.width;
++            d.verticalSyncOffset = t.hsync_start > t.width ? t.hsync_start - t.width : 0;
++            d.verticalSyncPulseWidth = t.hsync_end > t.hsync_start ? t.hsync_end - t.hsync_start : 0;
++        } else {
++            d.horizontalActive = t.width;
++            d.horizontalBlanking = t.htotal - t.width;
++            d.horizontalSyncOffset = t.hsync_start > t.width ? t.hsync_start - t.width : 0;
++            d.horizontalSyncPulseWidth = t.hsync_end > t.hsync_start ? t.hsync_end - t.hsync_start : 0;
++            d.verticalActive = t.height;
++            d.verticalBlanking = t.vtotal - t.height;
++            d.verticalSyncOffset = t.vsync_start > t.height ? t.vsync_start - t.height : 0;
++            d.verticalSyncPulseWidth = t.vsync_end > t.vsync_start ? t.vsync_end - t.vsync_start : 0;
++        }
++        d.horizontalSyncConfig = kIOSyncPositivePolarity;
++        d.verticalSyncConfig = kIOSyncPositivePolarity;
++        return true;
++    }
++    /*
++     * HiDPI (0117): a detailed timing this framebuffer can show is the native timing itself (same active size, totals
++     * and pixel clock, so the panel stays at 2560x1600 @ 120 Hz) with an optional scaled source size: square pixels
++     * (the native aspect within ~3%), 640x480 .. 3840 on a side, at most 3840x2400 pixels, no insets, no scaler
++     * rotation (Layer B rotates in WindowServer; Layer C in NMXAccel). *w x *h is the frame size WindowServer draws.
++     */
++    bool scaledSize(const IODetailedTimingInformationV2 &t, uint32_t *w, uint32_t *h, bool allowNative) const {
++        if (!fScaling) return false;
++        IODetailedTimingInformationV2 n;
++        if (!nativeTiming(n)) return false;
++        if (t.horizontalActive != n.horizontalActive || t.verticalActive != n.verticalActive) return false;
++        if (t.horizontalActive + t.horizontalBlanking != n.horizontalActive + n.horizontalBlanking ||
++            t.verticalActive + t.verticalBlanking != n.verticalActive + n.verticalBlanking) return false;
++        const uint64_t pc = t.pixelClock, npc = n.pixelClock;
++        if (pc + npc / 200 < npc || pc > npc + npc / 200) return false;          /* same refresh, within 0.5% */
++        if (t.scalerFlags || t.horizontalScaledInset || t.verticalScaledInset) return false;
++        const uint32_t sw = t.horizontalScaled ? t.horizontalScaled : t.horizontalActive;
++        const uint32_t sh = t.verticalScaled ? t.verticalScaled : t.verticalActive;
++        if (!allowNative && sw == n.horizontalActive && sh == n.verticalActive) return false;
++        if (sw < 640 || sh < 480 || sw > kNmxScaleMaxW || sh > kNmxScaleMaxH) return false;
++        if ((uint64_t)sw * sh > kNmxScaleMaxPixels) return false;
++        const uint64_t a = (uint64_t)sw * n.verticalActive, b = (uint64_t)sh * n.horizontalActive;
++        if ((a > b ? a - b : b - a) * 32 > a) return false;                      /* no letterbox / stretch */
++        if (w) *w = sw;
++        if (h) *h = sh;
++        return true;
++    }
++    static uint32_t scaledPitch(uint32_t w) { return (w * 4u + 63u) & ~63u; }
++    /* mode 1 = native; otherwise the programmed mode in use or one of the programmed list */
++    bool modeGeometry(IODisplayModeID mode, uint32_t *w, uint32_t *h, uint32_t *pitch,
++                      IODetailedTimingInformationV2 *t) const {
++        if (mode == 1) {
++            *w = fLogWidth; *h = fLogHeight;
++            if (pitch) *pitch = fLogPitch;
++            if (t) nativeTiming(*t);
++            return true;
++        }
++        const ScaledMode *m = nullptr;
++        if (mode == fCurMode) m = &fCur;
++        for (unsigned i = 0; !m && i < fScaledCount && i < kMaxScaledModes; i++)
++            if (fScaled[i].id == mode) m = &fScaled[i];
++        if (!m || !m->w || !m->h) return false;
++        *w = m->w; *h = m->h;
++        if (pitch) *pitch = (m->w == fLogWidth && m->h == fLogHeight) ? fLogPitch : scaledPitch(m->w);
++        if (t) *t = m->t;
++        return true;
++    }
++    IOReturn validateDetailedTiming(void *desc, IOByteCount size) override {
++        if (!desc) return kIOReturnBadArgument;
++        IODetailedTimingInformationV2 *t;
++        IODisplayModeInformation *info = nullptr;
++        if (size == sizeof(IOFBDisplayModeDescription)) {
++            IOFBDisplayModeDescription *d = (IOFBDisplayModeDescription *)desc;
++            t = &d->timingInfo.detailedInfo.v2;
++            info = &d->info;
++        } else if (size == sizeof(IODetailedTimingInformationV2)) {
++            t = (IODetailedTimingInformationV2 *)desc;
++        } else {
++            return kIOReturnUnsupported;
++        }
++        uint32_t w = 0, h = 0;
++        /* the native timing itself stays mode 1 (no alias mode from matchFramebuffer, as before 0117) */
++        if (!scaledSize(*t, &w, &h, false)) return kIOReturnUnsupportedMode;
++        if (info) {
++            info->nominalWidth = w;
++            info->nominalHeight = h;
++            info->refreshRate = fRefresh16;
++            info->maxDepthIndex = 0;
++        }
++        return kIOReturnSuccess;
++    }
++    IOReturn setDetailedTimings(OSArray *array) override {
++        unsigned n = 0;
++        const unsigned minLen = (unsigned)__builtin_offsetof(IODetailedTimingInformationV2, horizontalBorderLeft);
++        for (unsigned i = 0; array && i < array->getCount() && n < kMaxScaledModes; i++) {
++            OSData *d = OSDynamicCast(OSData, array->getObject(i));
++            if (!d || d->getLength() < minLen) continue;
++            ScaledMode m;
++            bzero(&m, sizeof(m));
++            memcpy(&m.t, d->getBytesNoCopy(), d->getLength() < sizeof(m.t) ? d->getLength() : sizeof(m.t));
++            m.id = (IODisplayModeID)m.t.__reservedA[0];          /* detailedTimingModeID (IOGraphicsTypesPrivate.h) */
++            if (m.id == 0 || m.id == 1 || !scaledSize(m.t, &m.w, &m.h, true)) continue;
++            fScaled[n++] = m;
++        }
++        fScaledCount = n;
++        if (array) setProperty(kIOFBDetailedTimingsKey, array);
++        else removeProperty(kIOFBDetailedTimingsKey);
++        FBLOG("HiDPI: %u of %u programmed timings usable", n, array ? array->getCount() : 0u);
++        return kIOReturnSuccess;
++    }
+     IOReturn getInformationForDisplayMode(IODisplayModeID mode, IODisplayModeInformation *info) override {
+-        if (mode != 1 || !info) return kIOReturnBadArgument;
++        uint32_t w = 0, h = 0;
++        if (!info || !modeGeometry(mode, &w, &h, nullptr, nullptr)) return kIOReturnBadArgument;
+         bzero(info, sizeof(*info));
+-        info->nominalWidth = fLogWidth;
+-        info->nominalHeight = fLogHeight;
++        info->nominalWidth = w;
++        info->nominalHeight = h;
+         info->refreshRate = fRefresh16;
+-        info->flags = kDisplayModeValidFlag | kDisplayModeSafeFlag | kDisplayModeDefaultFlag;
++        info->flags = kDisplayModeValidFlag | kDisplayModeSafeFlag | (mode == 1 ? kDisplayModeDefaultFlag : 0);
+         return kIOReturnSuccess;
+     }
+     UInt64 getPixelFormatsForDisplayMode(IODisplayModeID, IOIndex) override { return 0; }
+     IOReturn getPixelInformation(IODisplayModeID mode, IOIndex depth, IOPixelAperture aperture,
+                                  IOPixelInformation *pi) override {
+-        if (mode != 1 || depth != 0 || aperture != kIOFBSystemAperture || !pi) return kIOReturnUnsupportedMode;
++        uint32_t w = 0, h = 0, pitch = 0;
++        if (depth != 0 || aperture != kIOFBSystemAperture || !pi) return kIOReturnUnsupportedMode;
++        if (!modeGeometry(mode, &w, &h, &pitch, nullptr)) return kIOReturnUnsupportedMode;
+         bzero(pi, sizeof(*pi));
+-        pi->bytesPerRow = fLogPitch;
++        pi->bytesPerRow = pitch;
+         pi->bitsPerPixel = 32;
+         pi->pixelType = kIORGBDirectPixels;
+         pi->componentCount = 3;
+@@ -602,51 +767,53 @@ public:
+         pi->componentMasks[1] = 0x0000FF00;
+         pi->componentMasks[2] = 0x000000FF;
+         strlcpy(pi->pixelFormat, IO32BitDirectPixels, sizeof(pi->pixelFormat));
+-        pi->activeWidth = fLogWidth;
+-        pi->activeHeight = fLogHeight;
++        pi->activeWidth = w;
++        pi->activeHeight = h;
+         return kIOReturnSuccess;
+     }
+     IOReturn getCurrentDisplayMode(IODisplayModeID *mode, IOIndex *depth) override {
+-        *mode = 1; *depth = 0; return kIOReturnSuccess;
++        *mode = fCurMode; *depth = 0; return kIOReturnSuccess;
+     }
+-    IOReturn getStartupDisplayMode(IODisplayModeID *mode, IOIndex *depth) override { return getCurrentDisplayMode(mode, depth); }
++    /* programmed mode IDs do not survive a restart: the startup mode is always the native one */
++    IOReturn getStartupDisplayMode(IODisplayModeID *mode, IOIndex *depth) override { *mode = 1; *depth = 0; return kIOReturnSuccess; }
+     /* without a timing, WindowServer shows the display at 0.00 Hz (seen with NMIntelFB) */
+     IOReturn getTimingInfoForDisplayMode(IODisplayModeID mode, IOTimingInformation *info) override {
+-        if (mode != 1 || !info) return kIOReturnUnsupportedMode;
++        if (!info) return kIOReturnUnsupportedMode;
++        if (mode != 1) {
++            /* HiDPI (0117): a programmed mode is the native timing plus its scaled source size */
++            IODetailedTimingInformationV2 t;
++            uint32_t w = 0, h = 0;
++            if (!modeGeometry(mode, &w, &h, nullptr, &t)) return kIOReturnUnsupportedMode;
++            bzero(info, sizeof(*info));
++            info->appleTimingID = kIOTimingIDInvalid;
++            info->detailedInfo.v2 = t;
++            info->flags = kIODetailedTimingValid | kIOScalingInfoValid;
++            return kIOReturnSuccess;
++        }
+         bzero(info, sizeof(*info));
+         info->appleTimingID = kIOTimingIDInvalid;
+-        const nmx_fb_info &t = fInfo;
+-        if (!t.pclk_khz || t.htotal <= t.width || t.vtotal <= t.height) return kIOReturnSuccess;
+-        IODetailedTimingInformationV2 &d = info->detailedInfo.v2;
+-        d.pixelClock = d.minPixelClock = d.maxPixelClock = (uint64_t)t.pclk_khz * 1000;
+-        if (fRotateDeg == 90 || fRotateDeg == 270) {
+-            /* Layer C: present a pure native landscape timing so macOS never double-rotates */
+-            d.horizontalActive = t.height;
+-            d.horizontalBlanking = t.vtotal - t.height;
+-            d.horizontalSyncOffset = t.vsync_start > t.height ? t.vsync_start - t.height : 0;
+-            d.horizontalSyncPulseWidth = t.vsync_end > t.vsync_start ? t.vsync_end - t.vsync_start : 0;
+-            d.verticalActive = t.width;
+-            d.verticalBlanking = t.htotal - t.width;
+-            d.verticalSyncOffset = t.hsync_start > t.width ? t.hsync_start - t.width : 0;
+-            d.verticalSyncPulseWidth = t.hsync_end > t.hsync_start ? t.hsync_end - t.hsync_start : 0;
+-        } else {
+-            d.horizontalActive = t.width;
+-            d.horizontalBlanking = t.htotal - t.width;
+-            d.horizontalSyncOffset = t.hsync_start > t.width ? t.hsync_start - t.width : 0;
+-            d.horizontalSyncPulseWidth = t.hsync_end > t.hsync_start ? t.hsync_end - t.hsync_start : 0;
+-            d.verticalActive = t.height;
+-            d.verticalBlanking = t.vtotal - t.height;
+-            d.verticalSyncOffset = t.vsync_start > t.height ? t.vsync_start - t.height : 0;
+-            d.verticalSyncPulseWidth = t.vsync_end > t.vsync_start ? t.vsync_end - t.vsync_start : 0;
+-        }
+-        d.horizontalSyncConfig = kIOSyncPositivePolarity;
+-        d.verticalSyncConfig = kIOSyncPositivePolarity;
++        if (!nativeTiming(info->detailedInfo.v2)) return kIOReturnSuccess;
+         info->flags = kIODetailedTimingValid;
+         return kIOReturnSuccess;
+     }
+     IOReturn setDisplayMode(IODisplayModeID mode, IOIndex depth) override {
+         nmx_trace("publish: cb setDisplayMode", (long)mode);
+-        return (mode == 1 && depth == 0) ? kIOReturnSuccess : kIOReturnUnsupported;
++        if (depth != 0) return kIOReturnUnsupported;
++        if (mode == 1) {
++            if (fCurMode != 1) FBLOG("HiDPI: native mode %ux%u", fLogWidth, fLogHeight);
++            fCurMode = 1;
++            return kIOReturnSuccess;
++        }
++        if (mode == fCurMode) return kIOReturnSuccess;
++        for (unsigned i = 0; i < fScaledCount && i < kMaxScaledModes; i++) {
++            if (fScaled[i].id != mode) continue;
++            fCur = fScaled[i];
++            fCurMode = mode;
++            FBLOG("HiDPI: mode 0x%x: %ux%u frames scaled onto the %ux%u timing (physical %ux%u, rot %u deg)",
++                  (unsigned)mode, fCur.w, fCur.h, fLogWidth, fLogHeight, fInfo.width, fInfo.height, fRotateDeg);
++            return kIOReturnSuccess;
++        }
++        return kIOReturnUnsupported;
+     }
+     IOItemCount getConnectionCount() override { return 1; }
+     IOReturn registerForInterruptType(IOSelect type, IOFBInterruptProc proc, OSObject *target, void *ref,
+@@ -699,8 +866,8 @@ public:
+             return IOFramebuffer::setAttributeForConnection(idx, attribute, value);
+         }
+     }
+-    IOReturn connectFlags(IOIndex, IODisplayModeID, IOOptionBits *flags) override {
+-        if (flags) *flags = kDisplayModeValidFlag | kDisplayModeSafeFlag | kDisplayModeDefaultFlag;
++    IOReturn connectFlags(IOIndex, IODisplayModeID mode, IOOptionBits *flags) override {
++        if (flags) *flags = kDisplayModeValidFlag | kDisplayModeSafeFlag | (mode == 1 ? kDisplayModeDefaultFlag : 0);
+         return kIOReturnSuccess;
+     }
+     IOReturn getAttribute(IOSelect attribute, uintptr_t *value) override {

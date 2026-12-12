@@ -1,4 +1,4 @@
-name: Build Patched MeowXE3 (ONEXPLAYER X2 Arc B370 + 270° Landscape)
+name: Build Patched MeowXE3 (ONEXPLAYER X2 Arc B370 + 270° Landscape + HiDPI)
 
 on:
   push:
@@ -11,7 +11,7 @@ on:
       version:
         description: "Release version tag (bump on every rebuild so kmutil updates AuxKC)"
         required: true
-        default: "1.0.14"
+        default: "1.0.15"
       meowxe3_ref:
         description: "cuadra8998/MeowXE3 branch or commit"
         required: true
@@ -109,7 +109,7 @@ jobs:
           fetch_repo "$ROOT/src/ogkm610" https://github.com/NVIDIA/open-gpu-kernel-modules "$OGKM_TAG" src
           fetch_repo "$ROOT/src/mesa" https://gitlab.freedesktop.org/mesa/mesa.git "$MESA_SHA" include
 
-      - name: Apply all 6 verified ONEXPLAYER X2 B370 + 270° patches (strict zero-reject check)
+      - name: Apply all 8 verified ONEXPLAYER X2 B370 + 270° + HiDPI patches (strict zero-reject check)
         run: |
           set -euo pipefail
           ROOT="$NULLMOTH_BUILD_ROOT"
@@ -124,18 +124,20 @@ jobs:
           for p in \
             "$PDIR/0053-ericek-linux-idr-preload-deadlock.patch" \
             "$PDIR/0115-nmxgpu-ptl-b370-guc-srcu-bootfb.patch" \
-            "$PDIR/0116-nmxgpu-edid-and-portrait-rotation.patch"; do
+            "$PDIR/0116-nmxgpu-edid-and-portrait-rotation.patch" \
+            "$PDIR/0117-nmxgpu-hidpi-scaled-display-modes.patch"; do
             git -C "$XKPI" apply --check --whitespace=nowarn -p3 "$p"
             git -C "$XKPI" apply         --whitespace=nowarn -p3 "$p"
           done
 
           for p in \
             "$PDIR/0066-nmxaccel-tiled-scanout-rotation.patch" \
-            "$PDIR/0067-nvmtl-32b-bpr-standin-alignment.patch"; do
+            "$PDIR/0067-nvmtl-32b-bpr-standin-alignment.patch" \
+            "$PDIR/0068-nmxaccel-hidpi-scaled-scanout.patch"; do
             git -C "$NVMD" apply --check --whitespace=nowarn -p1 "$p"
             git -C "$NVMD" apply         --whitespace=nowarn -p1 "$p"
           done
-          echo "All 6 B370 + 270° patches applied with ZERO rejects!"
+          echo "All 8 B370 + 270° + HiDPI patches applied with ZERO rejects!"
 
       - name: Build NMXGPU.kext (Linux 6.14 xe + PTL Display 30.00 + EDID + 270° FB)
         run: |
@@ -177,7 +179,7 @@ jobs:
           set -euo pipefail
           ROOT="$NULLMOTH_BUILD_ROOT"
           MEOW="$ROOT/repos/MeowXE3"
-          V="${{ inputs.version || '1.0.14' }}"
+          V="${{ inputs.version || '1.0.15' }}"
 
           curl -fsSL -L "$BASE_ZIP_URL" -o "$ROOT/MeowXE3-1.0.13.zip"
           mkdir -p "$ROOT/stage/base" "$ROOT/MeowXE3"
@@ -221,11 +223,11 @@ jobs:
           file "$ROOT/MeowXE3/MeowXE3.kext/Contents/PlugIns/MeowXE3AGDC.kext/Contents/MacOS/MeowXE3AGDC" | grep -q "x86_64"
           file "$ROOT/MeowXE3/GPUBundles/NVMTLDriver.bundle/Contents/MacOS/NVMTLDriver" | grep -q "x86_64"
 
-          for sym in "meowxe3-rotate" "captured panel EDID" "Intel Arc B370" "meowxe3-allow-psr-fbc-dc" "dropping %u KiB GOP stolen FB" "meowxe3-gpu-minfreq"; do
+          for sym in "meowxe3-rotate" "captured panel EDID" "Intel Arc B370" "meowxe3-allow-psr-fbc-dc" "dropping %u KiB GOP stolen FB" "meowxe3-gpu-minfreq" "meowxe3-no-scale" "HiDPI: scaled modes up to"; do
             grep -a -q "$sym" "$ROOT/MeowXE3/MeowXE3.kext/Contents/MacOS/MeowXE3" \
               || { echo "MISSING STRING in MeowXE3: $sym"; exit 1; }
           done
-          for sym in "nvaccel_iop_rotate" "nmxfb_panel_ordered"; do
+          for sym in "nvaccel_iop_rotate" "nmxfb_panel_ordered" "nvaccel_iop_scale_filter" "HiDPI frame"; do
             grep -a -q "$sym" "$ROOT/MeowXE3/MeowXE3.kext/Contents/PlugIns/MeowXE3Accel.kext/Contents/MacOS/MeowXE3Accel" \
               || { echo "MISSING STRING in MeowXE3Accel: $sym"; exit 1; }
           done
@@ -250,6 +252,6 @@ jobs:
       - name: Upload Patched B370 Release Artifact
         uses: actions/upload-artifact@v4
         with:
-          name: MeowXE3-${{ inputs.version || '1.0.14' }}-ONEXPLAYER-X2-Tahoe
+          name: MeowXE3-${{ inputs.version || '1.0.15' }}-ONEXPLAYER-X2-Tahoe
           path: ${{ env.NULLMOTH_BUILD_ROOT }}/artifacts/*
           retention-days: 30
