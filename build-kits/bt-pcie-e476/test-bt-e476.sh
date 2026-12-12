@@ -150,6 +150,13 @@ run_b2() {
 }
 
 run_b3() {
+    if launchctl print system/com.oxpx2.btintel-vhcid >/dev/null 2>&1; then
+        echo ">>> LaunchDaemon com.oxpx2.btintel-vhcid is already loaded and owns btintel-vhcid; not starting a second copy."
+        launchctl print system/com.oxpx2.btintel-vhcid | grep -E 'state|pid|last exit' | head -4 || true
+        system_profiler SPBluetoothDataType 2>/dev/null | sed -n 1,8p
+        echo ">>> To test a different binary: sudo launchctl bootout system/com.oxpx2.btintel-vhcid  (then re-run b3)"
+        return 0
+    fi
     echo "============================================================"
     echo " Stage B3: IOUSBHostControllerInterface VHCI -> bluetoothd"
     echo "============================================================"

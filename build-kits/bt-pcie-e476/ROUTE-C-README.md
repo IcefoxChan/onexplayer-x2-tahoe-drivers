@@ -5,6 +5,8 @@
 > **Silicon**: Intel Scorpius Peak A0 (`CNVi = 0x00A0`, `hw_variant = 0x1F`) + Filmore Peak 2 C0 / BE201 (`CNVr = 0x0291`)  
 > **Bus**: **PCIe DMA / MSI-X** (NOT USB — zero `8087:*` USB Bluetooth exists on XHCI/TXHC)
 
+> **Status (2026-12-12/13, verified on the real ONEXPLAYER X2 / macOS 26.7.3):** Stages B1-B3 work end to end and the stack is installed boot-persistently (section 6). `system_profiler SPBluetoothDataType` reports `State: On`, address `9C:97:1B:9B:82:63`, and BLE scanning receives events. Not yet exercised: pairing / A2DP / SCO soak tests, sleep/wake, and a cold-boot proof of the firmware upload from the permanent firmware directory (the controller was already operational when the LaunchDaemon was first started, so that path was only exercised from a temporary directory).
+
 ---
 
 ## 1. Package Contents
@@ -15,6 +17,7 @@ bt-pcie-e476/
 ├── Makefile                                   # Builds kext + btintel-ctl + btintel-vhcid
 ├── build-local-macos.sh                       # One-command local macOS Tahoe build + verify
 ├── test-bt-e476.sh                            # Safe non-boot-looping runtime B1/B2/B3 tester
+├── install-persistent.sh                      # Boot-persistent userspace install (firmware + daemon + LaunchDaemon)
 ├── .github/workflows/
 │   └── build-tahoe-bt-e476.yml                # GitHub Actions macos-15 CI build + artifact bundle
 ├── firmware/                                  # REAL upstream linux-firmware blobs (git.kernel.org)
@@ -38,7 +41,7 @@ bt-pcie-e476/
     └── vhcid/
         ├── btintel-vhcid.mm                   # Stage B3 ObjC++ IOUSBHostControllerInterface VHCI daemon
         ├── entitlements.plist                 # com.apple.developer.usb.host-controller-interface
-        └── com.oxpx2.btintel-vhcid.plist      # LaunchDaemon plist (for post-B3 permanent install)
+        └── com.oxpx2.btintel-vhcid.plist      # LaunchDaemon plist (installed by install-persistent.sh)
 ```
 
 ---
@@ -133,3 +136,30 @@ sudo ./test-bt-e476.sh b3
 ```bash
 sudo ./test-bt-e476.sh unload
 ```
+
+---
+
+## 6. Persistent Install (boot-time) — as deployed on ONEXPLAYER X2
+
+Design decision: **no OpenCore injection and no `/Library/Extensions` copy for the BT kext.** `IntelPCIeBluetoothTransport.kext` was loaded through the normal approved auxiliary kernel collection flow (`test-bt-e476.sh b1`), so it is already embedded in `/Library/KernelCollections/AuxiliaryKernelExtensions.kc` (alongside `MeowXE3`), which is loaded and matched against `8086:E476` on every boot. Adding a second copy via `OC/Kexts` would register the same bundle identifier twice (BootKC + AuxKC), and touching `/Library/Extensions` would make `kernelmanagerd` schedule an AuxKC rebuild/approval cycle that can disturb the already-approved `MeowXE3`. The OpenCore EFI is unchanged by this work (`BlueToolFixup 2.7.2` was already injected there).
+
+Run once (idempotent, does not reboot):
+
+~~~bash
+sudo ./install-persistent.sh --bootstrap     # omit --bootstrap to only install; the daemon then starts at next boot
+~~~
+
+Resulting layout:
+
+| What | Path |
+|---|---|
+| Firmware (default of `--firmware-dir`) | `/Library/Application Support/IntelPCIeBT/firmware/ibt-00a0-0291-{iml.sfi,pci.sfi,pci.ddc}` + `SHA256SUMS.txt` |
+| Reference copy of the kext (not scanned by the kernel manager) | `/Library/Application Support/IntelPCIeBT/kext/IntelPCIeBluetoothTransport.kext` |
+| VHCI daemon (ad-hoc signed, entitlement `com.apple.developer.usb.host-controller-interface`) | `/usr/local/libexec/btintel-vhcid` |
+| CLI | `/usr/local/bin/btintel-ctl` |
+| LaunchDaemon (`root:wheel`, `0644`, `RunAtLoad` + `KeepAlive`, `ThrottleInterval 10`) | `/Library/LaunchDaemons/com.oxpx2.btintel-vhcid.plist` |
+| Log (no `--verbose`) | `/var/log/btintel-vhcid.log` |
+
+Check: `launchctl print system/com.oxpx2.btintel-vhcid` (state = running) and `system_profiler SPBluetoothDataType` (`State: On`). Once the LaunchDaemon is loaded, `test-bt-e476.sh b3` detects it and does not start a second daemon.
+
+Known caveat: the AuxKC entry for this kext was created from a build directory under `/private/tmp`. The cached binary is what boots, so reboots are fine; but if the AuxKC is ever rebuilt (for example by installing another kext), reload the kext once from the reference copy with `sudo kmutil load -p "/Library/Application Support/IntelPCIeBT/kext/IntelPCIeBluetoothTransport.kext"` so its source path is permanent.
