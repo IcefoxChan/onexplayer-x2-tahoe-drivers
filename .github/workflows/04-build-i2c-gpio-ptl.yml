@@ -60,7 +60,7 @@ jobs:
           cd "$VI2C"
           git clone --depth 1 https://github.com/acidanthera/MacKernelSDK.git
           set +u  # ocbuild/VoodooInput bootstrap scripts reference unset vars
-          src=$(/usr/bin/curl -Lfs https://raw.githubusercontent.com/acidanthera/ocbuild/master/ci-bootstrap.sh) && eval "$src" || exit 1
+          # ocbuild ci-bootstrap pins Xcode 26.6 (not on macos-15); use runner default Xcode + MacKernelSDK clone instead
           src=$(/usr/bin/curl -Lfs https://raw.githubusercontent.com/acidanthera/VoodooInput/master/VoodooInput/Scripts/bootstrap.sh) && eval "$src" && mv VoodooInput Dependencies
 
       - name: Build Release VoodooI2C
