@@ -1,0 +1,140 @@
+diff --git a/VoodooInput.xcodeproj/project.pbxproj b/VoodooInput.xcodeproj/project.pbxproj
+index 185a06e..446fd26 100644
+--- a/VoodooInput.xcodeproj/project.pbxproj
++++ b/VoodooInput.xcodeproj/project.pbxproj
+@@ -391,7 +391,7 @@
+ 					"$(PROJECT_DIR)/MacKernelSDK/Library/x86_64",
+ 				);
+ 				MODULE_NAME = me.kishorprins.VoodooInput;
+-				MODULE_VERSION = 1.1.7;
++				MODULE_VERSION = 1.1.8;
+ 				PRODUCT_BUNDLE_IDENTIFIER = me.kishorprins.VoodooInput;
+ 				PRODUCT_NAME = "$(TARGET_NAME)";
+ 				RUN_CLANG_STATIC_ANALYZER = YES;
+@@ -411,7 +411,7 @@
+ 					"$(PROJECT_DIR)/MacKernelSDK/Library/x86_64",
+ 				);
+ 				MODULE_NAME = me.kishorprins.VoodooInput;
+-				MODULE_VERSION = 1.1.7;
++				MODULE_VERSION = 1.1.8;
+ 				PRODUCT_BUNDLE_IDENTIFIER = me.kishorprins.VoodooInput;
+ 				PRODUCT_NAME = "$(TARGET_NAME)";
+ 				WRAPPER_EXTENSION = kext;
+diff --git a/VoodooInput/VoodooInput.cpp b/VoodooInput/VoodooInput.cpp
+index 01dc650..d2b6861 100644
+--- a/VoodooInput/VoodooInput.cpp
++++ b/VoodooInput/VoodooInput.cpp
+@@ -81,12 +81,18 @@ bool VoodooInput::start(IOService *provider) {
+     
+     if (!parentProvider->open(this)) {
+         IOLog("VoodooInput could not open!\n");
+-        return false;
++        goto exit;
+     };
+     
+     return true;
+ 
+ exit:
++    // start() failed, so IOKit will never call stop() and will never terminate the
++    // nubs we already attached/started. Ask IOKit to tear them down asynchronously
++    // (they stay retained by us until free()), instead of leaving orphans behind.
++    teardownChild(simulator);
++    teardownChild(actuator);
++    teardownChild(trackpoint);
+     return false;
+ }
+ 
+@@ -98,28 +104,46 @@ bool VoodooInput::willTerminate(IOService* provider, IOOptionBits options) {
+     return super::willTerminate(provider, options);
+ }
+ 
++void VoodooInput::teardownChild(IOService *child) {
++    if (child == nullptr)
++        return;
++
++    // The simulator/actuator (IOHIDDevice) and trackpoint (IOHIPointing) nubs are our
++    // clients in the service plane. When we are terminated, IOKit's terminate thread
++    // already makes them inactive and drives willTerminate -> didTerminate -> stop ->
++    // detach on them (leaves first), and keeps referencing them while doing so.
++    //
++    // VoodooInput <= 1.1.7 additionally called child->stop()/detach() and dropped its
++    // reference from inside our own stop(). That double-stops the nub and lets its
++    // refcount drop to zero while it can still be reached by the terminate thread; on
++    // macOS 26 IOHIDDevice::willTerminate/didTerminate take _reserved->eventSource->lock()
++    // and IOHIDDevice::free() has already cleared _reserved, which faults at CR2=0x48
++    // (IOHIDDevice::didTerminate+0x1e) during shutdown/restart.
++    //
++    // So never stop()/detach() a nub by hand. If (and only if) it is still attached to
++    // us and active (start() failure path), request an asynchronous IOKit termination.
++    if (!child->isInactive() && isChild(child, gIOServicePlane))
++        child->terminate();
++}
++
+ void VoodooInput::stop(IOService *provider) {
+-    if (simulator) {
+-        simulator->stop(this);
+-        simulator->detach(this);
+-        OSSafeReleaseNULL(simulator);
+-    }
+-    
+-    if (actuator) {
+-        actuator->stop(this);
+-        actuator->detach(this);
+-        OSSafeReleaseNULL(actuator);
+-    }
+-    
+-    if (trackpoint) {
+-        trackpoint->stop(this);
+-        trackpoint->detach(this);
+-        OSSafeReleaseNULL(trackpoint);
+-    }
+-    
++    // Children are torn down by IOKit (see teardownChild). Our own references are
++    // dropped in free(), after IOKit is completely done with us and with them.
++    teardownChild(simulator);
++    teardownChild(actuator);
++    teardownChild(trackpoint);
++
+     super::stop(provider);
+ }
+ 
++void VoodooInput::free() {
++    OSSafeReleaseNULL(simulator);
++    OSSafeReleaseNULL(actuator);
++    OSSafeReleaseNULL(trackpoint);
++
++    super::free();
++}
++
+ bool VoodooInput::updateProperties() {
+     OSNumber* transformNumber = OSDynamicCast(OSNumber, getProperty(VOODOO_INPUT_TRANSFORM_KEY, gIOServicePlane));
+     OSNumber* logicalMaxXNumber = OSDynamicCast(OSNumber, getProperty(VOODOO_INPUT_LOGICAL_MAX_X_KEY, gIOServicePlane));
+@@ -162,6 +186,11 @@ UInt32 VoodooInput::getLogicalMaxY() {
+ }
+ 
+ IOReturn VoodooInput::message(UInt32 type, IOService *provider, void *argument) {
++    // Once termination has started, do not push reports into nubs that IOKit is
++    // stopping/detaching.
++    if (isInactive())
++        return super::message(type, provider, argument);
++
+     switch (type) {
+         case kIOMessageVoodooInputMessage:
+             if (provider == parentProvider && argument && simulator)
+diff --git a/VoodooInput/VoodooInput.hpp b/VoodooInput/VoodooInput.hpp
+index 97d0063..6eadcb8 100644
+--- a/VoodooInput/VoodooInput.hpp
++++ b/VoodooInput/VoodooInput.hpp
+@@ -33,9 +33,12 @@ class EXPORT VoodooInput : public IOService {
+     UInt32 logicalMaxY = 0;
+     UInt32 physicalMaxX = 0;
+     UInt32 physicalMaxY = 0;
++
++    void teardownChild(IOService* child);
+ public:
+     bool start(IOService* provider) override;
+     void stop(IOService* provider) override;
++    void free() override;
+     bool willTerminate(IOService* provider, IOOptionBits options) override;
+     
+     UInt8 getTransformKey();

@@ -1,0 +1,80 @@
+name: Build Patched VoodooInput (shutdown/reboot IOHIDDevice::didTerminate panic fix)
+
+on:
+  push:
+    branches: [fix/voodoo-input-shutdown-panic]
+    paths:
+      - 'patches/voodoo-input-shutdown-panic/**'
+      - '.github/workflows/05-build-voodoo-input-shutdown-fix.yml'
+  workflow_dispatch:
+
+jobs:
+  build-voodoo-input:
+    name: Build VoodooInput 1.1.8 (no manual child stop/detach in stop())
+    runs-on: macos-15
+    timeout-minutes: 40
+    env:
+      VOODOOINPUT_SHA: d897813718c2ef9ad143b6a86240fe52dcb1693e
+      PDIR: ${{ github.workspace }}/patches/voodoo-input-shutdown-panic
+    steps:
+      - name: Checkout repository (patches)
+        uses: actions/checkout@v4
+
+      - name: Clone VoodooInput at pinned commit + apply patch
+        run: |
+          set -euo pipefail
+          git clone https://github.com/acidanthera/VoodooInput.git "$RUNNER_TEMP/VoodooInput"
+          cd "$RUNNER_TEMP/VoodooInput"
+          git checkout "$VOODOOINPUT_SHA"
+          git apply --check -v "$PDIR/fix.patch"
+          git apply -v "$PDIR/fix.patch"
+          git diff --stat
+          git clone --depth 1 https://github.com/acidanthera/MacKernelSDK.git
+          echo "VIN=$RUNNER_TEMP/VoodooInput" >> "$GITHUB_ENV"
+
+      - name: Build Release + Debug
+        run: |
+          set -euo pipefail
+          cd "$VIN"
+          xcodebuild -version
+          xcodebuild -jobs 1 -configuration Release
+          xcodebuild -jobs 1 -configuration Debug
+
+      - name: Verify & stage
+        run: |
+          set -euo pipefail
+          OUT="$RUNNER_TEMP/out/voodooinput-shutdown-fix"
+          mkdir -p "$OUT"
+          for C in Release Debug; do
+            K="$VIN/build/$C/VoodooInput.kext"
+            test -d "$K"
+            B="$K/Contents/MacOS/VoodooInput"
+            echo "== $C"
+            otool -hv "$B" | tee "$RUNNER_TEMP/hdr.txt"
+            grep -q KEXTBUNDLE "$RUNNER_TEMP/hdr.txt"
+            lipo -info "$B" | grep -q "architecture: x86_64"
+            dwarfdump --uuid "$B"
+            plutil -lint "$K/Contents/Info.plist"
+            plutil -p "$K/Contents/Info.plist" | grep -E "CFBundleIdentifier|CFBundleVersion|CFBundleShortVersionString|OSBundleCompatibleVersion"
+            plutil -p "$K/Contents/Info.plist" | grep -A10 OSBundleLibraries
+            nm -m "$B" | grep -E "VoodooInput(4free|4stop|13teardownChild)" 
+            mkdir -p "$OUT/$C"
+            cp -R "$K" "$OUT/$C/"
+            if [ -d "$VIN/build/$C/VoodooInput.kext.dSYM" ]; then cp -R "$VIN/build/$C/VoodooInput.kext.dSYM" "$OUT/$C/"; fi
+          done
+          cp "$PDIR/fix.patch" "$OUT/"
+          {
+            echo "VoodooInput base commit: $VOODOOINPUT_SHA"
+            echo "Repo commit: $GITHUB_SHA"
+            echo "Patch: patches/voodoo-input-shutdown-panic/fix.patch"
+            xcodebuild -version
+          } > "$OUT/BUILD-INFO.txt"
+          (cd "$OUT" && find . -type f -path "*MacOS*" -exec shasum -a 256 {} \;) | tee -a "$OUT/BUILD-INFO.txt"
+          cd "$RUNNER_TEMP/out" && ditto -c -k --sequesterRsrc --keepParent voodooinput-shutdown-fix voodooinput-shutdown-fix.zip
+
+      - name: Upload artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: voodooinput-shutdown-fix
+          path: ${{ runner.temp }}/out/voodooinput-shutdown-fix.zip
+          retention-days: 30
