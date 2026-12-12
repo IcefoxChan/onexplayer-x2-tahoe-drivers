@@ -1,0 +1,20 @@
+diff --git a/VoodooI2CHID/VoodooI2CTouchscreenHIDEventDriver.cpp b/VoodooI2CHID/VoodooI2CTouchscreenHIDEventDriver.cpp
+index 8c35adf..d292c23 100755
+--- a/VoodooI2CHID/VoodooI2CTouchscreenHIDEventDriver.cpp
++++ b/VoodooI2CHID/VoodooI2CTouchscreenHIDEventDriver.cpp
+@@ -242,8 +242,13 @@ void VoodooI2CTouchscreenHIDEventDriver::forwardReport(VoodooI2CMultitouchEvent
+ 
+     if (active_framebuffer) {
+         OSNumber* number = OSDynamicCast(OSNumber, active_framebuffer->getProperty(kIOFBTransformKey));
+-        current_rotation = number->unsigned8BitValue() / 0x10;
+-        multitouch_interface->setProperty(kIOFBTransformKey, current_rotation, 8);
++        // OXP X2: framebuffer (MeowXE3) may not publish IOFBTransform; avoid NULL deref panic
++        if (number) {
++            current_rotation = number->unsigned8BitValue() / 0x10;
++        }
++        if (multitouch_interface) {
++            multitouch_interface->setProperty(kIOFBTransformKey, current_rotation, 8);
++        }
+     }
+     
+     if (event.contact_count) {

@@ -1,0 +1,105 @@
+name: Build Patched VoodooI2C + VoodooGPIO (Panther Lake NVTK0603 Touchscreen)
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - 'patches/i2c-gpio-pantherlake/**'
+      - '.github/workflows/04-build-i2c-gpio-ptl.yml'
+  workflow_dispatch:
+
+jobs:
+  build-i2c-gpio-ptl:
+    name: Build VoodooI2C (PTL PCI 8086:E478) + VoodooGPIO (INTC10BC) + VoodooI2CHID
+    runs-on: macos-15
+    timeout-minutes: 60
+    env:
+      VOODOOI2C_SHA: 1b660b65a9d82965c07df7be49c9ab468fb666b9
+      VOODOOGPIO_SHA: fa247b01d4bd581638b7da556a82d6449052d578
+      PDIR: ${{ github.workspace }}/patches/i2c-gpio-pantherlake
+
+    steps:
+      - name: Checkout repository (patches)
+        uses: actions/checkout@v4
+
+      - name: Clone VoodooI2C at pinned commits
+        run: |
+          set -euo pipefail
+          git clone https://github.com/VoodooI2C/VoodooI2C.git "$RUNNER_TEMP/VoodooI2C"
+          cd "$RUNNER_TEMP/VoodooI2C"
+          git checkout "$VOODOOI2C_SHA"
+          git submodule update --init --recursive
+          git -C Dependencies/VoodooGPIO fetch origin "$VOODOOGPIO_SHA" || true
+          git -C Dependencies/VoodooGPIO checkout "$VOODOOGPIO_SHA"
+          git submodule status
+          echo "VI2C=$RUNNER_TEMP/VoodooI2C" >> "$GITHUB_ENV"
+
+      - name: Apply Panther Lake patches (+ VoodooI2CHID IOFBTransform NULL check)
+        run: |
+          set -euo pipefail
+          cd "$VI2C"
+          git apply --check -v "$PDIR/voodooi2c-pantherlake-pci.patch"
+          git apply -v "$PDIR/voodooi2c-pantherlake-pci.patch"
+          git -C Dependencies/VoodooGPIO apply --check -v "$PDIR/voodoogpio-pantherlake-intc10bc.patch"
+          git -C Dependencies/VoodooGPIO apply -v "$PDIR/voodoogpio-pantherlake-intc10bc.patch"
+          HID="VoodooI2C Satellites/VoodooI2CHID"
+          F="$HID/VoodooI2CHID/VoodooI2CTouchscreenHIDEventDriver.cpp"
+          if grep -q "if (number)" "$F"; then
+            echo "IOFBTransform NULL check already present"
+          else
+            git -C "$HID" apply -v "$PDIR/voodooi2chid-fbtransform-nullcheck.patch"
+          fi
+          grep -n -A8 "getProperty(kIOFBTransformKey)" "$F"
+          git status --short; git -C Dependencies/VoodooGPIO status --short; git -C "$HID" status --short
+
+      - name: Fetch MacKernelSDK + VoodooInput
+        run: |
+          set -euo pipefail
+          cd "$VI2C"
+          git clone --depth 1 https://github.com/acidanthera/MacKernelSDK.git
+          src=$(/usr/bin/curl -Lfs https://raw.githubusercontent.com/acidanthera/ocbuild/master/ci-bootstrap.sh) && eval "$src" || exit 1
+          src=$(/usr/bin/curl -Lfs https://raw.githubusercontent.com/acidanthera/VoodooInput/master/VoodooInput/Scripts/bootstrap.sh) && eval "$src" && mv VoodooInput Dependencies
+
+      - name: Build Release VoodooI2C
+        run: |
+          set -euo pipefail
+          cd "$VI2C"
+          xcodebuild -version
+          xcodebuild -workspace VoodooI2C.xcworkspace -scheme VoodooI2C -derivedDataPath build -jobs 1 -configuration Release
+
+      - name: Verify & stage kexts
+        run: |
+          set -euo pipefail
+          P="$VI2C/build/Build/Products/Release"
+          ls -la "$P"
+          OUT="$RUNNER_TEMP/out/oxpx2-i2c-gpio-ptl"
+          mkdir -p "$OUT"
+          test -d "$P/VoodooI2C.kext"
+          test -d "$P/VoodooI2C.kext/Contents/PlugIns/VoodooGPIO.kext"
+          test -d "$P/VoodooI2CHID.kext"
+          cp -R "$P/VoodooI2C.kext" "$P/VoodooI2CHID.kext" "$OUT/"
+          find "$OUT" -maxdepth 4 -name "*.kext" -print
+          for b in "$OUT/VoodooI2C.kext/Contents/MacOS/VoodooI2C" "$OUT/VoodooI2C.kext/Contents/PlugIns/VoodooGPIO.kext/Contents/MacOS/VoodooGPIO" "$OUT/VoodooI2CHID.kext/Contents/MacOS/VoodooI2CHID"; do
+            file "$b"
+          done
+          nm "$OUT/VoodooI2C.kext/Contents/PlugIns/VoodooGPIO.kext/Contents/MacOS/VoodooGPIO" | grep -i PantherLake | head -5
+          nm "$OUT/VoodooI2C.kext/Contents/MacOS/VoodooI2C" | grep -i PantherLake | head -5
+          grep -c -i "E478\|59000\|INTC10BC" "$OUT"/VoodooI2C.kext/Contents/Info.plist "$OUT"/VoodooI2C.kext/Contents/PlugIns/VoodooGPIO.kext/Contents/Info.plist || true
+          cp "$PDIR"/*.dsl "$OUT/" || true
+          cp "$PDIR"/*.aml "$OUT/" 2>/dev/null || true
+          {
+            echo "VoodooI2C commit: $VOODOOI2C_SHA"
+            echo "VoodooGPIO commit: $VOODOOGPIO_SHA"
+            echo "Repo commit: $GITHUB_SHA"
+            echo "Patches: voodooi2c-pantherlake-pci.patch, voodoogpio-pantherlake-intc10bc.patch, voodooi2chid-fbtransform-nullcheck.patch"
+          } > "$OUT/BUILD-INFO.txt"
+          (cd "$OUT" && find . -type f -path "*MacOS*" -exec shasum -a 256 {} \;) | tee -a "$OUT/BUILD-INFO.txt"
+          cd "$RUNNER_TEMP/out" && ditto -c -k --sequesterRsrc --keepParent oxpx2-i2c-gpio-ptl oxpx2-i2c-gpio-ptl.zip
+          ls -la "$RUNNER_TEMP/out"
+
+      - name: Upload artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: oxpx2-i2c-gpio-ptl
+          path: ${{ runner.temp }}/out/oxpx2-i2c-gpio-ptl.zip
+          retention-days: 30
