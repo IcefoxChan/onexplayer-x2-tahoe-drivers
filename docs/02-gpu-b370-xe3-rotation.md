@@ -1,3 +1,5 @@
+> **Status update (2026-12-13):** This is the original Track 2 engineering report (MeowXE3 v1.0.13/1.0.14 era). Since then: 1.0.15 added native HiDPI scaled modes (commit 08bf316) and 1.0.16 (commit dd4b221, CI green) ad-hoc signs the unsigned GPUBundles Mach-O, notably libvulkan_intel.dylib. The Photos.app crash in PAOpenGLDevice was caused by Apple library validation (AMFI) rejecting that unsigned dylib, so Mesa Zink (OpenGL on Vulkan) found no Vulkan device; OpenGL 3.2/4.1 via Zink itself was intact. On the device, 1.0.15 is approved and cached in the AuxKC (active after the next reboot) and the signing fix was hot-applied and checked by launching Photos twice for 30 s+ without a crash.
+
 # Track 2 Engineering Report: Intel Arc B370 (`8086:B081`) & `HSX0A23` Portrait eDP Display on macOS 26 Tahoe
 
 **Target Machine:** ONEXPLAYER X2 (Panther Lake — Intel Arc G3 Family 6 Model 204, 14 logical CPUs)  

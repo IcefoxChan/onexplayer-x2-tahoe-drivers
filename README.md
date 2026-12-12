@@ -16,15 +16,24 @@ Open-source Hackintosh EFI template, Panther Lake ACPI patches, custom macOS 26 
 
 | Subsystem | Hardware / PCI / ACPI ID | Status | Solution / Location |
 |---|---|---|---|
-| **CPU / Boot** | Intel Arc G3 (Panther Lake 14C, `0x000C06C2`) | ✅ **Verified booting Tahoe 26.7.3** | OpenCore 1.0.8 + Comet Lake spoof + 4 DSDT module-level patches + 7 custom SSDTs (`acpi/`, `EFI-TEMPLATE/`) |
+| **CPU / Boot** | Intel Arc G3 (Panther Lake 14C, `0x000C06C2`) | ✅ **Verified booting Tahoe 26.7.3**; OpenCanopy (OpenCore 1.0.8, GoldenGate theme) picker; Windows boot fixed | OpenCore 1.0.8 + Comet Lake spoof + 4 DSDT module-level patches + 7 custom SSDTs (`acpi/`, `EFI-TEMPLATE/`) |
 | **NVMe SSD** | Phison E27T (`1987:5027`) | ✅ **Verified** | Native + `NVMeFix 1.1.3` |
 | **Audio** | Intel PTL `8086:E428` + Realtek **ALC245** (`10EC:0245`) + `RT1318` | ✅ **Speakers verified on Tahoe 26.7.3!** | `SimpleHDA 1.0.3` + `AppleALC 1.9.8` (`device-id=51CA`, `alcid=12`, SSV sealed) + native `0xE428`/Layout 14 patch (`patches/audio-alc245-e428/`) |
-| **GPU & Display** | **Intel Arc B370** (`8086:B081`, Xe3 Display 30.00) + `HSX0A23` `1600×2560 @ 120Hz` portrait eDP | 🔨 **Cloud-built & verified (`MeowXE3-1.0.14-b370`) — ready for bare-metal test** | Patched `cuadra8998/MeowXE3`: `i915/xe3lpd_dmc.bin`, Display 30.00 safe-display guard, sleepable SRCU, `idr_preload` fix, `1600×2560` DSM GOP guard, DDC EDID, **270° L1-tiled WC scanout rotation** (`build-kits/b370-gpu/`) |
+| **GPU & Display** | **Intel Arc B370** (8086:B081, Xe3 Display 30.00) + HSX0A23 1600x2560 @ 120Hz portrait eDP | 🔨 **MeowXE3 1.0.16 cloud-built (CI green).** Device: 1.0.14 running; 1.0.15 (native HiDPI) is approved and cached in the AuxKC and activates at the next reboot; the Photos/OpenGL fix is already hot-applied and verified | Patched cuadra8998/MeowXE3: xe3lpd_dmc.bin, Display 30.00 safe-display guard, sleepable SRCU, idr_preload fix, 1600x2560 DSM GOP guard, DDC EDID, 270° L1-tiled WC scanout rotation, **1.0.15: native HiDPI scaled modes** (NMXGPU scaler info + detailed timings, resampled rotated scanout), **1.0.16: ad-hoc signs GPUBundles Mach-O** (libvulkan_intel.dylib) so Apple library-validated apps (Photos.app, PAOpenGLDevice via Mesa Zink) no longer crash under AMFI (build-kits/b370-gpu/) |
 | **Wi-Fi 7** | **Intel Wi-Fi 7 BE201** (`8086:E440` / `00E4`, CNVio3 SC + FM) | 🔨 **Cloud-built (`AirportItlwm-Tahoe-E440.kext`) — ready for bare-metal test** | Patched `Ersiter/Eric-AirportItlwm` with SC CSR/PRPH deltas, embedded PNVM TLV 74, Core 106–109 native MLD (`RLC v3`, `MAC_PM v3`, `115` ch, `SEC_KEY v1`), embedded `iwlwifi-sc-a0-fm-c0-c106.ucode` (`build-kits/wifi-be201-e440/`) |
-| **PCIe Bluetooth** | **Intel Scorpius Peak PCIe BT** (`8086:E476` / `000E`, Class `0x0d1100`) | 🔨 **Cloud-built (`IntelPCIeBluetoothTransport.kext` + `btintel-ctl` + `btintel-vhcid`) — ready for test** | Original XNU PCIe DMA/MSI-X driver + 3-stage `ibt-00a0-0291-*` loader + public Apple `IOUSBHostControllerInterface` VHCI daemon + `BlueToolFixup 2.7.2` (`build-kits/bt-pcie-e476/`) |
-| **Input & Touch** | Magnetic USB Keyboard/Touchpad (`1A86:1305`), Built-in Xbox 360 (`045E:028E`), Novatek I2C Touch (`NVTK0603` on `E478` + `INTC10BC` GPI3 Pin 30) | ✅ Keyboard / Xbox native · 🔨 Touchpad & I2C patches ready | `VoodooI2C 2.9.1 + VoodooI2CHID` for USB Precision Touchpad + Panther Lake `VoodooI2C`/`VoodooGPIO` (`INTC10BC` 264-pin, 3-bit PAD_OWN) patches (`patches/i2c-gpio-pantherlake/`) |
+| **PCIe Bluetooth** | **Intel Scorpius Peak PCIe BT** (8086:E476 / 000E, Class 0x0d1100) | ✅ **Working and boot-persistent** (verified on device: State On, address 9C:97:1B:9B:82:63, BLE scan receiving events; pairing/audio soak not yet tested) | Original XNU PCIe DMA/MSI-X kext (IntelPCIeBluetoothTransport, loaded from the approved AuxKC) + ibt-00a0-0291 firmware in /Library/Application Support/IntelPCIeBT/firmware + btintel-vhcid (IOUSBHostControllerInterface VHCI, LaunchDaemon com.oxpx2.btintel-vhcid) + BlueToolFixup 2.7.2 in OpenCore (build-kits/bt-pcie-e476/, section 6 of its README) |
+| **Input & Touch** | Magnetic keyboard/touchpad (K2445; USB 1A86:1305 path), Built-in Xbox 360 (045E:028E), Novatek I2C touchscreen (NVTK0603 on E478 + INTC10BC GPI3 Pin 30) | ✅ Touchscreen, magnetic keyboard/touchpad and Xbox pad are in use on the device (confirmed by the owner; no automated test in this repo). Touchpad tap-to-click is a user default (enabled via defaults), not a driver feature | VoodooI2C 2.9.1 + VoodooI2CHID + Panther Lake VoodooI2C/VoodooGPIO (INTC10BC 264-pin, 3-bit PAD_OWN) patches (patches/i2c-gpio-pantherlake/) |
 | **CardReader / Cam** | Realtek RTS525A (`10EC:525A`) / USB UVC Camera (`04F2:B7A3`) | ✅ Supported | `RealtekCardReader 0.9.8` + native UVC |
 | **Sleep (S0ix)** | Modern Standby only (no ACPI S3) | ❌ Unsupported | Disable sleep via `pmset -a sleep 0 standby 0 autopoweroff 0 powernap 0 disablesleep 1` |
+
+
+## Current Status Snapshot / 当前状态快照 (2026-12-13)
+
+- **PCIe Bluetooth (8086:E476) works and survives reboots.** The kext lives in the approved AuxKC, firmware in the permanent path above, and the VHCI daemon is started by a LaunchDaemon (RunAtLoad + KeepAlive). Verified live under launchd: State On, address 9C:97:1B:9B:82:63. Fix commit 517e221 (bluetoothd acceptance of the virtual controller); install steps: build-kits/bt-pcie-e476/ROUTE-C-README.md section 6 and install-persistent.sh. Not yet verified: pairing/A2DP/SCO soak, sleep/wake, and a cold-boot firmware upload from the permanent directory.
+- **MeowXE3 1.0.16** (CI build of dd4b221) = 1.0.15 native HiDPI scaled modes (08bf316) + ad-hoc signing of the unsigned GPUBundles Mach-O (libvulkan_intel.dylib, the Mesa Zink Vulkan ICD). Root cause of the Photos.app crash: Apple library-validation (AMFI) refused the unsigned dylib, so Zink found no Vulkan device inside PAOpenGLDevice. The kernel code of 1.0.16 equals 1.0.15, so a device already running the approved 1.0.15 cache does not need to reinstall it. The HiDPI modes appear after the next reboot.
+- **Input**: Novatek touchscreen (NVTK0603), magnetic keyboard/touchpad (K2445) in use on the device.
+- **Boot**: OpenCanopy 1.0.8 picker (PickerMode External, GoldenGate). Windows boot repaired with PlatformInfo UpdateSMBIOSMode = Custom plus Kernel Quirks CustomSMBIOSGuid = true (EFI-TEMPLATE/OC/config.plist carries both settings; the template itself still uses the Builtin picker and does not ship OpenCanopy).
+- Still open: sleep (S0ix unsupported); Wi-Fi 7 BE201 is cloud-built and not covered by this status update.
 
 ---
 
@@ -33,7 +42,7 @@ Open-source Hackintosh EFI template, Panther Lake ACPI patches, custom macOS 26 
 ```text
 .
 ├── .github/workflows/
-│   ├── 01-build-b370-gpu.yml          # Cloud build: Patched MeowXE3-1.0.14-b370 (B370 + 270° rotation)
+│   ├── 01-build-b370-gpu.yml          # Cloud build: Patched MeowXE3 (B370 + 270° rotation + HiDPI; current 1.0.16)
 │   ├── 02-build-wifi-e440.yml         # Cloud build: AirportItlwm-Tahoe-E440.kext (BE201 Wi-Fi 7)
 │   └── 03-build-bt-e476.yml           # Cloud build: IntelPCIeBluetoothTransport.kext + btintel-ctl + btintel-vhcid
 ├── EFI-TEMPLATE/                      # Sanitized OpenCore 1.0.8 config.plist (generate own SMBIOS!) + compiled SSDTs
@@ -41,7 +50,7 @@ Open-source Hackintosh EFI template, Panther Lake ACPI patches, custom macOS 26 
 ├── build-kits/
 │   ├── b370-gpu/                      # 6 verified B370/Xe3/270° rotation patches + HSX0A23 EDID override
 │   ├── wifi-be201-e440/               # Complete Eric-AirportItlwm E440 Core 106 patch + diagnostic script
-│   └── bt-pcie-e476/                  # Full XNU PCIe BT kext + CLI + VHCI daemon + official firmware
+│   └── bt-pcie-e476/                  # XNU PCIe BT kext + CLI + VHCI daemon + firmware + install-persistent.sh (LaunchDaemon)
 ├── patches/
 │   ├── audio-alc245-e428/             # AppleALC Panther Lake 0xE428 + ALC245 Layout 14 patch
 │   └── i2c-gpio-pantherlake/          # VoodooI2C (E450/E478-E47B) & VoodooGPIO (INTC10BC) patches

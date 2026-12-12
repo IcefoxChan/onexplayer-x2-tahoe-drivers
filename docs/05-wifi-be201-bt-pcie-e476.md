@@ -1,3 +1,5 @@
+> **Status update (2026-12-13):** This report is the original Track 5 plan. The PCIe Bluetooth (Boss B, 8086:E476) part has since been implemented and verified on the device: State On, address 9C:97:1B:9B:82:63, BLE scan working, and installed boot-persistently via LaunchDaemon (see build-kits/bt-pcie-e476/ROUTE-C-README.md, sections 5-6). The estimates, risks and the staged roadmap below are kept as the historical plan; the Wi-Fi BE201 part is unchanged by this update.
+
 # Track 5 Executive Report — Hardcore Wireless & PCIe Bluetooth Engineering Plan
 
 > **Device**: ONEXPLAYER X2 (Intel Panther Lake, Arc B370 `8086:B081`, Phison NVMe `1987:5027`)  

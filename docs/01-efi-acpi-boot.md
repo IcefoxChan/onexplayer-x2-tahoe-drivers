@@ -1,3 +1,5 @@
+> **Status update (2026-12-13):** The picker is now OpenCanopy (OpenCore 1.0.8, GoldenGate theme, PickerMode External) on the device. Windows boot was repaired with PlatformInfo UpdateSMBIOSMode = Custom and Kernel Quirks CustomSMBIOSGuid = true (both are in EFI-TEMPLATE/OC/config.plist). The live config passes ocvalidate 1.0.8 with no issues.
+
 # Track 1 Report — EFI, ACPI & Boot Lead (ONEXPLAYER X2 · macOS 26 Tahoe)
 
 **Target Device:** ONEXPLAYER X2 — Intel Arc G3 (Panther Lake 14-core, CPUID `0x000C06C2`), Intel Arc B370 (`8086:B081`), Phison E27T NVMe (`1987:5027`), Realtek RTS525A PCIe CardReader (`10EC:525A`), Intel Wi-Fi 7 BE201 (`8086:E440`), Realtek ALC245 / Intel SST (`8086:E428`), 32 GB RAM, `1600×2560 @ 120 Hz` native portrait panel (`HSX0A23`).  
