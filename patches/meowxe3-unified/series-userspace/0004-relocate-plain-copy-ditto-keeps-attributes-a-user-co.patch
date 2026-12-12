@@ -1,0 +1,26 @@
+From 1c661f553aacd8d4f1805a6c60365ec81ea6763c Mon Sep 17 00:00:00 2001
+From: meow <meow@local>
+Date: Sun, 13 Dec 2026 04:13:15 +0800
+Subject: [PATCH 4/7] relocate: plain copy (ditto keeps attributes a user copy
+ may not set)
+
+---
+ package/meowxe3-relocate.sh | 2 +-
+ 1 file changed, 1 insertion(+), 1 deletion(-)
+
+diff --git a/package/meowxe3-relocate.sh b/package/meowxe3-relocate.sh
+index 8e05b91..5b564a6 100755
+--- a/package/meowxe3-relocate.sh
++++ b/package/meowxe3-relocate.sh
+@@ -13,7 +13,7 @@ set -euo pipefail
+ DEST=${1:?dest}; SRC=${2:-/Library/GPUBundles}; PLUGIN=${3:-}
+ NEWROOT=/System/Library/CoreServices/CoreTypes.bundle/Contents/Library/MeowXE3
+ rm -rf "$DEST"; mkdir -p "$DEST/nvmtl"
+-ditto "$SRC/NVMTLDriver.bundle" "$DEST/NVMTLDriver.bundle"
++cp -RP "$SRC/NVMTLDriver.bundle" "$DEST/NVMTLDriver.bundle"; xattr -rc "$DEST" 2>/dev/null || true; chmod -R u+w "$DEST"
+ [ -n "$PLUGIN" ] && cp "$PLUGIN" "$DEST/NVMTLDriver.bundle/Contents/MacOS/NVMTLDriver"
+ for f in libdrm.2.dylib libvulkan_intel.dylib; do cp "$SRC/nvmtl/$f" "$DEST/nvmtl/"; done
+ REAL=$(basename "$(readlink -f "$SRC/nvmtl/libvulkan.dylib")"); cp "$SRC/nvmtl/$REAL" "$DEST/nvmtl/"
+-- 
+2.53.0
+

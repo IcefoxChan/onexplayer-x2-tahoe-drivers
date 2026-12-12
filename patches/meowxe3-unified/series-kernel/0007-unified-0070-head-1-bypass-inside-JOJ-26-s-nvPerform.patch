@@ -1,0 +1,28 @@
+From 5db2a642cefaf9452eff7bb292de2a8f054bc0a6 Mon Sep 17 00:00:00 2001
+From: IcefoxChan <IcefoxChan@users.noreply.github.com>
+Date: Sun, 13 Dec 2026 04:57:19 +0800
+Subject: [PATCH 7/8] unified: 0070 head-1 bypass inside JOJ-26's
+ nvPerformTransactionFront helper (this -> self)
+
+---
+ kexts/NVRM/accel/nvrm-accel.cpp | 4 ++--
+ 1 file changed, 2 insertions(+), 2 deletions(-)
+
+diff --git a/kexts/NVRM/accel/nvrm-accel.cpp b/kexts/NVRM/accel/nvrm-accel.cpp
+index 22a555c..f382482 100644
+--- a/kexts/NVRM/accel/nvrm-accel.cpp
++++ b/kexts/NVRM/accel/nvrm-accel.cpp
+@@ -1379,8 +1379,8 @@ static IOReturn nvPerformTransactionFront(NVDisplayPipe *self, IOAccelDisplayPip
+     if (gNmxVmDisplay && gNvIop) {
+         // 0070: a frame of the extended-desktop head neither waits for nor re-arms the panel's front-buffer re-copies
+         if (NVAccel *a0 = NVAccel::gAccel) {
+-            IOService *f0 = a0->pipeFramebuffer(this, nullptr);
+-            if (f0 && f0->metaCast("NMXIntelExtGPUFB")) return performTransactionCopy(txn);
++            IOService *f0 = a0->pipeFramebuffer(self, nullptr);   // unified: JOJ-26 moved this body into a static helper
++            if (f0 && f0->metaCast("NMXIntelExtGPUFB")) return self->performTransactionCopy(txn);
+         }
+         nmxFrontInit();
+         if (gNmxFrontLock) {
+-- 
+2.53.0
+

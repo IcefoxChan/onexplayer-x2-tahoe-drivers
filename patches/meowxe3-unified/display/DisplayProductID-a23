@@ -1,0 +1,57 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+	<key>DisplayProductID</key>
+	<integer>2595</integer>
+	<key>DisplayProductName</key>
+	<string>ONEXPLAYER X2 Built-in Display (HSX0A23)</string>
+	<key>DisplayVendorID</key>
+	<integer>8824</integer>
+	<key>IODisplayEDID</key>
+	<data>
+	AP///////wAieCMKAAAAACohAQS1Dxd4AgzxrlI8uSMMUFQAAAABAQEBAQEBAQEBAQEB
+	AQEB1ORAqmAAxqBaKOQEluYAAAAfAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA
+	AAAAAAAAAAAA/ABZSEJYMVAyMwogICAgAbBwEisAAAMBKNPkAIQ/BqkAWYAnAP8JxQAd
+	gAMA0+QAhD8GqQBZgCcA/wmLC+OKAwDKAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA
+	AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA
+	kA==
+	</data>
+	<key>scale-resolutions</key>
+	<array>
+		<data>
+		AAAKAAAABkAAAAAB
+		</data>
+		<data>
+		AAALQAAABwgAAAAB
+		</data>
+		<data>
+		AAANIAAACDQAAAAB
+		</data>
+		<data>
+		AAAPAAAACWAAAAAB
+		</data>
+		<data>
+		AAAKAAAABkAAAAAA
+		</data>
+		<data>
+		AAAHgAAABLAAAAAA
+		</data>
+		<data>
+		AAAGkAAABBoAAAAA
+		</data>
+		<data>
+		AAAFoAAAA4QAAAAA
+		</data>
+		<data>
+		AAAFAAAAAyAAAAAA
+		</data>
+		<data>
+		AAAJAAAABaAAAAAB
+		</data>
+		<data>
+		AAAIAAAABQAAAAAB
+		</data>
+	</array>
+</dict>
+</plist>

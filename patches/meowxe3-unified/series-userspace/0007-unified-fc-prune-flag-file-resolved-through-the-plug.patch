@@ -1,0 +1,32 @@
+From 7c560b2a2ee2f2b9ddaf4efdadc97b378773bc0a Mon Sep 17 00:00:00 2001
+From: meow <meow@local>
+Date: Sun, 13 Dec 2026 04:13:15 +0800
+Subject: [PATCH 7/7] unified: fc-prune flag file resolved through the plugin
+ root (works for the CoreTypes MeowXE3 copy)
+
+---
+ plugin/NVMTLLibraryLoad.m | 4 ++--
+ 1 file changed, 2 insertions(+), 2 deletions(-)
+
+diff --git a/plugin/NVMTLLibraryLoad.m b/plugin/NVMTLLibraryLoad.m
+index a2c8c4d..90a292b 100644
+--- a/plugin/NVMTLLibraryLoad.m
++++ b/plugin/NVMTLLibraryLoad.m
+@@ -1188,12 +1188,12 @@ NSData *nvmtl_translate_with_fc(NSString *ll, NSString *stage, const uint32_t *i
+ // ~6 s on X2, on WindowServer's frame path. When the supplied constants collapse the module the pruned text
+ // translates in milliseconds; anything else (prune error, module not much smaller, translator rejects the
+ // pruned text) falls back to the unchanged path. Opt in with NVMTL_FC_PRUNE=1 or the flag file
+-// /Library/GPUBundles/nvmtl/fc-prune; NVMTL_FC_PRUNE=0 forces it off.
++// nvmtl/fc-prune under the plugin root (MeowXE3 relocation aware, falls back to /Library/GPUBundles); NVMTL_FC_PRUNE=0 forces it off.
+ static BOOL nvmtl_fc_prune_wanted(void) {
+     static int on = -1;
+     if (on < 0) {
+         const char *e = getenv("NVMTL_FC_PRUNE");
+-        on = (e && *e) ? (*e != '0') : (access("/Library/GPUBundles/nvmtl/fc-prune", F_OK) == 0);
++        on = (e && *e) ? (*e != '0') : (access(NVMTL_GPU_PATH("nvmtl/fc-prune"), F_OK) == 0);
+     }
+     return on > 0;
+ }
+-- 
+2.53.0
+

@@ -1,0 +1,157 @@
+From 259e18bcee3947be2755631d320a6ce617f36d42 Mon Sep 17 00:00:00 2001
+From: IcefoxChan <IcefoxChan@users.noreply.github.com>
+Date: Sun, 13 Dec 2026 04:51:36 +0800
+Subject: [PATCH 3/8] 0119 HiDPI (JOJ-22, hidpi-fix/fix.patch)
+
+---
+ gpu-port/xkpi/xnu/nmx_fb.cpp | 71 ++++++++++++++++++++++++++++++++++--
+ 1 file changed, 67 insertions(+), 4 deletions(-)
+
+diff --git a/gpu-port/xkpi/xnu/nmx_fb.cpp b/gpu-port/xkpi/xnu/nmx_fb.cpp
+index 0cc3f01..18e034a 100644
+--- a/gpu-port/xkpi/xnu/nmx_fb.cpp
++++ b/gpu-port/xkpi/xnu/nmx_fb.cpp
+@@ -265,6 +265,11 @@ class NMXGPUFB : public IOFramebuffer {
+     ScaledMode fScaled[kMaxScaledModes];
+     IODisplayModeID fCurMode = 1;           /* 1 = the native mode, else a programmed detailed-timing mode */
+     ScaledMode fCur;                        /* copy of the programmed mode in use (survives a new timing list) */
++    /* HiDPI (0119): system-aperture stand-in for scaled modes bigger than the physical scanout (see getApertureRange) */
++    IOBufferMemoryDescriptor *fApShadow = nullptr;
++    uint64_t fApShadowPhys = 0, fApShadowLen = 0;
++    bool fAliasAny = false;                 /* NVRAM meowxe3-hidpi-alias=1: accept any native-size timing as a programmed mode */
++    unsigned fValidateLogged = 0;
+     IOService *fAccel = nullptr;            /* 0x200: the accelerator that armed this head (retained) */
+     volatile UInt32 fOpenedOnce = 0;
+     bool fFlipFailLogged = false;
+@@ -418,6 +423,25 @@ public:
+             nmxVramReserve((slotWant * 65 / 64 + PAGE_SIZE - 1) & ~(unsigned long long)(PAGE_SIZE - 1));
+             if (!gVramSlotBytes && slotWant != slotBase)    /* no contiguous run that large: the native-size slots */
+                 nmxVramReserve((slotBase * 65 / 64 + PAGE_SIZE - 1) & ~(unsigned long long)(PAGE_SIZE - 1));
++            /* HiDPI (0119): IOFramebuffer::setupForCurrentConfig asks getApertureRange for bytesPerRow * activeHeight of
++               the mode being set and refuses (VENDOR_BUG "length insufficient") when the aperture is shorter, so every
++               scaled mode above 2560x1600 x 4 bytes (2880x1800 and up: all the HiDPI sizes) could never be set and
++               IOFBMemorySize stayed 16384000. Scaled modes get this scratch aperture instead (never scanned out). */
++            if (fScaling && slotWant > physBytes && !fApShadow) {
++                const unsigned long long want = (slotWant + PAGE_SIZE - 1) & ~(unsigned long long)(PAGE_SIZE - 1);
++                fApShadow = IOBufferMemoryDescriptor::inTaskWithPhysicalMask(kernel_task,
++                    kIODirectionInOut | kIOMemoryPhysicallyContiguous, want, 0x000000FFFFFFF000ull);
++                if (fApShadow) {
++                    bzero(fApShadow->getBytesNoCopy(), want);
++                    fApShadowPhys = fApShadow->getPhysicalSegment(0, nullptr, kIOMemoryMapperNone);
++                    fApShadowLen = want;
++                    FBLOG("HiDPI: scaled-mode aperture of %llu bytes at 0x%llx", want, (unsigned long long)fApShadowPhys);
++                } else {
++                    FBLOG("HiDPI: no contiguous %llu bytes for the scaled-mode aperture: scaled modes limited to %llu bytes",
++                          want, physBytes);
++                }
++            }
++            fAliasAny = nmx_xnu_nvram_int("meowxe3-hidpi-alias") == 1;
+             /* NVRMTiming: the record NMXAGDC's link-configuration answers (AGDC K5) read, as NMXVGAFB and NVRMFB
+                publish it: magic, pixel clock (Hz), h active/sync start/sync end/total, the same four vertically,
+                refresh (mHz), sync polarities */
+@@ -517,6 +541,8 @@ public:
+     }
+ 
+     void stop(IOService *provider) override {
++        OSSafeReleaseNULL(fApShadow);
++        fApShadowPhys = fApShadowLen = 0;
+         fStopping = true;
+         if (fBacklight) { fBacklight->detach(this); OSSafeReleaseNULL(fBacklight); }
+         /* thread_call_cancel_wait is not exported to kexts: cancel and retry the free until the callback is out */
+@@ -633,6 +659,9 @@ public:
+     IODeviceMemory *getApertureRange(IOPixelAperture aperture) override {
+         nmx_trace("publish: cb getApertureRange", (long)aperture);
+         if (aperture != kIOFBSystemAperture) return nullptr;
++        /* HiDPI (0119): a programmed (scaled) mode is composited by WindowServer in its own surfaces and resampled by
++           NMXAccel onto the scanout buffer; the framebuffer only needs an aperture as long as that mode's pixels */
++        if (fApShadow && fCurMode != 1) return IODeviceMemory::withRange(fApShadowPhys, fApShadowLen);
+         return IODeviceMemory::withRange(fInfo.phys, (IOPhysicalLength)fInfo.pitch * fInfo.height);
+     }
+     IODeviceMemory *getVRAMRange() override { nmx_trace("publish: cb getVRAMRange", 0); return IODeviceMemory::withRange(fInfo.phys, fInfo.size); }
+@@ -689,9 +718,20 @@ public:
+         if (t.scalerFlags || t.horizontalScaledInset || t.verticalScaledInset) return false;
+         const uint32_t sw = t.horizontalScaled ? t.horizontalScaled : t.horizontalActive;
+         const uint32_t sh = t.verticalScaled ? t.verticalScaled : t.verticalActive;
+-        if (!allowNative && sw == n.horizontalActive && sh == n.verticalActive) return false;
++        /* 0119: a native-size timing that carries an explicit scaled size (horizontalScaled/verticalScaled set) is the
++           backing of the "1280x800 HiDPI" entry of scale-resolutions (2560x1600, flags 1); the bare native timing
++           (no scaled size) stays mode 1. NVRAM meowxe3-hidpi-alias=1 accepts any native-size timing. */
++        if (!allowNative && sw == n.horizontalActive && sh == n.verticalActive &&
++            !(fAliasAny || (t.horizontalScaled && t.verticalScaled))) return false;
+         if (sw < 640 || sh < 480 || sw > kNmxScaleMaxW || sh > kNmxScaleMaxH) return false;
+         if ((uint64_t)sw * sh > kNmxScaleMaxPixels) return false;
++        /* 0119: only sizes whose surface fits an aperture this framebuffer can give (the physical scanout, or the scaled-
++           mode aperture) are offered: a mode IOFramebuffer could not set would be listed and then revert */
++        {
++            const uint64_t bytes = (uint64_t)scaledPitch(sw) * sh;
++            const uint64_t phys = (uint64_t)fInfo.pitch * fInfo.height;
++            if (bytes > (fApShadowLen > phys ? fApShadowLen : phys)) return false;
++        }
+         const uint64_t a = (uint64_t)sw * n.verticalActive, b = (uint64_t)sh * n.horizontalActive;
+         if ((a > b ? a - b : b - a) * 32 > a) return false;                      /* no letterbox / stretch */
+         if (w) *w = sw;
+@@ -733,12 +773,22 @@ public:
+         }
+         uint32_t w = 0, h = 0;
+         /* the native timing itself stays mode 1 (no alias mode from matchFramebuffer, as before 0117) */
+-        if (!scaledSize(*t, &w, &h, false)) return kIOReturnUnsupportedMode;
++        const bool ok = scaledSize(*t, &w, &h, false);
++        if (fValidateLogged < 24) {      /* what CoreDisplay offers (log show --predicate 'eventMessage CONTAINS "HiDPI: validate"') */
++            fValidateLogged++;
++            FBLOG("HiDPI: validate %ux%u (+%u,+%u) scaled %ux%u flags 0x%x inset %u,%u pclk %llu id 0x%x -> %s",
++                  t->horizontalActive, t->verticalActive, t->horizontalBlanking, t->verticalBlanking,
++                  t->horizontalScaled, t->verticalScaled, (unsigned)t->scalerFlags,
++                  t->horizontalScaledInset, t->verticalScaledInset, (unsigned long long)t->pixelClock,
++                  (unsigned)t->__reservedA[0], ok ? "ok" : "refused");
++        }
++        if (!ok) return kIOReturnUnsupportedMode;
+         if (info) {
+             info->nominalWidth = w;
+             info->nominalHeight = h;
+             info->refreshRate = fRefresh16;
+             info->maxDepthIndex = 0;
++            info->flags |= kDisplayModeAcceleratorBackedFlag;
+         }
+         return kIOReturnSuccess;
+     }
+@@ -761,6 +811,15 @@ public:
+         FBLOG("HiDPI: %u of %u programmed timings usable", n, array ? array->getCount() : 0u);
+         return kIOReturnSuccess;
+     }
++    /* HiDPI (0119): what the mode list shows macOS. Without kDisplayModeValidForHiResFlag (and NotPreset) on a scaled
++       mode whose desktop is not the native raster, CoreDisplay installs the scale-resolutions timing but keeps it out of
++       the public list, so no "looks like" HiDPI size appears (the same fix nullmoth's NVRMFB needed, its issue #354) */
++    IOOptionBits modeFlags(IODisplayModeID mode, uint32_t w, uint32_t h) const {
++        IOOptionBits f = kDisplayModeValidFlag | kDisplayModeSafeFlag | kDisplayModeAcceleratorBackedFlag;
++        if (mode == 1) return f | kDisplayModeDefaultFlag;
++        if (w != fLogWidth || h != fLogHeight) f |= kDisplayModeNotPresetFlag | kDisplayModeValidForHiResFlag;
++        return f;
++    }
+     IOReturn getInformationForDisplayMode(IODisplayModeID mode, IODisplayModeInformation *info) override {
+         uint32_t w = 0, h = 0;
+         if (!info || !modeGeometry(mode, &w, &h, nullptr, nullptr)) return kIOReturnBadArgument;
+@@ -768,7 +827,7 @@ public:
+         info->nominalWidth = w;
+         info->nominalHeight = h;
+         info->refreshRate = fRefresh16;
+-        info->flags = kDisplayModeValidFlag | kDisplayModeSafeFlag | (mode == 1 ? kDisplayModeDefaultFlag : 0);
++        info->flags = modeFlags(mode, w, h);
+         return kIOReturnSuccess;
+     }
+     UInt64 getPixelFormatsForDisplayMode(IODisplayModeID, IOIndex) override { return 0; }
+@@ -887,7 +946,11 @@ public:
+         }
+     }
+     IOReturn connectFlags(IOIndex, IODisplayModeID mode, IOOptionBits *flags) override {
+-        if (flags) *flags = kDisplayModeValidFlag | kDisplayModeSafeFlag | (mode == 1 ? kDisplayModeDefaultFlag : 0);
++        if (flags) {
++            uint32_t w = 0, h = 0;
++            if (modeGeometry(mode, &w, &h, nullptr, nullptr)) *flags = modeFlags(mode, w, h);
++            else *flags = kDisplayModeValidFlag | kDisplayModeSafeFlag | (mode == 1 ? kDisplayModeDefaultFlag : 0);
++        }
+         return kIOReturnSuccess;
+     }
+     IOReturn getAttribute(IOSelect attribute, uintptr_t *value) override {
+-- 
+2.53.0
+

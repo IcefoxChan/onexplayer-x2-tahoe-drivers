@@ -1,0 +1,868 @@
+# MeowXE3 Step 2 unified kernel patch: JOJ-13 (S4 wake, NMXAccel) + JOJ-14 (NMXGPU 0118 ext hot-plug + NMXAccel 0069 upright mirror)
+# Base: nvmd 258394c (patched) + nullmoth ea767ea (b370) gpu-port overlay (= state the two track patches were verified against).
+# Apply at repo root with: git apply unified-step2-kernel.patch
+diff --git a/gpu-port/xkpi/bsdcompat/include/nmx_port.h b/gpu-port/xkpi/bsdcompat/include/nmx_port.h
+index ba7e121..157aec9 100644
+--- a/gpu-port/xkpi/bsdcompat/include/nmx_port.h
++++ b/gpu-port/xkpi/bsdcompat/include/nmx_port.h
+@@ -36,6 +36,13 @@ int nmx_fb_power(void *dev, int on);
+ int nmx_fb_front(void *dev, uint64_t *kva);
+ int nmx_fb_back(void *dev, uint64_t *kva, uint32_t *pitch);
+ int nmx_fb_flip(void *dev);
++/*
++ * MeowXE3 0118: external outputs that do not show the panel's buffer (a rotated panel, or a monitor larger than it)
++ * have one of their own; NMXAccel copies each frame into it, upright. idx counts from 0; begin returns 0 and holds the
++ * buffer until end (same thread), ENOENT when there is no such output.
++ */
++int nmx_fb_mirror_begin(void *dev, int idx, uint64_t *kva, uint32_t *w, uint32_t *h, uint32_t *pitch);
++void nmx_fb_mirror_end(void *dev, int idx);
+ /*
+  * MeowXE3: per-client GPU memory (one entry per open DRM file: the process that opened it, its GEM objects and their
+  * size, and how much of that is shared with other processes) and the xe system-memory heap in use (TTM TT) and its size.
+diff --git a/gpu-port/xkpi/bsdcompat/include/nmxxnu/nmx_port.h b/gpu-port/xkpi/bsdcompat/include/nmxxnu/nmx_port.h
+index ba7e121..157aec9 100644
+--- a/gpu-port/xkpi/bsdcompat/include/nmxxnu/nmx_port.h
++++ b/gpu-port/xkpi/bsdcompat/include/nmxxnu/nmx_port.h
+@@ -36,6 +36,13 @@ int nmx_fb_power(void *dev, int on);
+ int nmx_fb_front(void *dev, uint64_t *kva);
+ int nmx_fb_back(void *dev, uint64_t *kva, uint32_t *pitch);
+ int nmx_fb_flip(void *dev);
++/*
++ * MeowXE3 0118: external outputs that do not show the panel's buffer (a rotated panel, or a monitor larger than it)
++ * have one of their own; NMXAccel copies each frame into it, upright. idx counts from 0; begin returns 0 and holds the
++ * buffer until end (same thread), ENOENT when there is no such output.
++ */
++int nmx_fb_mirror_begin(void *dev, int idx, uint64_t *kva, uint32_t *w, uint32_t *h, uint32_t *pitch);
++void nmx_fb_mirror_end(void *dev, int idx);
+ /*
+  * MeowXE3: per-client GPU memory (one entry per open DRM file: the process that opened it, its GEM objects and their
+  * size, and how much of that is shared with other processes) and the xe system-memory heap in use (TTM TT) and its size.
+diff --git a/gpu-port/xkpi/override/src/nmx_fb_bridge.c b/gpu-port/xkpi/override/src/nmx_fb_bridge.c
+index eb2b29e..4677772 100644
+--- a/gpu-port/xkpi/override/src/nmx_fb_bridge.c
++++ b/gpu-port/xkpi/override/src/nmx_fb_bridge.c
+@@ -34,6 +34,24 @@
+ #include "nmx_xnu.h"
+ #include "nmx_port.h"
+ 
++/* MeowXE3 0118: an external output with its own scan-out buffer (see struct nmx_fb) */
++#define NMX_FB_MAX_EXT 3
++struct nmx_fb_ext {
++    struct drm_crtc *crtc;          /* the CRTC it is on (identity only) */
++    struct drm_client_buffer *buf;
++    struct iosys_map map;
++    int mapped;
++    uint32_t width, height, pitch;
++};
++/*
++ * NVRAM meowxe3-ext: 0/unset = auto (EXT_COPY when meowxe3-rotate is 90/180/270, since the slot buffers then hold the
++ * panel's rotated image; else EXT_SHARED), 1 = EXT_SHARED (upstream behaviour, falls back to a copy buffer when the
++ * mode is larger than the panel), 2 = EXT_COPY always, 3 = EXT_OFF (external outputs stay dark).
++ */
++enum { EXT_AUTO = 0, EXT_SHARED = 1, EXT_COPY = 2, EXT_OFF = 3 };
++/* the largest external mode given its own buffer (NMXAccel scales every frame into it on the CPU) */
++#define NMX_EXT_MAX_PIXELS (2560u * 1600u)
++
+ struct nmx_fb {
+     struct drm_client_dev client;
+     struct drm_client_buffer *buffer;
+@@ -60,6 +78,21 @@ struct nmx_fb {
+     struct workqueue_struct *flip_wq;
+     struct work_struct flip_work;
+     wait_queue_head_t flip_wait;    /* a slot became free, or flips went off */
++    /*
++     * MeowXE3 0118: external outputs (HDMI, USB-C DisplayPort), lit at open or plugged in later (bridge_hotplug).
++     * The internal panel (primary_conn_id) always shows the slot buffers. An external output shows them too when the
++     * policy is EXT_SHARED and its mode fits inside them (the old top-left mirror); otherwise it gets a buffer of its
++     * own (ext[]) that NMXAccel fills with each frame upright and letterboxed (nmx_fb_mirror_begin/end, NMXAccel
++     * 0069), or stays dark (EXT_OFF, or no buffer could be made).
++     */
++    struct mutex hp_lock;           /* one reconfiguration at a time (hotplug, power) */
++    int hp_busy;                    /* flip_lock: a reconfiguration owns the modesets; flip_worker leaves frames queued */
++    int ext_policy;                 /* EXT_* (NVRAM meowxe3-ext, read once at open) */
++    uint32_t primary_conn_id;       /* the connector the published framebuffer describes (eDP when there is one) */
++    struct drm_display_mode *panel_mode;    /* its mode at open: a reprobe must not change the published geometry */
++    struct mutex ext_lock;          /* ext[]/next; held across NMXAccel's copy into an external buffer */
++    volatile int next;              /* external outputs with a buffer of their own */
++    struct nmx_fb_ext ext[NMX_FB_MAX_EXT];
+ };
+ 
+ enum { SLOT_FREE, SLOT_WRITING, SLOT_QUEUED, SLOT_PENDING, SLOT_FRONT };
+@@ -107,11 +140,256 @@ static struct drm_device *drm_of(device_t dev)
+     return drm;
+ }
+ 
+-/* a monitor plugged or unplugged: probe again and light what is there now with the same buffer */
++static int slot_in_locked(struct nmx_fb *fb, int state);
++
++static int conn_is_internal(const struct drm_connector *c)
++{
++    return c->connector_type == DRM_MODE_CONNECTOR_eDP || c->connector_type == DRM_MODE_CONNECTOR_LVDS ||
++           c->connector_type == DRM_MODE_CONNECTOR_DSI;
++}
++
++static int ms_has_conn(const struct drm_mode_set *ms, uint32_t id)
++{
++    for (unsigned i = 0; i < ms->num_connectors; i++)
++        if (ms->connectors[i] != NULL && ms->connectors[i]->base.id == id)
++            return 1;
++    return 0;
++}
++
++/* an output left dark: what drm_client_modeset_release() does to one modeset (client.modeset_mutex held) */
++static void ms_disable(struct drm_device *dev, struct drm_mode_set *ms)
++{
++    for (unsigned i = 0; i < ms->num_connectors; i++) {
++        drm_connector_put(ms->connectors[i]);
++        ms->connectors[i] = NULL;
++    }
++    ms->num_connectors = 0;
++    drm_mode_destroy(dev, ms->mode);
++    ms->mode = NULL;
++    ms->fb = NULL;
++    ms->x = ms->y = 0;
++}
++
++static int fb_is_slot(const struct nmx_fb *fb, const struct drm_framebuffer *f)
++{
++    for (int i = 0; i < fb->nslots; i++)
++        if (fb->slot[i] != NULL && fb->slot[i]->fb == f)
++            return 1;
++    return 0;
++}
++
++static void ext_free_one(struct nmx_fb_ext *e)
++{
++    if (e->mapped)
++        drm_client_buffer_vunmap(e->buf);
++    if (e->buf != NULL)
++        drm_client_framebuffer_delete(e->buf);
++    memset(e, 0, sizeof(*e));
++}
++
++/*
++ * An external output's mode for a buffer of its own: its probed (preferred) mode, or, when that is larger than
++ * NMX_EXT_MAX_PIXELS (every frame is scaled into it on the CPU), the largest of its modes within that, closest to
++ * 60 Hz. client.modeset_mutex held; takes mode_config.mutex for the connector's mode list (drm_client_modeset_probe's
++ * order).
++ */
++static void ext_cap_mode(struct drm_device *dev, struct drm_mode_set *ms)
++{
++    struct drm_connector *c = ms->num_connectors > 0 ? ms->connectors[0] : NULL;
++    struct drm_display_mode *m;
++    const struct drm_display_mode *pick = NULL;
++    if (c == NULL || ms->mode == NULL || (u64)ms->mode->hdisplay * ms->mode->vdisplay <= NMX_EXT_MAX_PIXELS)
++        return;
++    mutex_lock(&dev->mode_config.mutex);
++    list_for_each_entry(m, &c->modes, head) {
++        u64 a = (u64)m->hdisplay * m->vdisplay;
++        if (a > NMX_EXT_MAX_PIXELS || (m->flags & DRM_MODE_FLAG_INTERLACE))
++            continue;
++        if (pick == NULL || a > (u64)pick->hdisplay * pick->vdisplay ||
++            (a == (u64)pick->hdisplay * pick->vdisplay &&
++             abs(drm_mode_vrefresh(m) - 60) < abs(drm_mode_vrefresh(pick) - 60)))
++            pick = m;
++    }
++    if (pick != NULL) {
++        struct drm_display_mode *d = drm_mode_duplicate(dev, pick);
++        if (d != NULL) {
++            printf("NullMoth display: %s: %ux%u is above the mirror limit, using %ux%u@%d\n", c->name,
++                   ms->mode->hdisplay, ms->mode->vdisplay, d->hdisplay, d->vdisplay, drm_mode_vrefresh(d));
++            drm_mode_destroy(dev, ms->mode);
++            ms->mode = d;
++        }
++    }
++    mutex_unlock(&dev->mode_config.mutex);
++}
++
++/* a buffer of its own for an external output: in stolen memory when it fits (as the panel's), else system memory */
++static int ext_make(struct nmx_fb *fb, struct nmx_fb_ext *e, struct drm_crtc *crtc, uint32_t w, uint32_t h)
++{
++    struct drm_client_buffer *b;
++    memset(e, 0, sizeof(*e));
++    nmx_fb_want_stolen = 1;
++    b = drm_client_framebuffer_create(&fb->client, w, h, DRM_FORMAT_XRGB8888);
++    nmx_fb_want_stolen = 0;
++    if (IS_ERR(b))
++        return (int)-PTR_ERR(b);
++    if (drm_client_buffer_vmap(b, &e->map) != 0) {
++        drm_client_framebuffer_delete(b);
++        return EFAULT;
++    }
++    e->buf = b;
++    e->mapped = 1;
++    e->crtc = crtc;
++    e->width = w;
++    e->height = h;
++    e->pitch = b->fb->pitches[0];
++    memset(e->map.is_iomem ? (char *)e->map.vaddr_iomem : (char *)e->map.vaddr, 0, (size_t)e->pitch * h);
++    return 0;
++}
++
++/*
++ * Points every lit output at a buffer (hp_lock and ext_lock held, flips quiesced; takes client.modeset_mutex): the
++ * internal panel at 'front' (with the mode it had at open), each external output at 'front' (EXT_SHARED, when its
++ * mode fits) or at a buffer of its own (reused from 'old' when the CRTC and size are unchanged), or off. Buffers of
++ * 'old' that were reused are taken out of it; the caller frees the rest once the commit has moved the outputs off them.
++ */
++static void outputs_plan(struct nmx_fb *fb, struct drm_framebuffer *front, struct nmx_fb_ext *old, int nold)
++{
++    struct drm_device *dev = fb->client.dev;
++    struct drm_mode_set *ms;
++    int n = 0;
++    mutex_lock(&fb->client.modeset_mutex);
++    drm_client_for_each_modeset(ms, &fb->client) {
++        struct drm_connector *c = ms->num_connectors > 0 ? ms->connectors[0] : NULL;
++        if (ms->mode == NULL || c == NULL) {
++            ms->fb = NULL;
++            continue;
++        }
++        if (ms_has_conn(ms, fb->primary_conn_id)) {
++            if (fb->panel_mode != NULL && !drm_mode_equal(ms->mode, fb->panel_mode)) {
++                struct drm_display_mode *d = drm_mode_duplicate(dev, fb->panel_mode);
++                if (d != NULL) {
++                    drm_mode_destroy(dev, ms->mode);
++                    ms->mode = d;
++                }
++            }
++            ms->fb = front;
++            continue;
++        }
++        int fits = ms->mode->hdisplay <= front->width && ms->mode->vdisplay <= front->height;
++        if (fb->ext_policy == EXT_OFF) {
++            printf("NullMoth display: %s left dark (meowxe3-ext=3)\n", c->name);
++            ms_disable(dev, ms);
++            continue;
++        }
++        if (fb->ext_policy == EXT_SHARED && fits) {
++            printf("NullMoth display: %s %ux%u mirrors the panel's buffer (top left)\n", c->name, ms->mode->hdisplay,
++                   ms->mode->vdisplay);
++            ms->fb = front;
++            continue;
++        }
++        if (n >= NMX_FB_MAX_EXT) {
++            printf("NullMoth display: %s left dark (more than %d external outputs)\n", c->name, NMX_FB_MAX_EXT);
++            ms_disable(dev, ms);
++            continue;
++        }
++        ext_cap_mode(dev, ms);
++        uint32_t w = ms->mode->hdisplay, h = ms->mode->vdisplay;
++        int reused = 0;
++        for (int i = 0; i < nold && !reused; i++)
++            if (old[i].buf != NULL && old[i].crtc == ms->crtc && old[i].width == w && old[i].height == h) {
++                fb->ext[n] = old[i];
++                memset(&old[i], 0, sizeof(old[i]));
++                reused = 1;
++            }
++        int err = reused ? 0 : ext_make(fb, &fb->ext[n], ms->crtc, w, h);
++        if (err) {
++            printf("NullMoth display: %s left dark: no %ux%u buffer of its own (%d)\n", c->name, w, h, err);
++            ms_disable(dev, ms);
++            continue;
++        }
++        printf("NullMoth display: %s %ux%u@%d gets the frames upright in a buffer of its own%s\n", c->name, w, h,
++               drm_mode_vrefresh(ms->mode), reused ? " (kept)" : "");
++        ms->fb = fb->ext[n].buf->fb;
++        n++;
++    }
++    mutex_unlock(&fb->client.modeset_mutex);
++    fb->next = n;
++}
++
++/*
++ * What the outputs show, to tell a hotplug that changed nothing (a USB-C link renegotiating, a monitor waking) from one
++ * that did: per lit output its connector, CRTC, mode and buffer. client.modeset_mutex taken here.
++ */
++#define NMX_SIG_MAX 8
++struct out_sig { uint32_t conn, crtc, w, h, clock; const struct drm_framebuffer *fb; };
++static int outputs_sig(struct nmx_fb *fb, struct out_sig *sig)
++{
++    struct drm_mode_set *ms;
++    int n = 0;
++    memset(sig, 0, sizeof(*sig) * NMX_SIG_MAX);
++    mutex_lock(&fb->client.modeset_mutex);
++    drm_client_for_each_modeset(ms, &fb->client) {
++        if (ms->mode == NULL || ms->num_connectors == 0 || ms->connectors[0] == NULL)
++            continue;
++        if (n == NMX_SIG_MAX) { n++; break; }     /* too many to compare: counts as changed */
++        sig[n].conn = ms->connectors[0]->base.id;
++        sig[n].crtc = ms->crtc != NULL ? ms->crtc->base.id : 0;
++        sig[n].w = ms->mode->hdisplay;
++        sig[n].h = ms->mode->vdisplay;
++        sig[n].clock = (uint32_t)ms->mode->clock;
++        sig[n].fb = ms->fb;
++        n++;
++    }
++    mutex_unlock(&fb->client.modeset_mutex);
++    return n;
++}
++
++/* external outputs only: all of them off (a commit with them failed); client.modeset_mutex taken here */
++static void outputs_panel_only(struct nmx_fb *fb)
++{
++    struct drm_mode_set *ms;
++    mutex_lock(&fb->client.modeset_mutex);
++    drm_client_for_each_modeset(ms, &fb->client)
++        if (!ms_has_conn(ms, fb->primary_conn_id))
++            ms_disable(fb->client.dev, ms);
++    mutex_unlock(&fb->client.modeset_mutex);
++}
++
++/* flips stop at the next frame boundary and none is in flight when this returns (hp_lock held) */
++static void flips_hold(struct nmx_fb *fb)
++{
++    mutex_lock(&fb->flip_lock);
++    fb->hp_busy = 1;
++    mutex_unlock(&fb->flip_lock);
++    if (fb->flip_wq != NULL)
++        flush_work(&fb->flip_work);
++}
++
++static void flips_release(struct nmx_fb *fb)
++{
++    int queued;
++    mutex_lock(&fb->flip_lock);
++    fb->hp_busy = 0;
++    queued = fb->flips_ok && slot_in_locked(fb, SLOT_QUEUED) >= 0;
++    mutex_unlock(&fb->flip_lock);
++    if (queued)
++        queue_work(fb->flip_wq, &fb->flip_work);
++}
++
++/*
++ * A monitor plugged or unplugged (MeowXE3 0118). Upstream re-probed limited to the panel's size, so a monitor larger
++ * than the panel (any landscape 1080p monitor next to a portrait panel) got no mode or one that did not fit the shared
++ * buffer, and it re-committed outside flip_lock: a flip commit from flip_worker could run between the probe and the
++ * new configuration (with the modesets' fb pointers cleared by the probe) or re-point the outputs at a stale front
++ * buffer. Now: flips are held and drained, the outputs are probed without a size limit, the panel keeps its buffer and
++ * mode, and each external output gets the shared buffer, one of its own, or nothing (outputs_plan); buffers of outputs
++ * that went away are freed after the commit has moved off them.
++ */
+ static int bridge_hotplug(struct drm_client_dev *client)
+ {
+     struct nmx_fb *fb = container_of(client, struct nmx_fb, client);
+-    struct drm_mode_set *ms;
++    struct nmx_fb_ext old[NMX_FB_MAX_EXT];
++    int nold, err;
+     if (fb->buffer == NULL)
+         return 0;
+     /*
+@@ -123,14 +401,52 @@ static int bridge_hotplug(struct drm_client_dev *client)
+         nmx_trace("fb: hotplug during registration skipped", 0);
+         return 0;
+     }
+-    if (drm_client_modeset_probe(client, fb->info.width, fb->info.height) != 0)
++    struct out_sig sig0[NMX_SIG_MAX], sig1[NMX_SIG_MAX];
++    int nsig0, nsig1;
++    mutex_lock(&fb->hp_lock);
++    flips_hold(fb);
++    nsig0 = outputs_sig(fb, sig0);
++    nmx_trace("fb: hotplug: probe", 0);
++    if (drm_client_modeset_probe(client, 0, 0) != 0) {
++        /* the modesets were not replaced: the outputs keep what they show */
++        flips_release(fb);
++        mutex_unlock(&fb->hp_lock);
+         return 0;
+-    mutex_lock(&client->modeset_mutex);
+-    drm_client_for_each_modeset(ms, client)
+-        if (ms->mode != NULL)
+-            ms->fb = fb->buffer->fb;
+-    mutex_unlock(&client->modeset_mutex);
+-    drm_client_modeset_commit(client);
++    }
++    mutex_lock(&fb->ext_lock);
++    nold = fb->next;
++    memcpy(old, fb->ext, sizeof(old));
++    memset(fb->ext, 0, sizeof(fb->ext));
++    fb->next = 0;
++    mutex_lock(&fb->flip_lock);
++    struct drm_framebuffer *front = fb->buffer->fb;
++    mutex_unlock(&fb->flip_lock);
++    outputs_plan(fb, front, old, nold);
++    nsig1 = outputs_sig(fb, sig1);
++    if (nsig1 == nsig0 && nsig0 <= NMX_SIG_MAX && memcmp(sig0, sig1, sizeof(sig0)) == 0) {
++        /* nothing to change: no commit (a redundant one only waits for a flip; Wildcat Lake test 36) */
++        nmx_trace("fb: hotplug: outputs unchanged", nsig1);
++        err = 0;
++    } else {
++        printf("NullMoth display: outputs changed (%d lit, were %d)\n", nsig1, nsig0);
++        err = fb->dpms_on ? -drm_client_modeset_commit(client) : 0;   /* dark: the next power-on commits it */
++    }
++    nmx_trace("fb: hotplug: commit (err)", err);
++    if (err) {
++        printf("NullMoth display: the external output configuration failed (%d): panel only\n", err);
++        outputs_panel_only(fb);
++        for (int i = 0; i < fb->next; i++)
++            ext_free_one(&fb->ext[i]);
++        fb->next = 0;
++        if (fb->dpms_on)
++            drm_client_modeset_commit(client);
++    }
++    for (int i = 0; i < nold; i++)
++        if (old[i].buf != NULL)
++            ext_free_one(&old[i]);
++    mutex_unlock(&fb->ext_lock);
++    flips_release(fb);
++    mutex_unlock(&fb->hp_lock);
+     return 0;
+ }
+ 
+@@ -183,6 +499,13 @@ static void bridge_free(struct nmx_fb *fb)
+         if (fb->slot[i] != NULL)
+             drm_client_framebuffer_delete(fb->slot[i]);
+     }
++    for (int i = 0; i < NMX_FB_MAX_EXT; i++)
++        if (fb->ext[i].buf != NULL)
++            ext_free_one(&fb->ext[i]);
++    fb->next = 0;
++    if (fb->panel_mode != NULL && fb->client.dev != NULL)
++        drm_mode_destroy(fb->client.dev, fb->panel_mode);
++    fb->panel_mode = NULL;
+     drm_client_release(&fb->client);
+     kfree(fb);
+ }
+@@ -210,6 +533,14 @@ int nmx_fb_open(void *devp, struct nmx_fb_info *out)
+     struct nmx_fb *fb = kzalloc(sizeof(*fb), GFP_KERNEL);
+     if (fb == NULL)
+         return ENOMEM;
++    mutex_init(&fb->hp_lock);
++    mutex_init(&fb->ext_lock);
++    {
++        int pol = nmx_xnu_nvram_int("meowxe3-ext"), rot = nmx_xnu_nvram_int("meowxe3-rotate");
++        if (pol != EXT_SHARED && pol != EXT_COPY && pol != EXT_OFF)
++            pol = (rot == 90 || rot == 180 || rot == 270) ? EXT_COPY : EXT_SHARED;
++        fb->ext_policy = pol;
++    }
+     nmx_trace("fb: drm_client_init", 0);
+     err = -drm_client_init(drm, &fb->client, "nmxfb", &bridge_funcs);
+     if (err) {
+@@ -224,14 +555,30 @@ int nmx_fb_open(void *devp, struct nmx_fb_info *out)
+         printf("NullMoth display: probing the outputs failed (%d)\n", err);
+         goto fail;
+     }
+-    /* the buffer is as large as the largest mode any connected output asked for */
++    /*
++     * The buffer (and the framebuffer macOS gets) is the internal panel's mode when there is a panel (MeowXE3 0118:
++     * upstream took the largest mode of any output, so a monitor connected at boot became the published geometry and
++     * the panel showed a corner of it; on a portrait panel no landscape mode fits the other way round either, and the
++     * whole commit failed). Without a panel: the largest mode, as before. External outputs: outputs_plan().
++     */
+     mutex_lock(&fb->client.modeset_mutex);
+     drm_client_for_each_modeset(ms, &fb->client)
+-        if (ms->mode != NULL && (best == NULL ||
+-            (u64)ms->mode->hdisplay * ms->mode->vdisplay > (u64)best->hdisplay * best->vdisplay)) {
++        if (ms->mode != NULL && ms->num_connectors > 0 && ms->connectors != NULL && ms->connectors[0] != NULL &&
++            conn_is_internal(ms->connectors[0]) && best == NULL) {
+             best = ms->mode;
+-            best_conn = (ms->num_connectors > 0 && ms->connectors != NULL) ? ms->connectors[0] : NULL;
++            best_conn = ms->connectors[0];
+         }
++    if (best == NULL)
++        drm_client_for_each_modeset(ms, &fb->client)
++            if (ms->mode != NULL && (best == NULL ||
++                (u64)ms->mode->hdisplay * ms->mode->vdisplay > (u64)best->hdisplay * best->vdisplay)) {
++                best = ms->mode;
++                best_conn = (ms->num_connectors > 0 && ms->connectors != NULL) ? ms->connectors[0] : NULL;
++            }
++    if (best != NULL) {
++        fb->panel_mode = drm_mode_duplicate(drm, best);
++        fb->primary_conn_id = best_conn != NULL ? best_conn->base.id : 0;
++    }
+     if (best != NULL) {
+         out->width = best->hdisplay;
+         out->height = best->vdisplay;
+@@ -339,14 +686,24 @@ int nmx_fb_open(void *devp, struct nmx_fb_info *out)
+     printf("NullMoth display: %d scan-out buffers, flips %s\n", fb->nslots, fb->flips_ok ? "on (queued)" : "off");
+     nmx_trace("fb: back buffer for flips", fb->flips_ok);
+ 
+-    mutex_lock(&fb->client.modeset_mutex);
+-    drm_client_for_each_modeset(ms, &fb->client)
+-        if (ms->mode != NULL)
+-            ms->fb = fb->buffer->fb;
+-    mutex_unlock(&fb->client.modeset_mutex);
++    printf("NullMoth display: external outputs: %s\n", fb->ext_policy == EXT_OFF ? "off" :
++           fb->ext_policy == EXT_COPY ? "own buffers (upright copy)" : "shared buffer when they fit");
++    mutex_lock(&fb->ext_lock);
++    outputs_plan(fb, fb->buffer->fb, NULL, 0);
++    mutex_unlock(&fb->ext_lock);
+     nmx_trace("fb: drm_client_modeset_commit (skipped)", nmx_fb_skip_commit);
+     err = nmx_fb_skip_commit ? 0 : -drm_client_modeset_commit(&fb->client);
+     nmx_trace("fb: modeset commit (err)", err);
++    if (err) {
++        /* MeowXE3 0118: an external output must never cost the panel its picture: retry with the panel alone */
++        printf("NullMoth display: the mode set with the external outputs failed (%d): panel only\n", err);
++        outputs_panel_only(fb);
++        for (int i = 0; i < fb->next; i++)
++            ext_free_one(&fb->ext[i]);
++        fb->next = 0;
++        err = -drm_client_modeset_commit(&fb->client);
++        nmx_trace("fb: modeset commit, panel only (err)", err);
++    }
+     if (err) {
+         printf("NullMoth display: the mode set failed (%d)\n", err);
+         goto fail;
+@@ -414,6 +771,11 @@ static int slot_in(struct nmx_fb *fb, int state)
+     return -1;
+ }
+ 
++static int slot_in_locked(struct nmx_fb *fb, int state)    /* flip_lock held */
++{
++    return slot_in(fb, state);
++}
++
+ /*
+  * The buffer the next frame goes into: one neither on the outputs nor being flipped. A queued frame that has not been
+  * flipped yet is overwritten (the newer frame wins). Waits only with two buffers while a flip is in progress.
+@@ -447,7 +809,7 @@ static void point_outputs_at(struct nmx_fb *fb, struct drm_client_buffer *b)
+     struct drm_mode_set *ms;
+     mutex_lock(&fb->client.modeset_mutex);
+     drm_client_for_each_modeset(ms, &fb->client)
+-        if (ms->mode != NULL)
++        if (ms->mode != NULL && fb_is_slot(fb, ms->fb))    /* 0118: not the outputs with a buffer of their own */
+             ms->fb = b->fb;
+     mutex_unlock(&fb->client.modeset_mutex);
+ }
+@@ -464,7 +826,7 @@ static void flip_worker(struct work_struct *work)
+     struct nmx_fb *fb = container_of(work, struct nmx_fb, flip_work);
+     for (;;) {
+         mutex_lock(&fb->flip_lock);
+-        int q = fb->flips_ok && fb->dpms_on ? slot_in(fb, SLOT_QUEUED) : -1;
++        int q = fb->flips_ok && fb->dpms_on && !fb->hp_busy ? slot_in(fb, SLOT_QUEUED) : -1;
+         if (q < 0) {
+             mutex_unlock(&fb->flip_lock);
+             return;
+@@ -625,13 +987,45 @@ int nmx_fb_power(void *dev, int on)
+                 return 0;
+             }
+             nmx_trace("fb: power (on)", on);
++            mutex_lock(&fbs[i].fb->hp_lock);           /* 0118: not in the middle of a hotplug reconfiguration */
+             if (fbs[i].fb->flip_wq != NULL)
+                 flush_work(&fbs[i].fb->flip_work);     /* no flip commit racing the power change */
+             int err = -drm_client_modeset_dpms(&fbs[i].fb->client, on ? DRM_MODE_DPMS_ON : DRM_MODE_DPMS_OFF);
+             nmx_trace("fb: power done (err)", err);
+             if (err == 0)
+                 fbs[i].fb->dpms_on = !!on;
++            mutex_unlock(&fbs[i].fb->hp_lock);
+             return err;
+         }
+     return ENODEV;
+ }
++
++/*
++ * MeowXE3 0118: the external outputs with a buffer of their own, for NMXAccel's upright copy of each frame (0069).
++ * Begin returns 0 with ext_lock held (the buffer cannot go away until nmx_fb_mirror_end), ENOENT when there is no
++ * output number idx. Begin and end run on the same thread.
++ */
++int nmx_fb_mirror_begin(void *dev, int idx, uint64_t *kva, uint32_t *w, uint32_t *h, uint32_t *pitch)
++{
++    struct nmx_fb *fb = fb_of(dev);
++    if (fb == NULL || idx < 0 || idx >= NMX_FB_MAX_EXT || fb->next <= idx)
++        return ENOENT;                          /* the common case, without the lock */
++    mutex_lock(&fb->ext_lock);
++    if (idx >= fb->next || !fb->ext[idx].mapped) {
++        mutex_unlock(&fb->ext_lock);
++        return ENOENT;
++    }
++    *kva = map_kva(&fb->ext[idx].map);
++    *w = fb->ext[idx].width;
++    *h = fb->ext[idx].height;
++    *pitch = fb->ext[idx].pitch;
++    return 0;
++}
++
++void nmx_fb_mirror_end(void *dev, int idx)
++{
++    struct nmx_fb *fb = fb_of(dev);
++    (void)idx;
++    if (fb != NULL)
++        mutex_unlock(&fb->ext_lock);
++}
+diff --git a/gpu-port/xkpi/xnu/nmx_fb.cpp b/gpu-port/xkpi/xnu/nmx_fb.cpp
+index 8c16d66..0cc3f01 100644
+--- a/gpu-port/xkpi/xnu/nmx_fb.cpp
++++ b/gpu-port/xkpi/xnu/nmx_fb.cpp
+@@ -591,6 +591,26 @@ public:
+             if (err && !fFlipFailLogged) { fFlipFailLogged = true; nmx_trace("publish: accel: flips off (err)", err); }
+             return err ? kIOReturnError : kIOReturnSuccess;
+         }
++        /*
++         * MeowXE3 0118: external outputs with a buffer of their own (the panel is rotated, or the monitor is larger
++         * than it): NMXAccel 0069 copies each frame there too, upright and letterboxed. p2 = the output's number (0..);
++         * Begin holds the buffer until End, on the same thread. Rotation (fRotFlags) is the panel's only: flags 0.
++         */
++        if (fn->isEqualTo("nmxMirrorBegin")) {
++            NVRMVramRequest *r = (NVRMVramRequest *)p1;
++            if (!r || r->version != NVRM_VRAM_ABI_VERSION) return kIOReturnBadArgument;
++            uint64_t kva = 0; uint32_t w = 0, h = 0, pitch = 0;
++            if (!fDev || nmx_fb_mirror_begin(fDev, (int)(uintptr_t)p2, &kva, &w, &h, &pitch) != 0) return kIOReturnNotFound;
++            r->kva = (void *)(uintptr_t)kva; r->phys = 0;
++            r->actualSize = (unsigned long long)pitch * h;
++            r->width = w; r->height = h; r->pitch = pitch;
++            r->flags = 0;
++            return kIOReturnSuccess;
++        }
++        if (fn->isEqualTo("nmxMirrorEnd")) {
++            if (fDev) nmx_fb_mirror_end(fDev, (int)(uintptr_t)p2);
++            return kIOReturnSuccess;
++        }
+         if (fn->isEqualTo("nvScanoutInfo")) {
+             /* the real physical address of the live scan-out (stolen memory): with phys 0 CoreDisplay failed
+                MPAccessSurfaceForDisplayDevice and WindowServer stayed on the CPU (ericek111) */
+diff --git a/kexts/NVRM/accel/nvrm-accel.cpp b/kexts/NVRM/accel/nvrm-accel.cpp
+index 56d4aa9..5bf5e9c 100644
+--- a/kexts/NVRM/accel/nvrm-accel.cpp
++++ b/kexts/NVRM/accel/nvrm-accel.cpp
+@@ -48,6 +48,8 @@ static void               nvAccelWriteStamp(int index, unsigned int value);
+ #include "nvkms-kapi.h"
+ #include <sys/sysctl.h>
+ #include <libkern/OSAtomic.h>
++#include <IOKit/pwr_mgt/RootDomain.h>
++#include <IOKit/IOMessage.h>
+ extern "C" {   // kern/thread_call.h and kern/clock.h clash with the family headers here, so the KPIs are declared by hand
+ struct thread_call *thread_call_allocate(void (*func)(void *, void *), void *param0);
+ int thread_call_enter_delayed(struct thread_call *call, uint64_t deadline);
+@@ -67,6 +69,10 @@ static int gNvHeadless = 0;
+ static bool gNmxVmDisplay = false;
+ static void nmxPanelDefaults();   // NMXGPU's panel (NMXIntelGPUFB): copy finished frames once (below)   // NMXVGAFB (a VM's display) is published: it becomes head 0 of this accelerator
+ class NVAccel;
++#ifdef NMX_ACCEL
++static void nmxWakeInstall(NVAccel *a);   // hibernation wake re-enable (defined near callPlatformFunction)
++extern struct sysctl_oid sysctl__debug_nvaccelwake;
++#endif
+ static void nmxVmDisplayPublished(NVAccel *a);
+ static volatile UInt32 gNmxPhase1Done = 0, gNmxPhase2Done = 0;   // VM display arming (see nmxArmPhase1)
+ #endif
+@@ -691,6 +697,9 @@ public:
+         if (r) {
+             registerService(); ALOG("registerService() called — Metal can now find MetalPluginName=%s", "NVMTLDriver");
+             gAccel = this; gEnableAccel = &NVAccel::enableFromHook;
++#ifdef NMX_ACCEL
++            nmxWakeInstall(this);
++#endif
+             for (unsigned i = 0; i < NV_CARRIERS; i++) {
+                 IOAccelNVRMCarrier *c = OSTypeAlloc(IOAccelNVRMCarrier);
+                 if (!c) break;
+@@ -1005,6 +1014,9 @@ static int gIopRotateOverride = -1;// MeowXE3: -1 = follow framebuffer flags, 0/
+ static int gIopScale = 1;          // MeowXE3 HiDPI (0068): 1 = resample frames of a scaled mode onto the panel, 0 = refuse them
+ static int gIopScaleFilter = 1;    // MeowXE3 HiDPI (0068): 1 = bilinear, 0 = nearest pixel (cheaper, blockier)
+ static SInt64 gCntIopScaled;       // MeowXE3 HiDPI (0068): frames resampled onto the panel
++static int gIopExtMirror = 1;      // MeowXE3 0069: 1 = copy each panel frame upright onto external outputs (NMXGPU 0118)
++static SInt64 gCntIopMirrored;     // MeowXE3 0069: frames copied onto an external output
++static SInt64 gCntIopMirrorUs;     // MeowXE3 0069: microseconds spent in those copies (total)
+ static SInt32 gIopScaleLogs;
+ static const OSSymbol *gSymScanBack = nullptr, *gSymScanFlip = nullptr;   // NMXGPU's panel flips
+ static SInt64 gCntIopOkHead[kNvMaxFB];
+@@ -1472,6 +1484,48 @@ static void nmxCopyScaled(uint32_t *dst, unsigned dpr, unsigned DW, unsigned DH,
+     }
+ }
+ 
++#ifdef NMX_ACCEL
++// MeowXE3 0069: NMXGPU 0118 gives an external output (HDMI, USB-C DisplayPort) a buffer of its own when it cannot
++// show the panel's: the panel's buffer holds the rotated image (meowxe3-rotate) or is smaller than the monitor. Each
++// frame WindowServer composited (upright, w x h: the logical or HiDPI-scaled size) is scaled into it keeping its aspect,
++// centred, black bars cleared whenever the geometry changes. One CPU pass per output per frame (nmxCopyScaled, 0068).
++static const OSSymbol *gSymMirBegin, *gSymMirEnd;
++static struct { void *kva; unsigned dw, dh, rw, rh; } gMirLast[4];
++static void nmxMirrorToExternals(IOService *fb, const uint32_t *src, unsigned w, unsigned h, unsigned pitch)
++{
++    if (!gSymMirBegin) gSymMirBegin = OSSymbol::withCStringNoCopy("nmxMirrorBegin");
++    if (!gSymMirEnd) gSymMirEnd = OSSymbol::withCStringNoCopy("nmxMirrorEnd");
++    if (!gSymMirBegin || !gSymMirEnd || w < 2 || h < 2 || pitch < w * 4u) return;
++    for (unsigned i = 0; i < 4; i++) {
++        struct NVRMVramRequest m;
++        for (unsigned k = 0; k < sizeof m; k++) ((volatile unsigned char *)&m)[k] = 0;
++        m.version = NVRM_VRAM_ABI_VERSION;
++        if (fb->callPlatformFunction(gSymMirBegin, false, &m, (void *)(uintptr_t)i, nullptr, nullptr) != kIOReturnSuccess)
++            break;                                   // no output number i (the common case: no external output)
++        const uint64_t t0 = mach_absolute_time();
++        if (m.kva && m.width >= 2 && m.height >= 2 && m.pitch >= m.width * 4u) {
++            const unsigned DW = m.width, DH = m.height, dpr = m.pitch / 4u;
++            unsigned rw = DW, rh = (unsigned)((uint64_t)DW * h / w);
++            if (rh > DH) { rh = DH; rw = (unsigned)((uint64_t)DH * w / h); }
++            if (rw < 2) rw = 2;
++            if (rh < 2) rh = 2;
++            const unsigned rx = (DW - rw) / 2u, ry = (DH - rh) / 2u;
++            uint32_t *d = (uint32_t *)m.kva;
++            if (gMirLast[i].kva != m.kva || gMirLast[i].dw != DW || gMirLast[i].dh != DH || gMirLast[i].rw != rw ||
++                gMirLast[i].rh != rh) {
++                for (unsigned y = 0; y < DH; y++) memset(d + (size_t)y * dpr, 0, (size_t)DW * 4u);
++                gMirLast[i].kva = m.kva; gMirLast[i].dw = DW; gMirLast[i].dh = DH; gMirLast[i].rw = rw; gMirLast[i].rh = rh;
++                ALOG("iop: external output %u: %ux%u frames shown as %ux%u at (%u,%u) of %ux%u", i, w, h, rw, rh, rx, ry, DW, DH);
++            }
++            nmxCopyScaled(d + (size_t)ry * dpr + rx, dpr, rw, rh, src, pitch / 4u, w, h, 0u, gIopScaleFilter);
++            OSAddAtomic64(1, &gCntIopMirrored);
++        }
++        fb->callPlatformFunction(gSymMirEnd, false, nullptr, (void *)(uintptr_t)i, nullptr, nullptr);
++        OSAddAtomic64((SInt64)((mach_absolute_time() - t0) / 1000), &gCntIopMirrorUs);
++    }
++}
++#endif
++
+ // Copies a frame (src, w x h, pitch) onto head's scan-out, or into the panel's back buffer and flips it on.
+ IOReturn NVDisplayPipe::iopCopyTail(IOService *fb, unsigned head, const volatile unsigned int *src, unsigned w, unsigned h,
+                                     unsigned pitch, bool fromRes)
+@@ -1562,6 +1616,9 @@ IOReturn NVDisplayPipe::iopCopyTail(IOService *fb, unsigned head, const volatile
+         OSAddAtomic64((SInt64)((mach_absolute_time() - tFlip) / 1000), &gCntIopFlipUs);
+         fromRes = true;   // no front-buffer re-copy of this frame: it was flipped, not written onto the panel
+     }
++    // MeowXE3 0069: the same frame, upright, onto external outputs with a buffer of their own (after the panel's flip)
++    if (gIopExtMirror && head == 0 && gNmxVmDisplay && fb->metaCast("NMXIntelGPUFB"))
++        nmxMirrorToExternals(fb, (const uint32_t *)src, w, h, pitch);
+     // the copy source of a VM display becomes its front buffer (a resource's memory can go away under us: not those)
+     if (gNmxVmDisplay && gNmxFrontLock) {
+         // a rotated or resampled frame is not a plain copy of src: never re-copy it raw (0068)
+@@ -1685,6 +1742,10 @@ SYSCTL_INT(_debug, OID_AUTO, nvaccel_iop_scale, CTLFLAG_RW | CTLFLAG_LOCKED, &gI
+ SYSCTL_INT(_debug, OID_AUTO, nvaccel_iop_scale_filter, CTLFLAG_RW | CTLFLAG_LOCKED, &gIopScaleFilter, 0,
+            "MeowXE3 HiDPI: scaled-mode resampling, 1 = bilinear, 0 = nearest pixel");
+ NVACCEL_CNT(nvaccel_iop_scaled,       gCntIopScaled,      "MeowXE3 HiDPI: frames of a scaled mode resampled onto the panel");
++SYSCTL_INT(_debug, OID_AUTO, nvaccel_iop_ext_mirror, CTLFLAG_RW | CTLFLAG_LOCKED, &gIopExtMirror, 0,
++           "MeowXE3: 1 = copy each frame upright onto external outputs with a buffer of their own (NMXGPU 0118), 0 = not");
++NVACCEL_CNT(nvaccel_iop_mirrored,     gCntIopMirrored,    "MeowXE3: frames copied onto an external output");
++NVACCEL_CNT(nvaccel_iop_mirror_us,    gCntIopMirrorUs,    "MeowXE3: total microseconds in the external-output copies");
+ NVACCEL_CNT(nvaccel_iop_copy_skip,    gCntIopCopySkip,    "frames kept on the panel because the surface's newest pixels were not yet in system memory");
+ static int    gIopFlip = 0;
+ static SInt64 gCntIopFlip, gCntIopFlipHome, gCntIopFlipNo[8];
+@@ -1777,6 +1838,9 @@ static void nmxInstallVmSysctls(void)
+     sysctl_register_oid(&sysctl__debug_nvaccel_headless);
+ #endif
+     sysctl_register_oid(&sysctl__debug_nvaccelfb);
++#ifdef NMX_ACCEL
++    sysctl_register_oid(&sysctl__debug_nvaccelwake);
++#endif
+     sysctl_register_oid(&sysctl__debug_nvaccel_vm_alloc);       sysctl_register_oid(&sysctl__debug_nvaccel_vm_alloc_bytes);
+     sysctl_register_oid(&sysctl__debug_nvaccel_vm_dealloc);     sysctl_register_oid(&sysctl__debug_nvaccel_vm_dealloc_bytes);
+     sysctl_register_oid(&sysctl__debug_nvaccel_vm_refused);
+@@ -1794,6 +1858,8 @@ static void nmxInstallVmSysctls(void)
+     sysctl_register_oid(&sysctl__debug_nvaccel_iop_rotate);
+     sysctl_register_oid(&sysctl__debug_nvaccel_iop_scale);      sysctl_register_oid(&sysctl__debug_nvaccel_iop_scale_filter);
+     sysctl_register_oid(&sysctl__debug_nvaccel_iop_scaled);
++    sysctl_register_oid(&sysctl__debug_nvaccel_iop_ext_mirror); sysctl_register_oid(&sysctl__debug_nvaccel_iop_mirrored);
++    sysctl_register_oid(&sysctl__debug_nvaccel_iop_mirror_us);
+     sysctl_register_oid(&sysctl__debug_nvaccel_iop_flip);       sysctl_register_oid(&sysctl__debug_nvaccel_iop_flips);
+     sysctl_register_oid(&sysctl__debug_nvaccel_iop_flip_home);  sysctl_register_oid(&sysctl__debug_nvaccel_iop_flip_lock);
+     sysctl_register_oid(&sysctl__debug_nvaccel_iop_flip_novram); sysctl_register_oid(&sysctl__debug_nvaccel_iop_flip_stale);
+@@ -3012,6 +3078,124 @@ static void nmxVmDisplayPublished(NVAccel *a)
+ }
+ #endif
+ 
++#ifdef NMX_ACCEL
++/*
++ * Hibernation wake. IOAcceleratorFamily2 learns of sleep and wake only from the framebuffer's notifications
++ * (IOAccelDisplayPipe::display_change_handler). NMXIntelGPUFB has no power driver of its own, so after a hibernation
++ * resume the WillSleep/DidWake pairs arrive unbalanced and the accelerator is left disabled (accel+0xc78 bit 0x2
++ * clear -> kIOReturnNotReady): every display-pipe transaction is refused and the picture stays frozen.
++ * IOFramebuffer::deliverFramebufferNotification is protected: call the exported symbol (this in rdi).
++ */
++extern "C" IOReturn nmxFbDeliverNotification(void *fb, int event, void *info)
++    __asm("__ZN13IOFramebuffer30deliverFramebufferNotificationEiPv");
++static IONotifier *gNmxWakeNotifier = nullptr;
++static thread_call_t gNmxWakeCall = nullptr;
++static volatile SInt32 gNmxWakeCount = 0;
++
++/*
++ * wake2. IOAcceleratorFamily2 (25G342) decoded:
++ *  - IOAccelDisplayMachine::display_mode_will_change: nest(+0x10c)++; at 0 -> 1 it disables the accelerator
++ *    (clears accel+0xc78 bit 0x2) and destroys the framebuffer resources.
++ *  - display_mode_did_change: nest--; on reaching 0 it re-enables (sets 0x2) when accel+0x180 != 0.
++ *  - fb notify WillSleep(3): info==0 -> display_mode_will_change on every pipe (nest++), info!=0 -> systemWillSleep()
++ *    (sets 0x10) and sets 0x1.  DidWake(4): info!=0 -> if 0x1: systemDidWake() (clears 0x10) and clears 0x1;
++ *    info==0 -> display_mode_did_change on every pipe (nest--, re-enable at 0).
++ * NMXIntelGPUFB has no power driver, so the pairs come unbalanced: 0x11 (WillSleep info!=0 only) or 0x00 with a
++ * nest left > 0 (WillSleep info==0 only). Restore the healthy state whatever happened: clear the sleep bits with a
++ * DidWake info!=0 when 0x1 is set, then balance the nest with display_mode_did_change until it is 0 (that sets 0x2),
++ * then power the head on as phase 2 did at boot, and verify.
++ */
++static uint32_t nmxNest(NVAccel *a) { return a->fDM ? *(const volatile uint32_t *)((uint8_t *)a->fDM + 0x10c) : 0xffffffffu; }
++static uint8_t nmxFlags(NVAccel *a) { return *(const volatile uint8_t *)((const uint8_t *)a + 0xc78); }
++static void nmxWakeLogState(NVAccel *a, const char *when)
++{
++    if (!a) return;
++    ALOG("wake2 %s: accel+0xc78 = 0x%02x, mode nest = %u, accel+0x180 = %s", when, nmxFlags(a), nmxNest(a),
++         *(void *const volatile *)((const uint8_t *)a + 0x180) ? "set" : "NULL");
++    a->reportPipeGates(when);
++}
++
++static void nmxWakeReenable(const char *why)
++{
++    NVAccel *a = NVAccel::gAccel;
++    if (!a || !a->fFB) { ALOG("wake2 (%s): no accelerator or framebuffer -- nothing to do", why); return; }
++    nmxWakeLogState(a, "before");
++    if (nmxFlags(a) & 0x1) {
++        IOReturn r = nmxFbDeliverNotification(a->fFB, 4 /* kIOFBNotifyDidWake */, (void *)1);
++        ALOG("wake2 (%s): sleep bit 0x1 set -> delivered DidWake(info=1) -> 0x%x, accel+0xc78 now 0x%02x", why, r, nmxFlags(a));
++    }
++    if (gNmxVmDisplay && a->fDM) {
++        if (a->fRegLock) IOLockLock(a->fRegLock);
++        unsigned steps = 0;
++        uint32_t nest = nmxNest(a);
++        if (nest > 16) ALOG("wake2 (%s): implausible mode nest %u -- not balancing it", why, nest);
++        else while (nest > 0 && steps < 16) {
++            a->fDM->display_mode_did_change(0);
++            steps++;
++            uint32_t n2 = nmxNest(a);
++            if (n2 >= nest) { ALOG("wake2 (%s): display_mode_did_change did not lower the nest (%u -> %u)", why, nest, n2); break; }
++            nest = n2;
++        }
++        ALOG("wake2 (%s): balanced the mode nest with %u display_mode_did_change call(s), nest now %u, accel+0xc78 = 0x%02x",
++             why, steps, nmxNest(a), nmxFlags(a));
++        for (unsigned i = 0; i < a->fDM->getFramebufferCount(); i++) a->fDM->framebuffer_did_power_on(i);
++        if (a->fRegLock) IOLockUnlock(a->fRegLock);
++    }
++    OSIncrementAtomic(&gNmxWakeCount);
++    nmxWakeLogState(a, "after");
++    const uint8_t after = nmxFlags(a);
++    if (after & 0x2) ALOG("wake2 (%s): done, accelerator ENABLED (0x%02x)", why, after);
++    else ALOG("wake2 (%s): FAILED, enabled bit 0x2 still clear (0x%02x, nest %u, accel+0x180 %s)", why, after, nmxNest(a),
++              *(void *const volatile *)((const uint8_t *)a + 0x180) ? "set" : "NULL -> family will not enable");
++}
++
++static void nmxWakeWork(thread_call_param_t, thread_call_param_t) { nmxWakeReenable("system wake"); }
++
++static IOReturn nmxSleepWakeHandler(void *, void *, UInt32 msg, IOService *, void *arg, vm_size_t)
++{
++    switch (msg) {
++    case kIOMessageCanSystemSleep:
++        if (arg) acknowledgeSleepWakeNotification(((IOPowerStateChangeNotification *)arg)->powerRef);
++        break;
++    case kIOMessageSystemWillSleep:
++        nmxWakeLogState(NVAccel::gAccel, "system will sleep");
++        // sleep/wake interest clients must acknowledge, or the sleep waits for the timeout
++        if (arg) acknowledgeSleepWakeNotification(((IOPowerStateChangeNotification *)arg)->powerRef);
++        break;
++    case kIOMessageSystemHasPoweredOn:
++        nmxWakeLogState(NVAccel::gAccel, "system has powered on");
++        if (gNmxWakeCall) {
++            uint64_t dl; clock_interval_to_deadline(1500, kMillisecondScale, &dl);
++            thread_call_enter_delayed(gNmxWakeCall, dl);   // after the framebuffer's own resume has run
++            ALOG("wake: system has powered on -- re-enabling the accelerator in 1.5 s");
++        }
++        break;
++    default: break;
++    }
++    return kIOReturnSuccess;
++}
++
++static void nmxWakeInstall(NVAccel *a)
++{
++    if (!gNmxWakeCall) gNmxWakeCall = thread_call_allocate(nmxWakeWork, nullptr);
++    if (!gNmxWakeNotifier) gNmxWakeNotifier = registerSleepWakeInterest(&nmxSleepWakeHandler, a, nullptr);
++    ALOG("wake: sleep/wake interest %s, thread call %s", gNmxWakeNotifier ? "registered" : "NOT registered",
++         gNmxWakeCall ? "ready" : "MISSING");
++}
++
++static int nvaccelwake_sysctl SYSCTL_HANDLER_ARGS
++{
++    int v = gNmxWakeCount;
++    int err = sysctl_handle_int(oidp, &v, 0, req);
++    if (err || req->newptr == 0) return err;
++    if (v == 1) nmxWakeReenable("sysctl debug.nvaccelwake=1");
++    return 0;
++}
++SYSCTL_PROC(_debug, OID_AUTO, nvaccelwake, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED | CTLFLAG_KERN,
++            NULL, 0, nvaccelwake_sysctl, "I",
++            "write 1 (wake2): clear the sleep bits, balance the display mode nest, power the head on; read: re-enables done");
++#endif
++
+ IOReturn NVAccel::callPlatformFunction(const OSSymbol *fn, bool wait, void *p1, void *p2, void *p3, void *p4)
+ {
+     if (fn && p1 && fn->isEqualTo(NVACCEL_SS_FN))

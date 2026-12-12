@@ -1,0 +1,38 @@
+From 04e9121d7ba9db78d0cbed7731ce11a0e70bbf14 Mon Sep 17 00:00:00 2001
+From: meow <meow@local>
+Date: Sun, 13 Dec 2026 04:14:34 +0800
+Subject: [PATCH 6/7] relocate: no silent exit on Mach-O files without old-root
+ references
+
+---
+ package/meowxe3-relocate.sh | 8 ++++----
+ 1 file changed, 4 insertions(+), 4 deletions(-)
+
+diff --git a/package/meowxe3-relocate.sh b/package/meowxe3-relocate.sh
+index d900225..edf0fc1 100755
+--- a/package/meowxe3-relocate.sh
++++ b/package/meowxe3-relocate.sh
+@@ -20,16 +20,16 @@ REAL=$(basename "$(readlink -f "$SRC/nvmtl/libvulkan.dylib")"); cp "$SRC/nvmtl/$
+ ln -s "$REAL" "$DEST/nvmtl/libvulkan.1.dylib"; ln -s libvulkan.1.dylib "$DEST/nvmtl/libvulkan.dylib"
+ sed "s#$SRC/nvmtl/libvulkan_intel.dylib#$NEWROOT/nvmtl/libvulkan_intel.dylib#" "$SRC/nvmtl/intel_icd.json" > "$DEST/nvmtl/intel_icd.json"
+ grep -q "$NEWROOT/nvmtl/libvulkan_intel.dylib" "$DEST/nvmtl/intel_icd.json" || { echo "icd json not rewritten"; exit 1; }
+-find "$DEST" -type f | while read -r m; do
++while read -r m; do
+   file -b "$m" | grep -q Mach-O || continue
+   dir=$(dirname "$m")
+-  id=$(otool -D "$m" | sed -n 2p)
++  id=$(otool -D "$m" | sed -n 2p || true)
+   case "$id" in "$SRC"/*) install_name_tool -id "$NEWROOT${id#$SRC}" "$m" 2>/dev/null ;; esac
+-  otool -L "$m" | tail -n +2 | awk '{print $1}' | grep "^$SRC/" | while read -r dep; do
++  { otool -L "$m" | tail -n +2 | awk '{print $1}' | grep "^$SRC/" || true; } | while read -r dep; do
+     rel=$(python3 -c 'import os,sys;print(os.path.relpath(sys.argv[1],sys.argv[2]))' "$DEST${dep#$SRC}" "$dir")
+     install_name_tool -change "$dep" "@loader_path/$rel" "$m" 2>/dev/null
+   done
+-done
++done < <(find "$DEST" -type f)
+ left=0
+ while read -r m; do file -b "$m" | grep -q Mach-O || continue; n=$(otool -L "$m" | tail -n +2 | grep -c "$SRC/" || true); left=$((left+n)); done < <(find "$DEST" -type f)
+ [ "$left" = 0 ] || { echo "Mach-O references to $SRC remain: $left"; exit 1; }
+-- 
+2.53.0
+

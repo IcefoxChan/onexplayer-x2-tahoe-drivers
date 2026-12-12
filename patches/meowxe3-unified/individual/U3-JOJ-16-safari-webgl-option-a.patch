@@ -1,0 +1,479 @@
+From 8c73107924bc3a72cf800a353aaf6f0fb5b588c2 Mon Sep 17 00:00:00 2001
+From: meow <meow@local>
+Date: Sun, 13 Dec 2026 04:11:42 +0800
+Subject: [PATCH 1/4] JOJ-16 Safari WebGL Option A: plugin root from the loaded
+ image (CoreTypes MeowXE3 relocation), in-process AIR translation in
+ sandboxes, quiet sysctl fallbacks
+
+---
+ package/meowxe3-relocate.sh | 39 +++++++++++++++
+ plugin/NVMTLDevice.m        | 11 +++--
+ plugin/NVMTLLibraryLoad.m   | 29 ++++++++---
+ plugin/NVMTLObjects.m       |  6 +--
+ plugin/nvmtl_gpu_root.h     | 98 +++++++++++++++++++++++++++++++++++++
+ plugin/nvmtl_vk.c           | 17 +++----
+ 6 files changed, 175 insertions(+), 25 deletions(-)
+ create mode 100755 package/meowxe3-relocate.sh
+ create mode 100644 plugin/nvmtl_gpu_root.h
+
+diff --git a/package/meowxe3-relocate.sh b/package/meowxe3-relocate.sh
+new file mode 100755
+index 0000000..8e05b91
+--- /dev/null
++++ b/package/meowxe3-relocate.sh
+@@ -0,0 +1,39 @@
++#!/bin/bash
++# MeowXE3 (JOJ-16, Safari WebGL Option A): stage a copy of the NVMTL plugin and its Vulkan stack that WebKit's GPU
++# process may map code from, WITHOUT installing anything.
++#   meowxe3-relocate.sh <dest-staging-dir> [src-root=/Library/GPUBundles] [plugin-binary]
++# Result: <dest>/NVMTLDriver.bundle, <dest>/nvmtl/{libvulkan*,libvulkan_intel,libdrm.2,intel_icd.json}, every Mach-O
++# reference to /Library/GPUBundles rewritten to @loader_path, ad-hoc signed.
++# Install (needs the owner's OK; Filesystem Protections must stay disabled):
++#   sudo ditto <dest> /System/Library/CoreServices/CoreTypes.bundle/Contents/Library/MeowXE3
++#   NMXAccel Info.plist personality: MetalPluginName = ../CoreServices/CoreTypes.bundle/Contents/Library/MeowXE3/NVMTLDriver
++#   (relative to /System/Library/Extensions), then rebuild the kext collection. /Library/GPUBundles stays as is for
++#   non-sandboxed apps; data files (nvmtl-allow.txt, nvrm610.conf, drirc) may stay there: the profile allows reading it.
++set -euo pipefail
++DEST=${1:?dest}; SRC=${2:-/Library/GPUBundles}; PLUGIN=${3:-}
++NEWROOT=/System/Library/CoreServices/CoreTypes.bundle/Contents/Library/MeowXE3
++rm -rf "$DEST"; mkdir -p "$DEST/nvmtl"
++ditto "$SRC/NVMTLDriver.bundle" "$DEST/NVMTLDriver.bundle"
++[ -n "$PLUGIN" ] && cp "$PLUGIN" "$DEST/NVMTLDriver.bundle/Contents/MacOS/NVMTLDriver"
++for f in libdrm.2.dylib libvulkan_intel.dylib; do cp "$SRC/nvmtl/$f" "$DEST/nvmtl/"; done
++REAL=$(basename "$(readlink -f "$SRC/nvmtl/libvulkan.dylib")"); cp "$SRC/nvmtl/$REAL" "$DEST/nvmtl/"
++ln -s "$REAL" "$DEST/nvmtl/libvulkan.1.dylib"; ln -s libvulkan.1.dylib "$DEST/nvmtl/libvulkan.dylib"
++sed "s#$SRC/nvmtl/libvulkan_intel.dylib#$NEWROOT/nvmtl/libvulkan_intel.dylib#" "$SRC/nvmtl/intel_icd.json" > "$DEST/nvmtl/intel_icd.json"
++grep -q "$NEWROOT/nvmtl/libvulkan_intel.dylib" "$DEST/nvmtl/intel_icd.json" || { echo "icd json not rewritten"; exit 1; }
++find "$DEST" -type f | while read -r m; do
++  file -b "$m" | grep -q Mach-O || continue
++  dir=$(dirname "$m")
++  id=$(otool -D "$m" | sed -n 2p)
++  case "$id" in "$SRC"/*) install_name_tool -id "$NEWROOT${id#$SRC}" "$m" 2>/dev/null ;; esac
++  otool -L "$m" | tail -n +2 | awk '{print $1}' | grep "^$SRC/" | while read -r dep; do
++    rel=$(python3 -c 'import os,sys;print(os.path.relpath(sys.argv[1],sys.argv[2]))' "$DEST${dep#$SRC}" "$dir")
++    install_name_tool -change "$dep" "@loader_path/$rel" "$m" 2>/dev/null
++  done
++done
++left=0
++while read -r m; do file -b "$m" | grep -q Mach-O || continue; n=$(otool -L "$m" | tail -n +2 | grep -c "$SRC/" || true); left=$((left+n)); done < <(find "$DEST" -type f)
++[ "$left" = 0 ] || { echo "Mach-O references to $SRC remain: $left"; exit 1; }
++find "$DEST/nvmtl" -name '*.dylib' -type f -exec codesign -fs - {} \; 2>/dev/null
++find "$DEST/NVMTLDriver.bundle/Contents/MacOS" -name '*.dylib' -type f -exec codesign -fs - {} \; 2>/dev/null
++codesign -fs - "$DEST/NVMTLDriver.bundle" 2>/dev/null
++codesign --verify --strict --deep "$DEST/NVMTLDriver.bundle" && echo "staged OK: $DEST (for $NEWROOT)"
+diff --git a/plugin/NVMTLDevice.m b/plugin/NVMTLDevice.m
+index 832fad4..c14305f 100644
+--- a/plugin/NVMTLDevice.m
++++ b/plugin/NVMTLDevice.m
+@@ -22,6 +22,7 @@
+ #include <time.h>
+ #include "nvmtl_sample_positions.h"
+ #include "nvmtl_log_failure.h"
++#include "nvmtl_gpu_root.h"
+ #include <sys/sysctl.h>
+ #ifndef NVMTL_RELEASE
+ #define NVMTL_RELEASE 0
+@@ -216,7 +217,7 @@ static nvk_queue *nvmtl_device_queue(void) {
+ static bool nvmtl_accel_armed(void)
+ {
+     int v = 0; size_t n = sizeof v;
+-    if (sysctlbyname("debug.nvaccelfb", &v, &n, NULL, 0) != 0) return false;
++    if (nvmtl_sysctl_quiet("debug.nvaccelfb", &v, &n) != 0) return false;
+     return v != 0;
+ }
+ #include <dlfcn.h>
+@@ -364,11 +365,11 @@ static bool nvmtl_process_is_allowed(void)
+     // once the accelerator is armed (the "!WindowServer" line below)
+     { int hv = 0; size_t hn = sizeof hv;
+       const char *hname = nvmtl_vk_vendor() != 0x10de ? "debug.nmxaccel_headless" : "debug.nvaccel_headless";
+-      if (!strcmp(me, "WindowServer") && (sysctlbyname(hname, &hv, &hn, NULL, 0) != 0 || hv)) {
++      if (!strcmp(me, "WindowServer") && (nvmtl_sysctl_quiet(hname, &hv, &hn) != 0 || hv)) {
+           nvlog("  headless GPU: no device for WindowServer (it composites on the GPU that owns the display)"); return false; } }
+     if (getenv("NVMTL_ENABLE")) return true;
+     if (!strcmp(me, "mtlprobe") || !strcmp(me, "nvmtltest") || !strcmp(me, "nvmtlrender")) return true;
+-    FILE *f = fopen("/Library/GPUBundles/nvmtl-allow.txt", "r");
++    FILE *f = fopen(NVMTL_GPU_PATH("nvmtl-allow.txt"), "r");
+     if (!f) f = fopen("/Library/Extensions/nvmtl-allow.txt", "r");
+     if (!f) { nvlog("  no allow-list readable from this process: no device for %s (cannot read nvmtl-allow.txt)", me); return false; }
+     char line[256]; bool ok = false;
+@@ -466,7 +467,7 @@ static void nvmtl_install_hw_resource_pools(id dev)
+ }
+ 
+ - (void)nvmtlProbeGPUPass {
+-    if (access("/Library/GPUBundles/nvmtl-gpupass-probe", F_OK) != 0) return;
++    if (access(NVMTL_GPU_PATH("nvmtl-gpupass-probe"), F_OK) != 0) return;
+     static int done = 0; if (done) return; done = 1;
+     if (nvmtl_vk_init()) { nvlog("gpupass probe: Vulkan is down in this process — cannot answer"); return; }
+     NSString *p = @"/System/Library/Frameworks/CoreDisplay.framework/Versions/A/Resources/default.metallib";
+@@ -1565,7 +1566,7 @@ void nvmtl_gl_tag_reflection(id refl, MTLRenderPipelineDescriptor *d);
+ // serial behaviour.
+ static int nvmtl_sysctl_int(const char *name) {
+     int value = 0; size_t size = sizeof value;
+-    return sysctlbyname(name, &value, &size, NULL, 0) == 0 && size == sizeof value ? value : 0;
++    return nvmtl_sysctl_quiet(name, &value, &size) == 0 && size == sizeof value ? value : 0;
+ }
+ static NSInteger nvmtl_pipeline_compile_width(void) {
+     const char *e = getenv("NVMTL_PIPELINE_THREADS");
+diff --git a/plugin/NVMTLLibraryLoad.m b/plugin/NVMTLLibraryLoad.m
+index 1d93be0..9ab8d46 100644
+--- a/plugin/NVMTLLibraryLoad.m
++++ b/plugin/NVMTLLibraryLoad.m
+@@ -22,13 +22,13 @@ extern char **environ;
+ void nvlog(const char *fmt, ...);
+ 
+ #import <CommonCrypto/CommonDigest.h>
+-#define NVMTL_AIR_OPT   "/Library/GPUBundles/nvmtl/air-opt"
++#define NVMTL_AIR_OPT   NVMTL_GPU_PATH("nvmtl/air-opt")
+ #include <unistd.h>
+ static inline const char *nvmtl_pick_ll(const char *staged, const char *dev) {
+     return access(staged, R_OK) == 0 ? staged : dev;
+ }
+ #ifndef NVMTL_XLATE_LIB
+-#define NVMTL_XLATE_LIB nvmtl_pick_ll("/Library/GPUBundles/nvmtl/libnvmtl_translate.dylib", \
++#define NVMTL_XLATE_LIB nvmtl_pick_ll(NVMTL_GPU_PATH("nvmtl/libnvmtl_translate.dylib"), \
+                                       "/Library/GPUBundles/nvmtl/libnvmtl_translate.dylib")
+ #endif
+ 
+@@ -107,7 +107,7 @@ static int nvmtl_xlate_ready(void) {
+         void *h = dlopen(xpath, RTLD_NOW | RTLD_LOCAL);
+         if (h) nvmtl_translator_cache_tag(xpath, gXlateTag, sizeof gXlateTag);
+         if (!getenv("NVMTL_NO_AIR_UNROLL")) strlcat(gXlateTag, "-u2", sizeof gXlateTag);
+-        if (!h) { nvlog("translate: dlopen(%s): %s", NVMTL_XLATE_LIB, dlerror()); return; }
++        if (!h) { nvlog("translate: dlopen(%s): %s%s", xpath, dlerror(), nvmtl_sandboxed() ? " (sandboxed: the plugin root must be a path this profile maps code from)" : ""); return; }
+         xlate = (nvmtl_translate_fn)dlsym(h, "nvmtl_translate");
+         { char tid[1200];
+           nvlog("translate: opened %s (cache tag %s)%s", nvmtl_image_ident((const void *)xlate, tid, sizeof tid), gXlateTag,
+@@ -151,12 +151,13 @@ static NSString *nvmtl_aircache_dir(void) {
+     dispatch_once(&once, ^{
+         const char *e = getenv("NVMTL_AIRCACHE");
+         if (e) { dir = @(e); return; }
+-        if (access(NVMTL_AIRCACHE_DIR, W_OK) == 0) { dir = @NVMTL_AIRCACHE_DIR; return; }
+-        NSArray *c = NSSearchPathForDirectoriesInDomains(NSCachesDirectory, NSUserDomainMask, YES);
++        const int sandboxed = nvmtl_sandboxed();   // MeowXE3: no write probes the GPU-process profile would report
++        if (!sandboxed && access(NVMTL_AIRCACHE_DIR, W_OK) == 0) { dir = @NVMTL_AIRCACHE_DIR; return; }
++        NSArray *c = sandboxed ? nil : NSSearchPathForDirectoriesInDomains(NSCachesDirectory, NSUserDomainMask, YES);
+         NSString *base = c.count ? c[0] : NSTemporaryDirectory();
+         dir = [base stringByAppendingPathComponent:@"nvmtl/aircache"];
+-        [[NSFileManager defaultManager] createDirectoryAtPath:dir withIntermediateDirectories:YES attributes:nil error:nil];
+-        if (access(dir.fileSystemRepresentation, W_OK) != 0) {
++        if (!sandboxed) [[NSFileManager defaultManager] createDirectoryAtPath:dir withIntermediateDirectories:YES attributes:nil error:nil];
++        if (sandboxed || access(dir.fileSystemRepresentation, W_OK) != 0) {
+             char ucd[PATH_MAX];
+             const size_t n = confstr(_CS_DARWIN_USER_CACHE_DIR, ucd, sizeof ucd);
+             NSString *alt = (n > 0 && n <= sizeof ucd) ? [@(ucd) stringByAppendingPathComponent:@"nvmtl/aircache"] : nil;
+@@ -381,14 +382,25 @@ static NSString *nvmtl_aircache_path(NSData *air) {
+             nvmtl_air_unroll_wanted(air) ? @"u2.ll" : @"ll"];
+ }
+ 
++/* MeowXE3: 1 when air-opt may run here. A sandboxed process (WebKit's GPU process) may not exec it: AIR is then
++   translated in-process only (air-runtime/libLLVM.dylib); asked once, without a sandbox violation report. */
++static BOOL nvmtl_air_opt_usable(void) {
++    static dispatch_once_t once; static BOOL usable;
++    dispatch_once(&once, ^{
++        usable = access(NVMTL_AIR_OPT, X_OK) == 0 && nvmtl_may_exec(NVMTL_AIR_OPT);
++        if (!usable) nvlog("library: air-opt %s: AIR translation stays in-process", nvmtl_sandboxed() ? "may not be spawned in this sandbox" : "is not installed");
++    });
++    return usable;
++}
+ static BOOL nvmtl_run_air_opt(const char *input, const char *output) {
++    if (!nvmtl_air_opt_usable()) return NO;
+     posix_spawn_file_actions_t actions;
+     int rc = posix_spawn_file_actions_init(&actions);
+     if (rc) return NO;
+     rc = posix_spawn_file_actions_addopen(&actions, STDOUT_FILENO, "/dev/null", O_WRONLY, 0);
+     if (!rc) rc = posix_spawn_file_actions_addopen(&actions, STDERR_FILENO, "/dev/null", O_WRONLY, 0);
+     pid_t child = -1;
+-    char *argv[] = { NVMTL_AIR_OPT, "-S", (char *)input, "-o", (char *)output, NULL };
++    char *argv[] = { (char *)NVMTL_AIR_OPT, "-S", (char *)input, "-o", (char *)output, NULL };
+     if (!rc) rc = posix_spawn(&child, NVMTL_AIR_OPT, &actions, NULL, argv, environ);
+     posix_spawn_file_actions_destroy(&actions);
+     if (rc) { nvlog("library: air-opt spawn failed: %s", strerror(rc)); return NO; }
+@@ -562,6 +574,7 @@ static NSString *nvmtl_air_to_text(NSData *air) {
+         return memoryIR;
+     }
+ 
++    if (!nvmtl_air_opt_usable()) { nvlog("library: in-memory AIR reader failed and air-opt is unusable here (%lu bytes of AIR)", (unsigned long)air.length); return nil; }
+     NSString *dir = NSTemporaryDirectory();
+     NSString *inp = [dir stringByAppendingPathComponent:[NSString stringWithFormat:@"nvmtl-%d-%p.air", getpid(), air]];
+     NSString *outp = [inp stringByAppendingPathExtension:@"ll"];
+diff --git a/plugin/NVMTLObjects.m b/plugin/NVMTLObjects.m
+index 83314ce..b72dd3d 100644
+--- a/plugin/NVMTLObjects.m
++++ b/plugin/NVMTLObjects.m
+@@ -101,7 +101,7 @@ __attribute__((constructor)) static void nvmtl_conf_knobs(void)
+           free(dup); }
+       unsetenv("NVMTL_CONF_SET"); }
+     char recbuf[2048]; size_t recn = 0; recbuf[0] = 0;
+-    FILE *f = fopen("/Library/GPUBundles/nvmtl/nvrm610.conf", "r");
++    FILE *f = fopen(NVMTL_GPU_PATH("nvmtl/nvrm610.conf"), "r");
+     if (!f) { if (forgot) nvlog("conf: forgot %u inherited knob(s); no conf file", forgot); return; }
+     char line[512];
+     unsigned took = 0;
+@@ -125,7 +125,7 @@ __attribute__((constructor)) static void nvmtl_conf_knobs(void)
+     }
+     fclose(f);
+     if (recn) setenv("NVMTL_CONF_SET", recbuf, 1);
+-    if (took || forgot) nvlog("conf: %u knob(s) read from /Library/GPUBundles/nvmtl/nvrm610.conf, %u inherited conf knob(s) forgotten first (the environment still wins)", took, forgot);
++    if (took || forgot) nvlog("conf: %u knob(s) read from %s, %u inherited conf knob(s) forgotten first (the environment still wins)", took, NVMTL_GPU_PATH("nvmtl/nvrm610.conf"), forgot);
+ }
+ static int nvmtl_dontcare_clears(void) {
+     static int on = -1;
+@@ -4908,7 +4908,7 @@ destinationBytesPerImage:(NSUInteger)img options:(MTLBlitOption)opt {
+ // then prepares the next frame while the GPU draws this one.
+ static int nvmtl_flips_ordered(void) {
+     int v = 0; size_t n = sizeof v;
+-    return sysctlbyname("debug.nmxfb_blob_ordered", &v, &n, NULL, 0) == 0 && v == 1;
++    return nvmtl_sysctl_quiet("debug.nmxfb_blob_ordered", &v, &n) == 0 && v == 1;
+ }
+ // MeowXE3: with ordered flips WindowServer does not wait at all. Here a command buffer counts as scheduled only when
+ // the submission thread reaches it, after the earlier ones' fences, so waitUntilScheduled still waited for the previous
+diff --git a/plugin/nvmtl_gpu_root.h b/plugin/nvmtl_gpu_root.h
+new file mode 100644
+index 0000000..a0b77fe
+--- /dev/null
++++ b/plugin/nvmtl_gpu_root.h
+@@ -0,0 +1,98 @@
++/*
++ * MeowXE3 (JOJ-16, Safari WebGL Option A): one root for the plugin's code and data, and quiet fallbacks for what a
++ * sandboxed process (WebKit's GPU process under com.apple.WebKit.GPUProcess.sb) may not do.
++ *
++ * Root: the directory that holds NVMTLDriver.bundle, taken from the image this code was loaded from. The installed
++ * plugin lives in /Library/GPUBundles; the copy for sandboxed processes lives in
++ * /System/Library/CoreServices/CoreTypes.bundle/Contents/Library/MeowXE3 (a firmlink to the Data volume that the
++ * stock GPU-process profile lets map executable code from). NVMTL_GPU_ROOT overrides it. A file missing under the
++ * root falls back to its /Library/GPUBundles copy (data files there stay readable in the sandbox).
++ *
++ * Sandbox: process-exec (air-opt) and the debug.* sysctls are denied there. A denied sysctl is asked once per name
++ * and process, then answered with the caller's default; air-opt is not spawned when the sandbox refuses it, so AIR
++ * translation stays in-process (air-runtime/libLLVM.dylib + libnvmtl_translate.dylib beside the plugin).
++ */
++#ifndef NVMTL_GPU_ROOT_H
++#define NVMTL_GPU_ROOT_H
++#include <dlfcn.h>
++#include <errno.h>
++#include <limits.h>
++#include <stdio.h>
++#include <stdlib.h>
++#include <string.h>
++#include <unistd.h>
++#include <sys/stat.h>
++#include <sys/sysctl.h>
++#include <dispatch/dispatch.h>
++#include <os/lock.h>
++
++#define NVMTL_LEGACY_ROOT "/Library/GPUBundles"
++#define NVMTL_MEOW_ROOT   "/System/Library/CoreServices/CoreTypes.bundle/Contents/Library/MeowXE3"
++
++void nvlog(const char *fmt, ...);
++extern int sandbox_check(pid_t pid, const char *operation, int type, ...);
++#define NVMTL_SB_FILTER_PATH 1
++#define NVMTL_SB_CHECK_NO_REPORT 0x40000000
++
++static char g_nvmtl_root[PATH_MAX];
++static void nvmtl_gpu_root_init(void) {
++    const char *e = getenv("NVMTL_GPU_ROOT");
++    struct stat st;
++    if (e && e[0] == '/' && stat(e, &st) == 0 && S_ISDIR(st.st_mode)) { strlcpy(g_nvmtl_root, e, sizeof g_nvmtl_root); return; }
++    Dl_info info;
++    if (dladdr((const void *)&nvmtl_gpu_root_init, &info) && info.dli_fname) {
++        const char *b = strstr(info.dli_fname, "/NVMTLDriver.bundle/");
++        if (b && b > info.dli_fname && (size_t)(b - info.dli_fname) < sizeof g_nvmtl_root) {
++            memcpy(g_nvmtl_root, info.dli_fname, (size_t)(b - info.dli_fname));
++            g_nvmtl_root[b - info.dli_fname] = 0;
++            return;
++        }
++    }
++    strlcpy(g_nvmtl_root, NVMTL_LEGACY_ROOT, sizeof g_nvmtl_root);
++}
++static const char *nvmtl_gpu_root(void) {
++    static dispatch_once_t once;
++    dispatch_once(&once, ^{ nvmtl_gpu_root_init(); });
++    return g_nvmtl_root;
++}
++/* rel under the plugin's root when it exists there, else under /Library/GPUBundles */
++static void nvmtl_gpu_resolve(const char *rel, char *out, size_t cap) {
++    snprintf(out, cap, "%s/%s", nvmtl_gpu_root(), rel);
++    if (access(out, F_OK) != 0 && strcmp(nvmtl_gpu_root(), NVMTL_LEGACY_ROOT) != 0)
++        snprintf(out, cap, "%s/%s", NVMTL_LEGACY_ROOT, rel);
++}
++/* resolved once per call site; rel must be a literal */
++#define NVMTL_GPU_PATH(rel) ({ static char nvmtl_p_[PATH_MAX]; static dispatch_once_t nvmtl_o_; \
++    dispatch_once(&nvmtl_o_, ^{ nvmtl_gpu_resolve((rel), nvmtl_p_, sizeof nvmtl_p_); }); (const char *)nvmtl_p_; })
++
++static int nvmtl_sandboxed(void) {
++    static int s = -1;
++    if (s < 0) s = sandbox_check(getpid(), NULL, 0) != 0;
++    return s;
++}
++/* 1 when this process may exec path; asks the sandbox without a violation report */
++static int nvmtl_may_exec(const char *path) {
++    if (!nvmtl_sandboxed()) return 1;
++    return sandbox_check(getpid(), "process-exec", NVMTL_SB_FILTER_PATH | NVMTL_SB_CHECK_NO_REPORT, path) == 0;
++}
++/* sysctlbyname that remembers a refusal: a name the sandbox denied is not asked again in this process (one report,
++   one log line), and the caller keeps its default */
++static int nvmtl_sysctl_quiet(const char *name, void *val, size_t *len) {
++    static os_unfair_lock lock = OS_UNFAIR_LOCK_INIT;
++    static const char *denied[16]; static unsigned ndenied;
++    os_unfair_lock_lock(&lock);
++    for (unsigned i = 0; i < ndenied; i++) if (!strcmp(denied[i], name)) { os_unfair_lock_unlock(&lock); errno = EPERM; return -1; }
++    os_unfair_lock_unlock(&lock);
++    const int r = sysctlbyname(name, val, len, NULL, 0);
++    if (r != 0 && (errno == EPERM || errno == EACCES)) {
++        const int saved = errno; int first = 1;
++        os_unfair_lock_lock(&lock);
++        for (unsigned i = 0; i < ndenied; i++) if (!strcmp(denied[i], name)) first = 0;
++        if (first && ndenied < sizeof denied / sizeof *denied) denied[ndenied++] = name;
++        os_unfair_lock_unlock(&lock);
++        if (first) nvlog("sysctl %s is not readable in this process (sandbox): using the default", name);
++        errno = saved;
++    }
++    return r;
++}
++#endif
+diff --git a/plugin/nvmtl_vk.c b/plugin/nvmtl_vk.c
+index 627ce45..93dcad2 100644
+--- a/plugin/nvmtl_vk.c
++++ b/plugin/nvmtl_vk.c
+@@ -56,8 +56,7 @@ static pthread_mutex_t g_gpu_clock_lock = PTHREAD_MUTEX_INITIALIZER;
+ static inline const char *nvmtl_pick_vk(const char *staged, const char *dev) {
+     return access(staged, R_OK) == 0 ? staged : dev;
+ }
+-#define NVMTL_LOADER nvmtl_pick_vk("/Library/GPUBundles/nvmtl/libvulkan.dylib", \
+-                                   "/Library/GPUBundles/nvmtl/libvulkan.dylib")
++#define NVMTL_LOADER nvmtl_pick_vk(NVMTL_GPU_PATH("nvmtl/libvulkan.dylib"), "/Library/GPUBundles/nvmtl/libvulkan.dylib")
+ /*
+  * The Vulkan driver under this process's Metal device follows the GPU it runs on: NVK for NVIDIA (the NVAccel
+  * accelerator), RADV for AMD and ANV for Intel (NMXAccel, the accelerator for the GPUs NMXGPU drives).
+@@ -99,18 +98,18 @@ uint16_t nvmtl_vk_vendor(void)
+ }
+ static const char *nvmtl_vk_icd_json(void) {
+     switch (nvmtl_vk_vendor()) {
+-    case 0x1002: return "/Library/GPUBundles/nvmtl/radeon_icd.json";
+-    case 0x8086: return "/Library/GPUBundles/nvmtl/intel_icd.json";
+-    default:     return "/Library/GPUBundles/nvmtl/nvk_icd.json";
++    case 0x1002: return NVMTL_GPU_PATH("nvmtl/radeon_icd.json");
++    case 0x8086: return NVMTL_GPU_PATH("nvmtl/intel_icd.json");
++    default:     return NVMTL_GPU_PATH("nvmtl/nvk_icd.json");
+     }
+ }
+ #define NVMTL_ICD    nvmtl_vk_icd_json()
+ static inline const char *nvmtl_icd_lib_path(void) {
+     const char *e = getenv("NVMTL_ICD_LIB"); if (e && access(e, R_OK) == 0) return e;
+     switch (nvmtl_vk_vendor()) {
+-    case 0x1002: return "/Library/GPUBundles/nvmtl/libvulkan_radeon.dylib";
+-    case 0x8086: return "/Library/GPUBundles/nvmtl/libvulkan_intel.dylib";
+-    default:     return "/Library/GPUBundles/nvmtl/libvulkan_nouveau.dylib";
++    case 0x1002: return NVMTL_GPU_PATH("nvmtl/libvulkan_radeon.dylib");
++    case 0x8086: return NVMTL_GPU_PATH("nvmtl/libvulkan_intel.dylib");
++    default:     return NVMTL_GPU_PATH("nvmtl/libvulkan_nouveau.dylib");
+     }
+ }
+ #define NVMTL_ICD_LIB nvmtl_icd_lib_path()
+@@ -4163,7 +4162,7 @@ int nvmtl_vk_cmd_dispatch_sass(nvk_cmdbuf *c,
+     if (!looked) {
+ 
+         const char *path = getenv("NVMTL_NVK_DYLIB");
+-        void *h = dlopen(path && *path ? path : "/Library/GPUBundles/nvmtl/libvulkan_nouveau.dylib",
++        void *h = dlopen(path && *path ? path : NVMTL_GPU_PATH("nvmtl/libvulkan_nouveau.dylib"),
+                          RTLD_NOW | RTLD_LOCAL);
+         looked = 1;
+         if (!h) nvlog("sass dispatch: cannot open NVK: %s", dlerror());
+-- 
+2.53.0
+
+
+From 3b269acda0e0c217d646f7ab44b49e95fcbc8d05 Mon Sep 17 00:00:00 2001
+From: meow <meow@local>
+Date: Sun, 13 Dec 2026 04:13:15 +0800
+Subject: [PATCH 2/4] relocate: plain copy (ditto keeps attributes a user copy
+ may not set)
+
+---
+ package/meowxe3-relocate.sh | 2 +-
+ 1 file changed, 1 insertion(+), 1 deletion(-)
+
+diff --git a/package/meowxe3-relocate.sh b/package/meowxe3-relocate.sh
+index 8e05b91..5b564a6 100755
+--- a/package/meowxe3-relocate.sh
++++ b/package/meowxe3-relocate.sh
+@@ -13,7 +13,7 @@ set -euo pipefail
+ DEST=${1:?dest}; SRC=${2:-/Library/GPUBundles}; PLUGIN=${3:-}
+ NEWROOT=/System/Library/CoreServices/CoreTypes.bundle/Contents/Library/MeowXE3
+ rm -rf "$DEST"; mkdir -p "$DEST/nvmtl"
+-ditto "$SRC/NVMTLDriver.bundle" "$DEST/NVMTLDriver.bundle"
++cp -RP "$SRC/NVMTLDriver.bundle" "$DEST/NVMTLDriver.bundle"; xattr -rc "$DEST" 2>/dev/null || true; chmod -R u+w "$DEST"
+ [ -n "$PLUGIN" ] && cp "$PLUGIN" "$DEST/NVMTLDriver.bundle/Contents/MacOS/NVMTLDriver"
+ for f in libdrm.2.dylib libvulkan_intel.dylib; do cp "$SRC/nvmtl/$f" "$DEST/nvmtl/"; done
+ REAL=$(basename "$(readlink -f "$SRC/nvmtl/libvulkan.dylib")"); cp "$SRC/nvmtl/$REAL" "$DEST/nvmtl/"
+-- 
+2.53.0
+
+
+From 2c2ce7fd1ff5cf5b3e17040b69a2ca211b3d127a Mon Sep 17 00:00:00 2001
+From: meow <meow@local>
+Date: Sun, 13 Dec 2026 04:13:52 +0800
+Subject: [PATCH 3/4] relocate: verify every re-signed dylib
+
+---
+ package/meowxe3-relocate.sh | 6 ++++--
+ 1 file changed, 4 insertions(+), 2 deletions(-)
+
+diff --git a/package/meowxe3-relocate.sh b/package/meowxe3-relocate.sh
+index 5b564a6..d900225 100755
+--- a/package/meowxe3-relocate.sh
++++ b/package/meowxe3-relocate.sh
+@@ -33,7 +33,9 @@ done
+ left=0
+ while read -r m; do file -b "$m" | grep -q Mach-O || continue; n=$(otool -L "$m" | tail -n +2 | grep -c "$SRC/" || true); left=$((left+n)); done < <(find "$DEST" -type f)
+ [ "$left" = 0 ] || { echo "Mach-O references to $SRC remain: $left"; exit 1; }
+-find "$DEST/nvmtl" -name '*.dylib' -type f -exec codesign -fs - {} \; 2>/dev/null
+-find "$DEST/NVMTLDriver.bundle/Contents/MacOS" -name '*.dylib' -type f -exec codesign -fs - {} \; 2>/dev/null
++while read -r m; do
++  codesign -fs - "$m" 2>/dev/null || true
++  codesign --verify --strict "$m" 2>/dev/null || { codesign -fs - "$m" && codesign --verify --strict "$m"; } || { echo "cannot sign $m"; exit 1; }
++done < <(find "$DEST/nvmtl" "$DEST/NVMTLDriver.bundle/Contents/MacOS" -name '*.dylib' -type f)
+ codesign -fs - "$DEST/NVMTLDriver.bundle" 2>/dev/null
+ codesign --verify --strict --deep "$DEST/NVMTLDriver.bundle" && echo "staged OK: $DEST (for $NEWROOT)"
+-- 
+2.53.0
+
+
+From 34739ea473520bfd01216e52ff79bb4f41545f0e Mon Sep 17 00:00:00 2001
+From: meow <meow@local>
+Date: Sun, 13 Dec 2026 04:14:34 +0800
+Subject: [PATCH 4/4] relocate: no silent exit on Mach-O files without old-root
+ references
+
+---
+ package/meowxe3-relocate.sh | 8 ++++----
+ 1 file changed, 4 insertions(+), 4 deletions(-)
+
+diff --git a/package/meowxe3-relocate.sh b/package/meowxe3-relocate.sh
+index d900225..edf0fc1 100755
+--- a/package/meowxe3-relocate.sh
++++ b/package/meowxe3-relocate.sh
+@@ -20,16 +20,16 @@ REAL=$(basename "$(readlink -f "$SRC/nvmtl/libvulkan.dylib")"); cp "$SRC/nvmtl/$
+ ln -s "$REAL" "$DEST/nvmtl/libvulkan.1.dylib"; ln -s libvulkan.1.dylib "$DEST/nvmtl/libvulkan.dylib"
+ sed "s#$SRC/nvmtl/libvulkan_intel.dylib#$NEWROOT/nvmtl/libvulkan_intel.dylib#" "$SRC/nvmtl/intel_icd.json" > "$DEST/nvmtl/intel_icd.json"
+ grep -q "$NEWROOT/nvmtl/libvulkan_intel.dylib" "$DEST/nvmtl/intel_icd.json" || { echo "icd json not rewritten"; exit 1; }
+-find "$DEST" -type f | while read -r m; do
++while read -r m; do
+   file -b "$m" | grep -q Mach-O || continue
+   dir=$(dirname "$m")
+-  id=$(otool -D "$m" | sed -n 2p)
++  id=$(otool -D "$m" | sed -n 2p || true)
+   case "$id" in "$SRC"/*) install_name_tool -id "$NEWROOT${id#$SRC}" "$m" 2>/dev/null ;; esac
+-  otool -L "$m" | tail -n +2 | awk '{print $1}' | grep "^$SRC/" | while read -r dep; do
++  { otool -L "$m" | tail -n +2 | awk '{print $1}' | grep "^$SRC/" || true; } | while read -r dep; do
+     rel=$(python3 -c 'import os,sys;print(os.path.relpath(sys.argv[1],sys.argv[2]))' "$DEST${dep#$SRC}" "$dir")
+     install_name_tool -change "$dep" "@loader_path/$rel" "$m" 2>/dev/null
+   done
+-done
++done < <(find "$DEST" -type f)
+ left=0
+ while read -r m; do file -b "$m" | grep -q Mach-O || continue; n=$(otool -L "$m" | tail -n +2 | grep -c "$SRC/" || true); left=$((left+n)); done < <(find "$DEST" -type f)
+ [ "$left" = 0 ] || { echo "Mach-O references to $SRC remain: $left"; exit 1; }
+-- 
+2.53.0
+

@@ -1,0 +1,8 @@
+userspace diffs (-p1) apply on nvmd tree b7dbcf5 (= nullmoth/nvidia-macos-driver d96eaca + ericek 0001-0047 + MeowXE3 0048-0065
+          + IcefoxChan b370 0066/0067/0068 + camera-ci + ui-perf v1)
+kernel diffs (-p1) apply on 5939904 (= nvmd 258394c patched + nullmoth ea767ea b370 gpu-port)
+series-*/ = git format-patch of the unified trees, in order, including the two merge fixes:
+  userspace: NVMTLLibraryLoad.m aircache hunk (JOJ-12 v2 sandbox_check + JOJ-16 sandboxed probe-skip combined),
+             fc-prune flag file via NVMTL_GPU_PATH (works for the CoreTypes MeowXE3 copy)
+  kernel:    0070 head-1 bypass moved into JOJ-26's static nvPerformTransactionFront helper (this -> self),
+             NMXGPU/NMXAccel 1.0.17, NMXAccel personality IOGLBundleName=NVKZinkGLDriver (as the live MeowXE3Accel)

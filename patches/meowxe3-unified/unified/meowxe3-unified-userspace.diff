@@ -1,0 +1,839 @@
+diff --git a/package/meowxe3-relocate.sh b/package/meowxe3-relocate.sh
+new file mode 100755
+index 0000000..edf0fc1
+--- /dev/null
++++ b/package/meowxe3-relocate.sh
+@@ -0,0 +1,41 @@
++#!/bin/bash
++# MeowXE3 (JOJ-16, Safari WebGL Option A): stage a copy of the NVMTL plugin and its Vulkan stack that WebKit's GPU
++# process may map code from, WITHOUT installing anything.
++#   meowxe3-relocate.sh <dest-staging-dir> [src-root=/Library/GPUBundles] [plugin-binary]
++# Result: <dest>/NVMTLDriver.bundle, <dest>/nvmtl/{libvulkan*,libvulkan_intel,libdrm.2,intel_icd.json}, every Mach-O
++# reference to /Library/GPUBundles rewritten to @loader_path, ad-hoc signed.
++# Install (needs the owner's OK; Filesystem Protections must stay disabled):
++#   sudo ditto <dest> /System/Library/CoreServices/CoreTypes.bundle/Contents/Library/MeowXE3
++#   NMXAccel Info.plist personality: MetalPluginName = ../CoreServices/CoreTypes.bundle/Contents/Library/MeowXE3/NVMTLDriver
++#   (relative to /System/Library/Extensions), then rebuild the kext collection. /Library/GPUBundles stays as is for
++#   non-sandboxed apps; data files (nvmtl-allow.txt, nvrm610.conf, drirc) may stay there: the profile allows reading it.
++set -euo pipefail
++DEST=${1:?dest}; SRC=${2:-/Library/GPUBundles}; PLUGIN=${3:-}
++NEWROOT=/System/Library/CoreServices/CoreTypes.bundle/Contents/Library/MeowXE3
++rm -rf "$DEST"; mkdir -p "$DEST/nvmtl"
++cp -RP "$SRC/NVMTLDriver.bundle" "$DEST/NVMTLDriver.bundle"; xattr -rc "$DEST" 2>/dev/null || true; chmod -R u+w "$DEST"
++[ -n "$PLUGIN" ] && cp "$PLUGIN" "$DEST/NVMTLDriver.bundle/Contents/MacOS/NVMTLDriver"
++for f in libdrm.2.dylib libvulkan_intel.dylib; do cp "$SRC/nvmtl/$f" "$DEST/nvmtl/"; done
++REAL=$(basename "$(readlink -f "$SRC/nvmtl/libvulkan.dylib")"); cp "$SRC/nvmtl/$REAL" "$DEST/nvmtl/"
++ln -s "$REAL" "$DEST/nvmtl/libvulkan.1.dylib"; ln -s libvulkan.1.dylib "$DEST/nvmtl/libvulkan.dylib"
++sed "s#$SRC/nvmtl/libvulkan_intel.dylib#$NEWROOT/nvmtl/libvulkan_intel.dylib#" "$SRC/nvmtl/intel_icd.json" > "$DEST/nvmtl/intel_icd.json"
++grep -q "$NEWROOT/nvmtl/libvulkan_intel.dylib" "$DEST/nvmtl/intel_icd.json" || { echo "icd json not rewritten"; exit 1; }
++while read -r m; do
++  file -b "$m" | grep -q Mach-O || continue
++  dir=$(dirname "$m")
++  id=$(otool -D "$m" | sed -n 2p || true)
++  case "$id" in "$SRC"/*) install_name_tool -id "$NEWROOT${id#$SRC}" "$m" 2>/dev/null ;; esac
++  { otool -L "$m" | tail -n +2 | awk '{print $1}' | grep "^$SRC/" || true; } | while read -r dep; do
++    rel=$(python3 -c 'import os,sys;print(os.path.relpath(sys.argv[1],sys.argv[2]))' "$DEST${dep#$SRC}" "$dir")
++    install_name_tool -change "$dep" "@loader_path/$rel" "$m" 2>/dev/null
++  done
++done < <(find "$DEST" -type f)
++left=0
++while read -r m; do file -b "$m" | grep -q Mach-O || continue; n=$(otool -L "$m" | tail -n +2 | grep -c "$SRC/" || true); left=$((left+n)); done < <(find "$DEST" -type f)
++[ "$left" = 0 ] || { echo "Mach-O references to $SRC remain: $left"; exit 1; }
++while read -r m; do
++  codesign -fs - "$m" 2>/dev/null || true
++  codesign --verify --strict "$m" 2>/dev/null || { codesign -fs - "$m" && codesign --verify --strict "$m"; } || { echo "cannot sign $m"; exit 1; }
++done < <(find "$DEST/nvmtl" "$DEST/NVMTLDriver.bundle/Contents/MacOS" -name '*.dylib' -type f)
++codesign -fs - "$DEST/NVMTLDriver.bundle" 2>/dev/null
++codesign --verify --strict --deep "$DEST/NVMTLDriver.bundle" && echo "staged OK: $DEST (for $NEWROOT)"
+diff --git a/plugin/NVMTLDevice.m b/plugin/NVMTLDevice.m
+index 832fad4..0e08e9e 100644
+--- a/plugin/NVMTLDevice.m
++++ b/plugin/NVMTLDevice.m
+@@ -22,6 +22,7 @@
+ #include <time.h>
+ #include "nvmtl_sample_positions.h"
+ #include "nvmtl_log_failure.h"
++#include "nvmtl_gpu_root.h"
+ #include <sys/sysctl.h>
+ #ifndef NVMTL_RELEASE
+ #define NVMTL_RELEASE 0
+@@ -90,7 +91,9 @@ const char *nvmtl_log_path(void) {
+     static char path[1024]; static int decided;
+     if (!decided) {
+         decided = 1;
+-        FILE *f = fopen("/tmp/nvmtl.log", "a");
++        // Sandboxed hosts are denied /private/tmp: check without a sandbox report instead of eating a denial.
++        extern int nvmtl_sandbox_denies(const char *operation, const char *path);
++        FILE *f = nvmtl_sandbox_denies("file-write-data", "/private/tmp/nvmtl.log") ? NULL : fopen("/tmp/nvmtl.log", "a");
+         if (f) { fclose(f); snprintf(path, sizeof path, "/tmp/nvmtl.log"); }
+         else { const char *t = getenv("TMPDIR"); snprintf(path, sizeof path, "%s/nvmtl.log", (t && *t) ? t : "/private/tmp"); }
+     }
+@@ -216,7 +219,7 @@ static nvk_queue *nvmtl_device_queue(void) {
+ static bool nvmtl_accel_armed(void)
+ {
+     int v = 0; size_t n = sizeof v;
+-    if (sysctlbyname("debug.nvaccelfb", &v, &n, NULL, 0) != 0) return false;
++    if (nvmtl_sysctl_quiet("debug.nvaccelfb", &v, &n) != 0) return false;
+     return v != 0;
+ }
+ #include <dlfcn.h>
+@@ -364,11 +367,11 @@ static bool nvmtl_process_is_allowed(void)
+     // once the accelerator is armed (the "!WindowServer" line below)
+     { int hv = 0; size_t hn = sizeof hv;
+       const char *hname = nvmtl_vk_vendor() != 0x10de ? "debug.nmxaccel_headless" : "debug.nvaccel_headless";
+-      if (!strcmp(me, "WindowServer") && (sysctlbyname(hname, &hv, &hn, NULL, 0) != 0 || hv)) {
++      if (!strcmp(me, "WindowServer") && (nvmtl_sysctl_quiet(hname, &hv, &hn) != 0 || hv)) {
+           nvlog("  headless GPU: no device for WindowServer (it composites on the GPU that owns the display)"); return false; } }
+     if (getenv("NVMTL_ENABLE")) return true;
+     if (!strcmp(me, "mtlprobe") || !strcmp(me, "nvmtltest") || !strcmp(me, "nvmtlrender")) return true;
+-    FILE *f = fopen("/Library/GPUBundles/nvmtl-allow.txt", "r");
++    FILE *f = fopen(NVMTL_GPU_PATH("nvmtl-allow.txt"), "r");
+     if (!f) f = fopen("/Library/Extensions/nvmtl-allow.txt", "r");
+     if (!f) { nvlog("  no allow-list readable from this process: no device for %s (cannot read nvmtl-allow.txt)", me); return false; }
+     char line[256]; bool ok = false;
+@@ -466,7 +469,7 @@ static void nvmtl_install_hw_resource_pools(id dev)
+ }
+ 
+ - (void)nvmtlProbeGPUPass {
+-    if (access("/Library/GPUBundles/nvmtl-gpupass-probe", F_OK) != 0) return;
++    if (access(NVMTL_GPU_PATH("nvmtl-gpupass-probe"), F_OK) != 0) return;
+     static int done = 0; if (done) return; done = 1;
+     if (nvmtl_vk_init()) { nvlog("gpupass probe: Vulkan is down in this process — cannot answer"); return; }
+     NSString *p = @"/System/Library/Frameworks/CoreDisplay.framework/Versions/A/Resources/default.metallib";
+@@ -824,32 +827,68 @@ static int nvmtl_surface_host_on(void)
+     }
+     return on;
+ }
+-static int nvmtl_surface_host_image(NVMTLTexture *t, IOSurfaceRef surf, uint32_t w, uint32_t h, uint32_t vkf, uint32_t bpp,
+-                                    int a8, int stex)
++/* MeowXE3 (video): a video frame is a multi-plane IOSurface (420v/420f/x420/xf20: a Y plane and a CbCr plane) that
++   the compositor wraps plane by plane (R8/RG8, R16/RG16) every frame. Those planes used to be private images, copied
++   in on every new frame: a 4K frame is 12 MB, uploaded synchronously on WindowServer's render thread, which is what
++   made video stutter. A plane is an image over the surface's own pages as well: the pages that hold the plane are
++   imported and the linear image is bound at the plane's offset in them. When that offset does not suit the image's
++   alignment (or anything else is refused) the plane keeps the private image and its copies, as before.
++   NVMTL_NO_HOST_PLANES=1, or the file /var/db/nvmtl-no-host-planes, keeps every multi-plane surface private. */
++static int nvmtl_surface_host_planes_on(void)
+ {
+-    void *base = IOSurfaceGetBaseAddress(surf);
+-    const size_t row = IOSurfaceGetBytesPerRow(surf), sh = IOSurfaceGetHeight(surf);
+-    const size_t len = (IOSurfaceGetAllocSize(surf) + 4095) & ~(size_t)4095;
+-    const char *why = !base ? "no CPU mapping" : ((uintptr_t)base & 4095) ? "base not page-aligned"
+-                    : (size_t)w * (bpp ? bpp : 4) > row || h > sh ? "image larger than the surface"
+-                    : row % 64 ? "row not a multiple of 64 bytes" : row * (h - 1) + (size_t)w * (bpp ? bpp : 4) > len ? "rows pass the allocation" : NULL;
++    static int on = -1;
++    if (on < 0) {
++        const char *e = getenv("NVMTL_NO_HOST_PLANES");
++        const int off = (e && e[0] == '1') || access("/var/db/nvmtl-no-host-planes", F_OK) == 0;
++        on = !off;
++        nvlog("IOSurface planes (video frames) %s", on ? "are images over the surface's own pages (no copies)" : "are private images, copied in and out (turned off)");
++    }
++    return on;
++}
++static unsigned long long g_plane_host, g_plane_host_refused;
++static int nvmtl_surface_host_image(NVMTLTexture *t, IOSurfaceRef surf, NSUInteger plane, uint32_t w, uint32_t h, uint32_t vkf,
++                                    uint32_t bpp, int a8, int stex)
++{
++    const size_t planes = IOSurfaceGetPlaneCount(surf);
++    const int multi = planes > 1;
++    uint8_t *base = IOSurfaceGetBaseAddress(surf);
++    uint8_t *pbase = multi ? IOSurfaceGetBaseAddressOfPlane(surf, (size_t)plane) : base;
++    const size_t row = multi ? IOSurfaceGetBytesPerRowOfPlane(surf, (size_t)plane) : IOSurfaceGetBytesPerRow(surf);
++    const size_t sh = multi ? IOSurfaceGetHeightOfPlane(surf, (size_t)plane) : IOSurfaceGetHeight(surf);
++    const size_t alloc = IOSurfaceGetAllocSize(surf);
++    const size_t texrow = (size_t)w * (bpp ? bpp : 4);
++    const size_t need = row * (h - 1) + texrow;
++    /* one plane: the whole allocation from its (page-aligned) base, the image at offset 0, as before.
++       a plane of several: just the pages that hold it, the image at the plane's offset in the first one. */
++    uint8_t *ibase = multi ? (uint8_t *)((uintptr_t)pbase & ~(uintptr_t)4095) : base;
++    const size_t off = (size_t)(pbase - ibase);
++    const size_t len = multi ? ((off + need + 4095) & ~(size_t)4095) : ((alloc + 4095) & ~(size_t)4095);
++    const char *why = !base || !pbase ? "no CPU mapping" : ((uintptr_t)base & 4095) ? "base not page-aligned"
++                    : pbase < base || (size_t)(pbase - base) >= alloc ? "plane outside the allocation"
++                    : texrow > row || h > sh ? "image larger than the surface"
++                    : row % 64 ? "row not a multiple of 64 bytes"
++                    : multi ? ((size_t)(pbase - base) + need > alloc ? "plane rows pass the allocation" : NULL)
++                    : row * (h - 1) + texrow > len ? "rows pass the allocation" : NULL;
+     nvk_buffer hb;
+-    if (!why && nvmtl_vk_buffer_import_host(base, len, &hb)) why = "host import refused";
++    if (!why && nvmtl_vk_buffer_import_host(ibase, len, &hb)) why = "host import refused";
+     if (!why) {
+-        if (nvmtl_vk_image_create_buffer_alias(w, h, vkf, bpp, a8, 1, 1, &hb, 0, row, &t->_i)) { why = "no linear image over it"; nvmtl_vk_buffer_destroy(&hb); }
++        if (nvmtl_vk_image_create_buffer_alias(w, h, vkf, bpp, a8, 1, 1, &hb, off, row, &t->_i)) {
++            why = multi ? "no linear image at the plane's offset" : "no linear image over it"; nvmtl_vk_buffer_destroy(&hb); }
+         else if (stex && !t->_i.storage) { why = "ShaderWrite asked, linear storage refused"; nvmtl_vk_image_destroy(&t->_i); nvmtl_vk_buffer_destroy(&hb); }
+     }
+     if (why) {
+-        g_surf_host_refused++;
++        g_surf_host_refused++; if (multi) g_plane_host_refused++;
+         static unsigned n; if (n++ < 16 || n % 1000 == 0)
+-            nvlog("host surface %u %ux%u (row %zu, fmt %u): %s - private image + copies (%llu host, %llu refused)",
+-                  (unsigned)IOSurfaceGetID(surf), w, h, row, vkf, why, g_surf_host, g_surf_host_refused);
++            nvlog("host surface %u %ux%u plane %lu/%zu (row %zu, offset %zu, fmt %u): %s - private image + copies (%llu host, %llu refused; planes %llu host, %llu refused)",
++                  (unsigned)IOSurfaceGetID(surf), w, h, (unsigned long)plane, planes, row, off, vkf, why, g_surf_host, g_surf_host_refused,
++                  g_plane_host, g_plane_host_refused);
+         return -1;
+     }
+-    t->_hostBuf = hb; t->_hostOn = YES; g_surf_host++;
++    t->_hostBuf = hb; t->_hostOn = YES; g_surf_host++; if (multi) g_plane_host++;
+     static unsigned n; if (n++ < 8 || n % 2000 == 0)
+-        nvlog("host surface %u %ux%u row %zu fmt %u: image over its own pages (%llu host, %llu refused)",
+-              (unsigned)IOSurfaceGetID(surf), w, h, row, vkf, g_surf_host, g_surf_host_refused);
++        nvlog("host surface %u %ux%u plane %lu/%zu row %zu offset %zu fmt %u: image over its own pages (%llu host, %llu refused; planes %llu host, %llu refused)",
++              (unsigned)IOSurfaceGetID(surf), w, h, (unsigned long)plane, planes, row, off, vkf, g_surf_host, g_surf_host_refused,
++              g_plane_host, g_plane_host_refused);
+     return 0;
+ }
+ static int nvmtl_surface_image_create(NVMTLTexture *t, IOSurfaceRef surf, NSUInteger plane, uint32_t w, uint32_t h,
+@@ -874,8 +913,9 @@ static int nvmtl_surface_image_create(NVMTLTexture *t, IOSurfaceRef surf, NSUInt
+             }
+         }
+     }
+-    if (surf && plane == 0 && IOSurfaceGetPlaneCount(surf) <= 1 && nvmtl_surface_host_on()) {
+-        if (!nvmtl_surface_host_image(t, surf, w, h, vkf, bpp, a8, stex)) return 0;
++    if (surf && nvmtl_surface_host_on() && ((plane == 0 && IOSurfaceGetPlaneCount(surf) <= 1)
++                                            || (IOSurfaceGetPlaneCount(surf) > 1 && nvmtl_surface_host_planes_on()))) {
++        if (!nvmtl_surface_host_image(t, surf, plane, w, h, vkf, bpp, a8, stex)) return 0;
+     }
+     g_surf_private++;
+     // A private image stands for the whole surface: wrappers that read it and wrappers that write it must share ONE image
+@@ -1565,7 +1605,7 @@ void nvmtl_gl_tag_reflection(id refl, MTLRenderPipelineDescriptor *d);
+ // serial behaviour.
+ static int nvmtl_sysctl_int(const char *name) {
+     int value = 0; size_t size = sizeof value;
+-    return sysctlbyname(name, &value, &size, NULL, 0) == 0 && size == sizeof value ? value : 0;
++    return nvmtl_sysctl_quiet(name, &value, &size) == 0 && size == sizeof value ? value : 0;
+ }
+ static NSInteger nvmtl_pipeline_compile_width(void) {
+     const char *e = getenv("NVMTL_PIPELINE_THREADS");
+diff --git a/plugin/NVMTLLibraryLoad.m b/plugin/NVMTLLibraryLoad.m
+index 1d93be0..90a292b 100644
+--- a/plugin/NVMTLLibraryLoad.m
++++ b/plugin/NVMTLLibraryLoad.m
+@@ -22,13 +22,13 @@ extern char **environ;
+ void nvlog(const char *fmt, ...);
+ 
+ #import <CommonCrypto/CommonDigest.h>
+-#define NVMTL_AIR_OPT   "/Library/GPUBundles/nvmtl/air-opt"
++#define NVMTL_AIR_OPT   NVMTL_GPU_PATH("nvmtl/air-opt")
+ #include <unistd.h>
+ static inline const char *nvmtl_pick_ll(const char *staged, const char *dev) {
+     return access(staged, R_OK) == 0 ? staged : dev;
+ }
+ #ifndef NVMTL_XLATE_LIB
+-#define NVMTL_XLATE_LIB nvmtl_pick_ll("/Library/GPUBundles/nvmtl/libnvmtl_translate.dylib", \
++#define NVMTL_XLATE_LIB nvmtl_pick_ll(NVMTL_GPU_PATH("nvmtl/libnvmtl_translate.dylib"), \
+                                       "/Library/GPUBundles/nvmtl/libnvmtl_translate.dylib")
+ #endif
+ 
+@@ -107,7 +107,7 @@ static int nvmtl_xlate_ready(void) {
+         void *h = dlopen(xpath, RTLD_NOW | RTLD_LOCAL);
+         if (h) nvmtl_translator_cache_tag(xpath, gXlateTag, sizeof gXlateTag);
+         if (!getenv("NVMTL_NO_AIR_UNROLL")) strlcat(gXlateTag, "-u2", sizeof gXlateTag);
+-        if (!h) { nvlog("translate: dlopen(%s): %s", NVMTL_XLATE_LIB, dlerror()); return; }
++        if (!h) { nvlog("translate: dlopen(%s): %s%s", xpath, dlerror(), nvmtl_sandboxed() ? " (sandboxed: the plugin root must be a path this profile maps code from)" : ""); return; }
+         xlate = (nvmtl_translate_fn)dlsym(h, "nvmtl_translate");
+         { char tid[1200];
+           nvlog("translate: opened %s (cache tag %s)%s", nvmtl_image_ident((const void *)xlate, tid, sizeof tid), gXlateTag,
+@@ -146,17 +146,52 @@ static int nvmtl_xlate_ready(void) {
+ 
+ static _Atomic unsigned long gAirHit, gAirMiss, gAirStored;
+ 
++// Sandboxed hosts (WindowServer helpers, Safari/WebKit content, Photo Booth, ...) may read their cache but are
++// denied file-write-times: every utimes() then becomes a kernel sandbox report (62k "deny file-write-times
++// .../spvcache" lines per 10 minutes on X2). The touch only keeps the trimmer's age order, so probe once with
++// the no-report check, latch off on the first EPERM/EACCES and never retry.
++extern int sandbox_check(pid_t pid, const char *operation, int type, ...) __attribute__((weak_import));
++extern const int SANDBOX_CHECK_NO_REPORT __attribute__((weak_import));
++#define NVMTL_SANDBOX_FILTER_PATH 1
++int nvmtl_sandbox_denies(const char *operation, const char *path) {
++    if (!sandbox_check || !&SANDBOX_CHECK_NO_REPORT || !path) return 0;
++    return sandbox_check(getpid(), operation, NVMTL_SANDBOX_FILTER_PATH | SANDBOX_CHECK_NO_REPORT, path) == 1;
++}
++static _Atomic int gCacheTouch;   // 0 unknown, 1 allowed, 2 latched off
++static void nvmtl_cache_touch(NSString *path) {
++    int state = atomic_load_explicit(&gCacheTouch, memory_order_relaxed);
++    if (state == 2 || !path) return;
++    const char *c = path.fileSystemRepresentation;
++    if (state == 0) {
++        int expected = 0;
++        if (nvmtl_sandbox_denies("file-write-times", c)) {
++            if (atomic_compare_exchange_strong(&gCacheTouch, &expected, 2))
++                nvlog("cache: sandbox denies file-write-times here - cache LRU touches off for this process");
++            return;
++        }
++        atomic_compare_exchange_strong(&gCacheTouch, &expected, 1);
++    }
++    if (utimes(c, NULL) != 0 && (errno == EPERM || errno == EACCES)) {
++        int expected = 1;
++        if (atomic_compare_exchange_strong(&gCacheTouch, &expected, 2))
++            nvlog("cache: utimes denied (errno %d) - cache LRU touches off for this process", errno);
++    }
++}
++
+ static NSString *nvmtl_aircache_dir(void) {
+     static NSString *dir; static dispatch_once_t once;
+     dispatch_once(&once, ^{
+         const char *e = getenv("NVMTL_AIRCACHE");
+         if (e) { dir = @(e); return; }
+-        if (access(NVMTL_AIRCACHE_DIR, W_OK) == 0) { dir = @NVMTL_AIRCACHE_DIR; return; }
+-        NSArray *c = NSSearchPathForDirectoriesInDomains(NSCachesDirectory, NSUserDomainMask, YES);
++        const int sandboxed = nvmtl_sandboxed();   // MeowXE3: no write probes the GPU-process profile would report
++        if (!sandboxed && access(NVMTL_AIRCACHE_DIR, W_OK) == 0) { dir = @NVMTL_AIRCACHE_DIR; return; }
++        NSArray *c = sandboxed ? nil : NSSearchPathForDirectoriesInDomains(NSCachesDirectory, NSUserDomainMask, YES);
+         NSString *base = c.count ? c[0] : NSTemporaryDirectory();
+         dir = [base stringByAppendingPathComponent:@"nvmtl/aircache"];
+-        [[NSFileManager defaultManager] createDirectoryAtPath:dir withIntermediateDirectories:YES attributes:nil error:nil];
+-        if (access(dir.fileSystemRepresentation, W_OK) != 0) {
++        // unified: JOJ-16 (no probes inside a sandboxed GPU process) + JOJ-12 v2 (no-report sandbox_check first)
++        const BOOL denied = sandboxed || nvmtl_sandbox_denies("file-write-create", [base stringByAppendingPathComponent:@"nvmtl"].fileSystemRepresentation);
++        if (!denied) [[NSFileManager defaultManager] createDirectoryAtPath:dir withIntermediateDirectories:YES attributes:nil error:nil];
++        if (denied || access(dir.fileSystemRepresentation, W_OK) != 0) {
+             char ucd[PATH_MAX];
+             const size_t n = confstr(_CS_DARWIN_USER_CACHE_DIR, ucd, sizeof ucd);
+             NSString *alt = (n > 0 && n <= sizeof ucd) ? [@(ucd) stringByAppendingPathComponent:@"nvmtl/aircache"] : nil;
+@@ -381,14 +416,25 @@ static NSString *nvmtl_aircache_path(NSData *air) {
+             nvmtl_air_unroll_wanted(air) ? @"u2.ll" : @"ll"];
+ }
+ 
++/* MeowXE3: 1 when air-opt may run here. A sandboxed process (WebKit's GPU process) may not exec it: AIR is then
++   translated in-process only (air-runtime/libLLVM.dylib); asked once, without a sandbox violation report. */
++static BOOL nvmtl_air_opt_usable(void) {
++    static dispatch_once_t once; static BOOL usable;
++    dispatch_once(&once, ^{
++        usable = access(NVMTL_AIR_OPT, X_OK) == 0 && nvmtl_may_exec(NVMTL_AIR_OPT);
++        if (!usable) nvlog("library: air-opt %s: AIR translation stays in-process", nvmtl_sandboxed() ? "may not be spawned in this sandbox" : "is not installed");
++    });
++    return usable;
++}
+ static BOOL nvmtl_run_air_opt(const char *input, const char *output) {
++    if (!nvmtl_air_opt_usable()) return NO;
+     posix_spawn_file_actions_t actions;
+     int rc = posix_spawn_file_actions_init(&actions);
+     if (rc) return NO;
+     rc = posix_spawn_file_actions_addopen(&actions, STDOUT_FILENO, "/dev/null", O_WRONLY, 0);
+     if (!rc) rc = posix_spawn_file_actions_addopen(&actions, STDERR_FILENO, "/dev/null", O_WRONLY, 0);
+     pid_t child = -1;
+-    char *argv[] = { NVMTL_AIR_OPT, "-S", (char *)input, "-o", (char *)output, NULL };
++    char *argv[] = { (char *)NVMTL_AIR_OPT, "-S", (char *)input, "-o", (char *)output, NULL };
+     if (!rc) rc = posix_spawn(&child, NVMTL_AIR_OPT, &actions, NULL, argv, environ);
+     posix_spawn_file_actions_destroy(&actions);
+     if (rc) { nvlog("library: air-opt spawn failed: %s", strerror(rc)); return NO; }
+@@ -481,6 +527,8 @@ static int nvmtl_llvm_walk_load(nvmtl_llvm_walk *w, void *library) {
+     return 1;
+ }
+ static nvmtl_llvm_walk gLLVMWalk;
++#include "nvmtl_fc_prune.c"
++static nvfc_llvm gFcLLVM; static BOOL gFcLLVMReady;
+ 
+ static void nvmtl_llvm_diagnostic(void *diagnostic, void *context) {
+     (void)context;
+@@ -513,6 +561,8 @@ static BOOL nvmtl_bitcode_reader_ready(void) {
+         nvLLVMGetErrorMessage = dlsym(library, "LLVMGetErrorMessage"); nvLLVMDisposeErrorMessage = dlsym(library, "LLVMDisposeErrorMessage");
+         if (!nvLLVMRunPasses || !nvLLVMCreatePassBuilderOptions || !nvLLVMDisposePassBuilderOptions || !nvLLVMGetErrorMessage || !nvLLVMDisposeErrorMessage) {
+             nvLLVMRunPasses = NULL; nvlog("library: air unroll unavailable - libLLVM lacks the pass-builder API"); }
++        gFcLLVMReady = nvfc_llvm_load(&gFcLLVM, library);
++        if (!gFcLLVMReady) nvlog("library: function-constant prune unavailable - libLLVM lacks the API it needs");
+         if (nvLLVMRunPasses && !nvmtl_llvm_walk_load(&gLLVMWalk, library)) {
+             nvLLVMRunPasses = NULL; nvlog("library: air unroll unavailable - libLLVM lacks the IR-walk API the byte-GEP retype needs"); }
+         ready = YES;
+@@ -562,6 +612,7 @@ static NSString *nvmtl_air_to_text(NSData *air) {
+         return memoryIR;
+     }
+ 
++    if (!nvmtl_air_opt_usable()) { nvlog("library: in-memory AIR reader failed and air-opt is unusable here (%lu bytes of AIR)", (unsigned long)air.length); return nil; }
+     NSString *dir = NSTemporaryDirectory();
+     NSString *inp = [dir stringByAppendingPathComponent:[NSString stringWithFormat:@"nvmtl-%d-%p.air", getpid(), air]];
+     NSString *outp = [inp stringByAppendingPathExtension:@"ll"];
+@@ -777,7 +828,7 @@ NSData *nvmtl_compile_library_entry(NSData *air, NSString *ll, NSString *stage,
+         NSData *spvData = getenv("NVMTL_SPVCACHE_OFF") ? nil : [NSData dataWithContentsOfFile:spvp];
+         int hit = spvData.length >= 20 && *(const uint32_t *)spvData.bytes == 0x07230203u;
+         uint8_t *spv = NULL; size_t spvn = 0; char err[512] = { 0 };
+-        if (hit) { gSpvHit++; utimes(spvp.fileSystemRepresentation, NULL); }
++        if (hit) { gSpvHit++; nvmtl_cache_touch(spvp); }
+         else {
+             gSpvMiss++;
+             if (xlate(ll.UTF8String, stage.UTF8String, &spv, &spvn, err, sizeof err) != 0) {
+@@ -1132,6 +1183,41 @@ NSData *nvmtl_translate_with_fc(NSString *ll, NSString *stage, const uint32_t *i
+     return d;
+ }
+ 
++// Function-constant prune (see nvmtl_fc_prune.c). CoreAnimation's uber-shaders (fixed_frag_lph_cph: ~700 KB of
++// LLVM) re-translate in full for every constant set because the translator never folds them - 2.4 s on N5,
++// ~6 s on X2, on WindowServer's frame path. When the supplied constants collapse the module the pruned text
++// translates in milliseconds; anything else (prune error, module not much smaller, translator rejects the
++// pruned text) falls back to the unchanged path. Opt in with NVMTL_FC_PRUNE=1 or the flag file
++// nvmtl/fc-prune under the plugin root (MeowXE3 relocation aware, falls back to /Library/GPUBundles); NVMTL_FC_PRUNE=0 forces it off.
++static BOOL nvmtl_fc_prune_wanted(void) {
++    static int on = -1;
++    if (on < 0) {
++        const char *e = getenv("NVMTL_FC_PRUNE");
++        on = (e && *e) ? (*e != '0') : (access(NVMTL_GPU_PATH("nvmtl/fc-prune"), F_OK) == 0);
++    }
++    return on > 0;
++}
++static NSString *nvmtl_fc_pruned(NSString *ll, NSString *name, const uint32_t *idx, const uint32_t *sizes,
++                                 const uint8_t *const *payloads, size_t n) {
++    if (!n || !ll || !nvmtl_fc_prune_wanted() || !nvmtl_bitcode_reader_ready() || !gFcLLVMReady) return nil;
++    const char *text = ll.UTF8String; size_t len = text ? strlen(text) : 0;
++    if (len < 64 * 1024) return nil;                       // small modules already translate quickly
++    uint64_t t0 = clock_gettime_nsec_np(CLOCK_MONOTONIC_RAW);
++    unsigned folded = 0; char why[320];
++    char *out = nvfc_prune(&gFcLLVM, text, len, idx, sizes, payloads, n, &folded, why, sizeof why);
++    double ms = (clock_gettime_nsec_np(CLOCK_MONOTONIC_RAW) - t0) / 1e6;
++    if (!out) { nvlog("fc prune: %s skipped after %.1f ms: %s", name.UTF8String, ms, why); return nil; }
++    size_t olen = strlen(out);
++    if (olen * 10 > len) {                                  // not collapsed: a second translation attempt would not pay
++        nvlog("fc prune: %s kept the full module (%zu -> %zu B, %u folded, %.1f ms)", name.UTF8String, len, olen, folded, ms);
++        free(out); return nil;
++    }
++    NSString *s = [[NSString alloc] initWithBytesNoCopy:out length:olen encoding:NSUTF8StringEncoding freeWhenDone:YES];
++    if (!s) { free(out); return nil; }
++    nvlog("fc prune: %s %zu -> %zu B (%u folded, %.1f ms)", name.UTF8String, len, olen, folded, ms);
++    return s;
++}
++
+ NSData *nvmtl_translate_with_fc_cached(NSString *ll, NSString *stage, NSString *name, NSDictionary *constants,
+                                        const uint32_t *idx, const uint32_t *sizes,
+                                        const uint8_t *const *payloads, size_t n, NSString **err)
+@@ -1146,13 +1232,13 @@ NSData *nvmtl_translate_with_fc_cached(NSString *ll, NSString *stage, NSString *
+     uint64_t t0 = clock_gettime_nsec_np(CLOCK_MONOTONIC_RAW);
+     const BOOL fcCacheOn = path && !getenv("NVMTL_FCCACHE_OFF");   // no folder, no key: NSCache throws on a nil key
+     NSData *hit = fcCacheOn ? [nvmtl_memo() objectForKey:path] : nil;
+-    if (hit) { gFcHit++; utimes(path.fileSystemRepresentation, NULL); return hit; }   // keep the trimmer's age order
++    if (hit) { gFcHit++; nvmtl_cache_touch(path); return hit; }   // keep the trimmer's age order
+     if (fcCacheOn) hit = [NSData dataWithContentsOfFile:path];
+     uint32_t magic = 0;
+     if (hit.length >= 20 && hit.length % 4 == 0) {
+         memcpy(&magic, hit.bytes, 4);
+         if (magic == 0x07230203) {
+-            gFcHit++; utimes(path.fileSystemRepresentation, NULL);
++            gFcHit++; nvmtl_cache_touch(path);
+             [nvmtl_memo() setObject:hit forKey:path cost:hit.length];
+             nvlog("fc cache: HIT %s %lu B %.1f ms [%lu hit, %lu miss, %lu stored]", name.UTF8String,
+                   (unsigned long)hit.length, (clock_gettime_nsec_np(CLOCK_MONOTONIC_RAW) - t0) / 1e6,
+@@ -1161,7 +1247,14 @@ NSData *nvmtl_translate_with_fc_cached(NSString *ll, NSString *stage, NSString *
+         }
+     }
+     gFcMiss++;
+-    NSData *result = nvmtl_translate_with_fc(ll, stage, idx, sizes, payloads, n, err);
++    NSData *result = nil;
++    NSString *pruned = nvmtl_fc_pruned(ll, name, idx, sizes, payloads, n);
++    if (pruned) {
++        NSString *perr = nil;
++        result = nvmtl_translate_with_fc(pruned, stage, idx, sizes, payloads, n, &perr);
++        if (!result) nvlog("fc prune: %s pruned module rejected (%s) - translating the full module", name.UTF8String, perr.UTF8String ?: "?");
++    }
++    if (!result) result = nvmtl_translate_with_fc(ll, stage, idx, sizes, payloads, n, err);
+     if (result) {
+         if (path && [result writeToFile:path atomically:YES]) gFcStored++;
+         if (fcCacheOn && nvmtl_is_spirv(result)) [nvmtl_memo() setObject:result forKey:path cost:result.length];
+@@ -1220,11 +1313,11 @@ static NSData *nvmtl_reflect_air_cached(NVMTLFunction *function, NSString *ll, N
+     const BOOL useCache = path && !getenv("NVMTL_REFLCACHE_OFF") && !getenv("NVMTL_SPVCACHE_OFF");
+     if (useCache) {
+         NSData *mem = [nvmtl_memo() objectForKey:path];
+-        if (mem) { ++gRfHit; utimes(path.fileSystemRepresentation, NULL); return mem; }
++        if (mem) { ++gRfHit; nvmtl_cache_touch(path); return mem; }
+         NSData *hit = [NSData dataWithContentsOfFile:path];
+         id obj = hit.length ? [NSJSONSerialization JSONObjectWithData:hit options:0 error:NULL] : nil;
+         if ([obj isKindOfClass:[NSDictionary class]] && [(NSDictionary *)obj count]) {
+-            unsigned long hn = ++gRfHit; utimes(path.fileSystemRepresentation, NULL);
++            unsigned long hn = ++gRfHit; nvmtl_cache_touch(path);
+             [nvmtl_memo() setObject:hit forKey:path cost:hit.length];
+             if (!(hn & (hn - 1))) nvlog("refl cache: HIT %s %lu B %.2f ms [%lu hit, %lu miss, %lu stored]", function ? function->_fname.UTF8String : "?",
+                                         (unsigned long)hit.length, (clock_gettime_nsec_np(CLOCK_MONOTONIC_RAW) - t0) / 1e6, hn, (unsigned long)gRfMiss, (unsigned long)gRfStored);
+@@ -1268,7 +1361,7 @@ static NSData *nvmtl_translate_link_cached(NSString *ll, NSString *stage, const
+     if (hit.length >= 20 && hit.length % 4 == 0) {
+         memcpy(&magic, hit.bytes, 4);
+         if (magic == 0x07230203) {
+-            unsigned long hn = ++gLkHit; utimes(path.fileSystemRepresentation, NULL);
++            unsigned long hn = ++gLkHit; nvmtl_cache_touch(path);
+             if (!(hn & (hn - 1))) nvlog("link cache: HIT %lu B %.2f ms [%lu hit, %lu miss, %lu stored]", (unsigned long)hit.length,
+                                         (clock_gettime_nsec_np(CLOCK_MONOTONIC_RAW) - t0) / 1e6, hn, (unsigned long)gLkMiss, (unsigned long)gLkStored);
+             return hit;
+@@ -1681,7 +1774,7 @@ NSData *nvmtl_translate_variant(NVMTLFunction *fn, NSDictionary *states, NSDicti
+     NSString *path=nvmtl_spvcache_path_air(airDigest,json,@"variant1");
+     if(!path)return nvmtl_translate_variant_uncached(fn,states,tgLen,err);   // no writable cache folder in this process
+     NSData *mem=[nvmtl_memo() objectForKey:path];
+-    if(mem){utimes(path.fileSystemRepresentation,NULL);return mem;}
++    if(mem){nvmtl_cache_touch(path);return mem;}
+     NSData *hit=[NSData dataWithContentsOfFile:path];uint32_t magic=0;
+     if(hit.length>=20 && hit.length%4==0){memcpy(&magic,hit.bytes,4);if(magic==0x07230203){[nvmtl_memo() setObject:hit forKey:path cost:hit.length];nvlog("variant cache: hit %s",fn->_fname.UTF8String);return hit;}}
+     NSData *result=nvmtl_translate_variant_uncached(fn,states,tgLen,err);
+diff --git a/plugin/NVMTLObjects.m b/plugin/NVMTLObjects.m
+index 83314ce..b72dd3d 100644
+--- a/plugin/NVMTLObjects.m
++++ b/plugin/NVMTLObjects.m
+@@ -101,7 +101,7 @@ __attribute__((constructor)) static void nvmtl_conf_knobs(void)
+           free(dup); }
+       unsetenv("NVMTL_CONF_SET"); }
+     char recbuf[2048]; size_t recn = 0; recbuf[0] = 0;
+-    FILE *f = fopen("/Library/GPUBundles/nvmtl/nvrm610.conf", "r");
++    FILE *f = fopen(NVMTL_GPU_PATH("nvmtl/nvrm610.conf"), "r");
+     if (!f) { if (forgot) nvlog("conf: forgot %u inherited knob(s); no conf file", forgot); return; }
+     char line[512];
+     unsigned took = 0;
+@@ -125,7 +125,7 @@ __attribute__((constructor)) static void nvmtl_conf_knobs(void)
+     }
+     fclose(f);
+     if (recn) setenv("NVMTL_CONF_SET", recbuf, 1);
+-    if (took || forgot) nvlog("conf: %u knob(s) read from /Library/GPUBundles/nvmtl/nvrm610.conf, %u inherited conf knob(s) forgotten first (the environment still wins)", took, forgot);
++    if (took || forgot) nvlog("conf: %u knob(s) read from %s, %u inherited conf knob(s) forgotten first (the environment still wins)", took, NVMTL_GPU_PATH("nvmtl/nvrm610.conf"), forgot);
+ }
+ static int nvmtl_dontcare_clears(void) {
+     static int on = -1;
+@@ -4908,7 +4908,7 @@ destinationBytesPerImage:(NSUInteger)img options:(MTLBlitOption)opt {
+ // then prepares the next frame while the GPU draws this one.
+ static int nvmtl_flips_ordered(void) {
+     int v = 0; size_t n = sizeof v;
+-    return sysctlbyname("debug.nmxfb_blob_ordered", &v, &n, NULL, 0) == 0 && v == 1;
++    return nvmtl_sysctl_quiet("debug.nmxfb_blob_ordered", &v, &n) == 0 && v == 1;
+ }
+ // MeowXE3: with ordered flips WindowServer does not wait at all. Here a command buffer counts as scheduled only when
+ // the submission thread reaches it, after the earlier ones' fences, so waitUntilScheduled still waited for the previous
+diff --git a/plugin/nvmtl_fc_prune.c b/plugin/nvmtl_fc_prune.c
+new file mode 100644
+index 0000000..4e830f4
+--- /dev/null
++++ b/plugin/nvmtl_fc_prune.c
+@@ -0,0 +1,188 @@
++/* nvmtl_fc_prune.c - fold supplied Metal function constants before translation.
++ *
++ * metal2vulkan specialises function constants by rewriting the initializer of each
++ * *.MTL_FC_INIT_<n>_* global, but those globals stay externally_initialized, so no
++ * branch is ever folded and every variant re-translates the whole uber-shader (the
++ * CoreAnimation fixed_frag_lph_cph module: ~700 KB of LLVM, 2-6 s per variant).
++ *
++ * This pass runs in-process on the LLVM text before the translator sees it:
++ *   - for each supplied index whose FC_INIT global is declared in the function-constant
++ *     metadata (exactly the set the translator itself specialises), every direct load
++ *     of the global is replaced by the literal value and every
++ *     air.is_function_constant_defined(@global) call by true (what the translator does);
++ *   - the FC_INIT globals themselves are pinned by appending them to llvm.compiler.used so
++ *     they, their metadata and the translator's own specialisation stay exactly as before;
++ *   - a conservative pipeline (no instcombine) folds the now-constant control flow and
++ *     drops dead code; llvm.compiler.used is restored to its original members before printing.
++ * Anything unexpected returns NULL and the caller translates the original text. */
++#include <stdint.h>
++#include <stdlib.h>
++#include <string.h>
++#include <stdio.h>
++#include <dlfcn.h>
++
++typedef struct nvfc_llvm {
++    void *(*ContextCreate)(void); void (*ContextDispose)(void *);
++    void *(*CreateMemoryBufferWithMemoryRangeCopy)(const char *, size_t, const char *);
++    int (*ParseIRInContext)(void *, void *, void **, char **);
++    char *(*PrintModuleToString)(void *); void (*DisposeModule)(void *); void (*DisposeMessage)(char *);
++    void *(*GetFirstGlobal)(void *); void *(*GetNextGlobal)(void *); void *(*GetNamedGlobal)(void *, const char *);
++    const char *(*GetValueName2)(void *, size_t *); void *(*GlobalGetValueType)(void *);
++    void *(*GetFirstUse)(void *); void *(*GetNextUse)(void *); void *(*GetUser)(void *);
++    void *(*IsALoadInst)(void *); void *(*IsACallInst)(void *); void *(*GetCalledValue)(void *);
++    void *(*TypeOf)(void *); int (*GetTypeKind)(void *); unsigned (*GetIntTypeWidth)(void *);
++    unsigned (*GetVectorSize)(void *); void *(*GetElementType)(void *);
++    void *(*Int1TypeInContext)(void *); void *(*PointerTypeInContext)(void *, unsigned);
++    void *(*ArrayType)(void *, unsigned); void *(*ConstInt)(void *, unsigned long long, int);
++    void *(*ConstVector)(void **, unsigned); void *(*ConstArray)(void *, void **, unsigned);
++    void *(*ConstAddrSpaceCast)(void *, void *); void *(*AddGlobal)(void *, void *, const char *);
++    void (*SetLinkage)(void *, int); void (*SetSection)(void *, const char *); void (*SetInitializer)(void *, void *);
++    void (*DeleteGlobal)(void *); void (*ReplaceAllUsesWith)(void *, void *); void (*InstructionEraseFromParent)(void *);
++    void *(*RunPasses)(void *, const char *, void *, void *); void *(*CreatePassBuilderOptions)(void);
++    void (*DisposePassBuilderOptions)(void *); char *(*GetErrorMessage)(void *); void (*DisposeErrorMessage)(char *);
++    void *(*GetInitializer)(void *); int (*GetNumOperands)(void *); void *(*GetOperand)(void *, unsigned);
++    int (*VerifyModule)(void *, int, char **);
++} nvfc_llvm;
++#define NVFC_LLVM_NAMES "LLVMContextCreate", "LLVMContextDispose", "LLVMCreateMemoryBufferWithMemoryRangeCopy", \
++    "LLVMParseIRInContext", "LLVMPrintModuleToString", "LLVMDisposeModule", "LLVMDisposeMessage", \
++    "LLVMGetFirstGlobal", "LLVMGetNextGlobal", "LLVMGetNamedGlobal", "LLVMGetValueName2", "LLVMGlobalGetValueType", \
++    "LLVMGetFirstUse", "LLVMGetNextUse", "LLVMGetUser", "LLVMIsALoadInst", "LLVMIsACallInst", "LLVMGetCalledValue", \
++    "LLVMTypeOf", "LLVMGetTypeKind", "LLVMGetIntTypeWidth", "LLVMGetVectorSize", "LLVMGetElementType", \
++    "LLVMInt1TypeInContext", "LLVMPointerTypeInContext", "LLVMArrayType", "LLVMConstInt", "LLVMConstVector", \
++    "LLVMConstArray", "LLVMConstAddrSpaceCast", "LLVMAddGlobal", "LLVMSetLinkage", "LLVMSetSection", \
++    "LLVMSetInitializer", "LLVMDeleteGlobal", "LLVMReplaceAllUsesWith", "LLVMInstructionEraseFromParent", \
++    "LLVMRunPasses", "LLVMCreatePassBuilderOptions", "LLVMDisposePassBuilderOptions", "LLVMGetErrorMessage", \
++    "LLVMDisposeErrorMessage", "LLVMGetInitializer", "LLVMGetNumOperands", "LLVMGetOperand", "LLVMVerifyModule"
++static int nvfc_llvm_load(nvfc_llvm *L, void *library) {
++    static const char *names[] = { NVFC_LLVM_NAMES }; void **slot = (void **)L;
++    if (sizeof names / sizeof *names != sizeof *L / sizeof(void *)) return 0;
++    for (unsigned k = 0; k < sizeof names / sizeof *names; k++) if (!(slot[k] = dlsym(library, names[k]))) return 0;
++    return 1;
++}
++
++#ifndef NVFC_PIPELINE
++/* no speculation/hoisting/sinking: keep the CFG shapes the native emitter already knows */
++#define NVFC_PIPELINE "ipsccp,globalopt,function(sccp,simplifycfg<no-speculate-blocks;no-hoist-common-insts;no-sink-common-insts;keep-loops>,adce),globaldce"
++#endif
++enum { NVFC_TK_INT = 8, NVFC_TK_FIXED_VECTOR = 13, NVFC_APPENDING_LINKAGE = 7 /* LLVMAppendingLinkage */ };
++
++/* index from "<name>.MTL_FC_INIT_<n>_<abi>", plus the abi suffix */
++static int nvfc_parse_name(const char *name, size_t len, unsigned *index, const char **abi) {
++    static const char tag[] = ".MTL_FC_INIT_";
++    const char *p = NULL;
++    for (size_t k = 0; k + sizeof tag - 1 <= len; k++) if (!memcmp(name + k, tag, sizeof tag - 1)) { p = name + k + sizeof tag - 1; break; }
++    if (!p || *p < '0' || *p > '9') return 0;
++    unsigned long v = 0;
++    while (p < name + len && *p >= '0' && *p <= '9') { v = v * 10 + (unsigned)(*p - '0'); if (v > 0xffffffffUL) return 0; p++; }
++    if (p >= name + len || *p != '_') return 0;
++    *index = (unsigned)v; *abi = p + 1; return 1;
++}
++static int nvfc_bool_abi(const char *abi, const char *end) {
++    size_t n = (size_t)(end - abi);
++    return (n == 1 && abi[0] == 'b') || (n >= 2 && end[-1] == 'b' && end[-2] == '_');
++}
++/* integer scalar/vector literal exactly as metal2vulkan would print it; NULL if unsupported */
++static void *nvfc_literal(const nvfc_llvm *L, void *type, const uint8_t *bytes, uint32_t size, int bool_abi) {
++    int kind = L->GetTypeKind(type); unsigned lanes = 1; void *scalar = type;
++    if (kind == NVFC_TK_FIXED_VECTOR) { lanes = L->GetVectorSize(type); scalar = L->GetElementType(type); if (lanes < 1 || lanes > 4) return NULL; }
++    if (L->GetTypeKind(scalar) != NVFC_TK_INT) return NULL;
++    unsigned bits = L->GetIntTypeWidth(scalar), eb = bits == 1 ? 1 : bits / 8;
++    if (!(bits == 1 || bits == 8 || bits == 16 || bits == 32 || bits == 64)) return NULL;
++    if (size != eb * lanes) return NULL;
++    void *elts[4];
++    for (unsigned l = 0; l < lanes; l++) {
++        unsigned long long v = 0;
++        for (unsigned b = 0; b < eb; b++) v |= (unsigned long long)bytes[l * eb + b] << (8 * b);
++        if ((bits == 1 || bool_abi) && v > 1) return NULL;
++        elts[l] = L->ConstInt(scalar, v, 0);
++    }
++    return kind == NVFC_TK_FIXED_VECTOR ? L->ConstVector(elts, lanes) : elts[0];
++}
++
++/* LLVMReturnStatusAction: report, never abort the host process */
++static int nvfc_verify(const nvfc_llvm *L, void *mod, const char *when, char *why, size_t whylen) {
++    char *msg = NULL;
++    if (!L->VerifyModule(mod, 2, &msg)) { if (msg) L->DisposeMessage(msg); return 1; }
++    snprintf(why, whylen, "%s-verify: %.200s", when, msg ? msg : "?"); if (msg) L->DisposeMessage(msg);
++    return 0;
++}
++
++/* Returns malloc'd pruned LLVM text, or NULL (why[] says why).  folded receives the number
++ * of loads/defined-checks rewritten. */
++static char *nvfc_prune(const nvfc_llvm *L, const char *ll, size_t len, const uint32_t *indices,
++                        const uint32_t *sizes, const uint8_t *const *payloads, size_t count,
++                        unsigned *folded, char *why, size_t whylen) {
++    *folded = 0; if (whylen) why[0] = 0;
++    if (!count || !len) { snprintf(why, whylen, "nothing to fold"); return NULL; }
++    void *ctx = L->ContextCreate(); if (!ctx) { snprintf(why, whylen, "no context"); return NULL; }
++    void *buf = L->CreateMemoryBufferWithMemoryRangeCopy(ll, len, "nvmtl-fc");
++    void *mod = NULL; char *msg = NULL; char *out = NULL;
++    if (!buf || L->ParseIRInContext(ctx, buf, &mod, &msg) || !mod) {   /* ParseIR consumes buf */
++        snprintf(why, whylen, "parse: %.200s", msg ? msg : "?"); if (msg) L->DisposeMessage(msg);
++        L->ContextDispose(ctx); return NULL;
++    }
++    void *pins[640]; unsigned npin = 0, nold = 0;
++    void *old = L->GetNamedGlobal(mod, "llvm.compiler.used");
++    if (old) {                                                    /* keep the module's own pins (e.g. implicit fc predicates) */
++        void *init = L->GetInitializer(old); int n = init ? L->GetNumOperands(init) : -1;
++        if (n < 0 || n > 128) { snprintf(why, whylen, "unexpected llvm.compiler.used"); goto done; }
++        for (int k = 0; k < n; k++) pins[npin++] = L->GetOperand(init, (unsigned)k);
++        nold = npin;
++    } void *is_true = L->ConstInt(L->Int1TypeInContext(ctx), 1, 0);
++    void *ptr0 = L->PointerTypeInContext(ctx, 0);
++    for (void *g = L->GetFirstGlobal(mod); g; g = L->GetNextGlobal(g)) {
++        size_t nlen = 0; const char *name = L->GetValueName2(g, &nlen); unsigned index; const char *abi;
++        if (!name || !nvfc_parse_name(name, nlen, &index, &abi)) continue;
++        if (npin == sizeof pins / sizeof *pins) { snprintf(why, whylen, "too many function constants"); goto done; }
++        pins[npin++] = L->ConstAddrSpaceCast(g, ptr0);
++        size_t k = 0; while (k < count && indices[k] != index) k++;
++        if (k == count) continue;                               /* not supplied: leave it to the translator */
++        /* only constants the translator will specialise: declared in the air.function_constants metadata */
++        char needle[600]; int nn = snprintf(needle, sizeof needle, "!{ptr addrspace(2) @%.*s, ", (int)nlen, name);
++        if (nn <= 0 || (size_t)nn >= sizeof needle || !memmem(ll, len, needle, (size_t)nn)) continue;
++        void *value = nvfc_literal(L, L->GlobalGetValueType(g), payloads[k], sizes[k], nvfc_bool_abi(abi, name + nlen));
++        if (!value) continue;
++        void *users[1024]; unsigned nu = 0;
++        for (void *u = L->GetFirstUse(g); u; u = L->GetNextUse(u)) {
++            if (nu == sizeof users / sizeof *users) { snprintf(why, whylen, "too many uses"); goto done; }
++            users[nu++] = L->GetUser(u);
++        }
++        for (unsigned u = 0; u < nu; u++) {
++            void *user = users[u];
++            if (L->IsALoadInst(user)) {
++                if (L->TypeOf(user) != L->TypeOf(value)) continue;
++                L->ReplaceAllUsesWith(user, value); L->InstructionEraseFromParent(user); (*folded)++;
++            } else if (L->IsACallInst(user)) {
++                void *callee = L->GetCalledValue(user); size_t cl = 0;
++                const char *cn = callee ? L->GetValueName2(callee, &cl) : NULL;
++                if (!cn || cl != 32 || memcmp(cn, "air.is_function_constant_defined", 32)) continue;
++                L->ReplaceAllUsesWith(user, is_true); L->InstructionEraseFromParent(user); (*folded)++;
++            }
++        }
++    }
++    if (!*folded) { snprintf(why, whylen, "no foldable function-constant uses"); goto done; }
++    {
++        if (old) L->DeleteGlobal(old);
++        void *pin = L->AddGlobal(mod, L->ArrayType(ptr0, npin), "llvm.compiler.used");
++        L->SetLinkage(pin, NVFC_APPENDING_LINKAGE); L->SetSection(pin, "llvm.metadata");
++        L->SetInitializer(pin, L->ConstArray(ptr0, pins, npin));
++        if (!nvfc_verify(L, mod, "pre", why, whylen)) goto done;
++        void *opts = L->CreatePassBuilderOptions();
++        void *err = L->RunPasses(mod, NVFC_PIPELINE, NULL, opts);
++        L->DisposePassBuilderOptions(opts);
++        if (err) { char *m = L->GetErrorMessage(err); snprintf(why, whylen, "passes: %.200s", m ? m : "?"); if (m) L->DisposeErrorMessage(m); goto done; }
++        if ((pin = L->GetNamedGlobal(mod, "llvm.compiler.used"))) L->DeleteGlobal(pin);
++        if (nold) {                                               /* restore the original pins */
++            pin = L->AddGlobal(mod, L->ArrayType(ptr0, nold), "llvm.compiler.used");
++            L->SetLinkage(pin, NVFC_APPENDING_LINKAGE); L->SetSection(pin, "llvm.metadata");
++            L->SetInitializer(pin, L->ConstArray(ptr0, pins, nold));
++        }
++        if (!nvfc_verify(L, mod, "post", why, whylen)) goto done;
++        char *text = L->PrintModuleToString(mod);
++        if (text) { out = strdup(text); L->DisposeMessage(text); }
++        if (!out) snprintf(why, whylen, "print failed");
++    }
++done:
++    L->DisposeModule(mod); L->ContextDispose(ctx);
++    return out;
++}
+diff --git a/plugin/nvmtl_gpu_root.h b/plugin/nvmtl_gpu_root.h
+new file mode 100644
+index 0000000..a0b77fe
+--- /dev/null
++++ b/plugin/nvmtl_gpu_root.h
+@@ -0,0 +1,98 @@
++/*
++ * MeowXE3 (JOJ-16, Safari WebGL Option A): one root for the plugin's code and data, and quiet fallbacks for what a
++ * sandboxed process (WebKit's GPU process under com.apple.WebKit.GPUProcess.sb) may not do.
++ *
++ * Root: the directory that holds NVMTLDriver.bundle, taken from the image this code was loaded from. The installed
++ * plugin lives in /Library/GPUBundles; the copy for sandboxed processes lives in
++ * /System/Library/CoreServices/CoreTypes.bundle/Contents/Library/MeowXE3 (a firmlink to the Data volume that the
++ * stock GPU-process profile lets map executable code from). NVMTL_GPU_ROOT overrides it. A file missing under the
++ * root falls back to its /Library/GPUBundles copy (data files there stay readable in the sandbox).
++ *
++ * Sandbox: process-exec (air-opt) and the debug.* sysctls are denied there. A denied sysctl is asked once per name
++ * and process, then answered with the caller's default; air-opt is not spawned when the sandbox refuses it, so AIR
++ * translation stays in-process (air-runtime/libLLVM.dylib + libnvmtl_translate.dylib beside the plugin).
++ */
++#ifndef NVMTL_GPU_ROOT_H
++#define NVMTL_GPU_ROOT_H
++#include <dlfcn.h>
++#include <errno.h>
++#include <limits.h>
++#include <stdio.h>
++#include <stdlib.h>
++#include <string.h>
++#include <unistd.h>
++#include <sys/stat.h>
++#include <sys/sysctl.h>
++#include <dispatch/dispatch.h>
++#include <os/lock.h>
++
++#define NVMTL_LEGACY_ROOT "/Library/GPUBundles"
++#define NVMTL_MEOW_ROOT   "/System/Library/CoreServices/CoreTypes.bundle/Contents/Library/MeowXE3"
++
++void nvlog(const char *fmt, ...);
++extern int sandbox_check(pid_t pid, const char *operation, int type, ...);
++#define NVMTL_SB_FILTER_PATH 1
++#define NVMTL_SB_CHECK_NO_REPORT 0x40000000
++
++static char g_nvmtl_root[PATH_MAX];
++static void nvmtl_gpu_root_init(void) {
++    const char *e = getenv("NVMTL_GPU_ROOT");
++    struct stat st;
++    if (e && e[0] == '/' && stat(e, &st) == 0 && S_ISDIR(st.st_mode)) { strlcpy(g_nvmtl_root, e, sizeof g_nvmtl_root); return; }
++    Dl_info info;
++    if (dladdr((const void *)&nvmtl_gpu_root_init, &info) && info.dli_fname) {
++        const char *b = strstr(info.dli_fname, "/NVMTLDriver.bundle/");
++        if (b && b > info.dli_fname && (size_t)(b - info.dli_fname) < sizeof g_nvmtl_root) {
++            memcpy(g_nvmtl_root, info.dli_fname, (size_t)(b - info.dli_fname));
++            g_nvmtl_root[b - info.dli_fname] = 0;
++            return;
++        }
++    }
++    strlcpy(g_nvmtl_root, NVMTL_LEGACY_ROOT, sizeof g_nvmtl_root);
++}
++static const char *nvmtl_gpu_root(void) {
++    static dispatch_once_t once;
++    dispatch_once(&once, ^{ nvmtl_gpu_root_init(); });
++    return g_nvmtl_root;
++}
++/* rel under the plugin's root when it exists there, else under /Library/GPUBundles */
++static void nvmtl_gpu_resolve(const char *rel, char *out, size_t cap) {
++    snprintf(out, cap, "%s/%s", nvmtl_gpu_root(), rel);
++    if (access(out, F_OK) != 0 && strcmp(nvmtl_gpu_root(), NVMTL_LEGACY_ROOT) != 0)
++        snprintf(out, cap, "%s/%s", NVMTL_LEGACY_ROOT, rel);
++}
++/* resolved once per call site; rel must be a literal */
++#define NVMTL_GPU_PATH(rel) ({ static char nvmtl_p_[PATH_MAX]; static dispatch_once_t nvmtl_o_; \
++    dispatch_once(&nvmtl_o_, ^{ nvmtl_gpu_resolve((rel), nvmtl_p_, sizeof nvmtl_p_); }); (const char *)nvmtl_p_; })
++
++static int nvmtl_sandboxed(void) {
++    static int s = -1;
++    if (s < 0) s = sandbox_check(getpid(), NULL, 0) != 0;
++    return s;
++}
++/* 1 when this process may exec path; asks the sandbox without a violation report */
++static int nvmtl_may_exec(const char *path) {
++    if (!nvmtl_sandboxed()) return 1;
++    return sandbox_check(getpid(), "process-exec", NVMTL_SB_FILTER_PATH | NVMTL_SB_CHECK_NO_REPORT, path) == 0;
++}
++/* sysctlbyname that remembers a refusal: a name the sandbox denied is not asked again in this process (one report,
++   one log line), and the caller keeps its default */
++static int nvmtl_sysctl_quiet(const char *name, void *val, size_t *len) {
++    static os_unfair_lock lock = OS_UNFAIR_LOCK_INIT;
++    static const char *denied[16]; static unsigned ndenied;
++    os_unfair_lock_lock(&lock);
++    for (unsigned i = 0; i < ndenied; i++) if (!strcmp(denied[i], name)) { os_unfair_lock_unlock(&lock); errno = EPERM; return -1; }
++    os_unfair_lock_unlock(&lock);
++    const int r = sysctlbyname(name, val, len, NULL, 0);
++    if (r != 0 && (errno == EPERM || errno == EACCES)) {
++        const int saved = errno; int first = 1;
++        os_unfair_lock_lock(&lock);
++        for (unsigned i = 0; i < ndenied; i++) if (!strcmp(denied[i], name)) first = 0;
++        if (first && ndenied < sizeof denied / sizeof *denied) denied[ndenied++] = name;
++        os_unfair_lock_unlock(&lock);
++        if (first) nvlog("sysctl %s is not readable in this process (sandbox): using the default", name);
++        errno = saved;
++    }
++    return r;
++}
++#endif
+diff --git a/plugin/nvmtl_vk.c b/plugin/nvmtl_vk.c
+index 627ce45..93dcad2 100644
+--- a/plugin/nvmtl_vk.c
++++ b/plugin/nvmtl_vk.c
+@@ -56,8 +56,7 @@ static pthread_mutex_t g_gpu_clock_lock = PTHREAD_MUTEX_INITIALIZER;
+ static inline const char *nvmtl_pick_vk(const char *staged, const char *dev) {
+     return access(staged, R_OK) == 0 ? staged : dev;
+ }
+-#define NVMTL_LOADER nvmtl_pick_vk("/Library/GPUBundles/nvmtl/libvulkan.dylib", \
+-                                   "/Library/GPUBundles/nvmtl/libvulkan.dylib")
++#define NVMTL_LOADER nvmtl_pick_vk(NVMTL_GPU_PATH("nvmtl/libvulkan.dylib"), "/Library/GPUBundles/nvmtl/libvulkan.dylib")
+ /*
+  * The Vulkan driver under this process's Metal device follows the GPU it runs on: NVK for NVIDIA (the NVAccel
+  * accelerator), RADV for AMD and ANV for Intel (NMXAccel, the accelerator for the GPUs NMXGPU drives).
+@@ -99,18 +98,18 @@ uint16_t nvmtl_vk_vendor(void)
+ }
+ static const char *nvmtl_vk_icd_json(void) {
+     switch (nvmtl_vk_vendor()) {
+-    case 0x1002: return "/Library/GPUBundles/nvmtl/radeon_icd.json";
+-    case 0x8086: return "/Library/GPUBundles/nvmtl/intel_icd.json";
+-    default:     return "/Library/GPUBundles/nvmtl/nvk_icd.json";
++    case 0x1002: return NVMTL_GPU_PATH("nvmtl/radeon_icd.json");
++    case 0x8086: return NVMTL_GPU_PATH("nvmtl/intel_icd.json");
++    default:     return NVMTL_GPU_PATH("nvmtl/nvk_icd.json");
+     }
+ }
+ #define NVMTL_ICD    nvmtl_vk_icd_json()
+ static inline const char *nvmtl_icd_lib_path(void) {
+     const char *e = getenv("NVMTL_ICD_LIB"); if (e && access(e, R_OK) == 0) return e;
+     switch (nvmtl_vk_vendor()) {
+-    case 0x1002: return "/Library/GPUBundles/nvmtl/libvulkan_radeon.dylib";
+-    case 0x8086: return "/Library/GPUBundles/nvmtl/libvulkan_intel.dylib";
+-    default:     return "/Library/GPUBundles/nvmtl/libvulkan_nouveau.dylib";
++    case 0x1002: return NVMTL_GPU_PATH("nvmtl/libvulkan_radeon.dylib");
++    case 0x8086: return NVMTL_GPU_PATH("nvmtl/libvulkan_intel.dylib");
++    default:     return NVMTL_GPU_PATH("nvmtl/libvulkan_nouveau.dylib");
+     }
+ }
+ #define NVMTL_ICD_LIB nvmtl_icd_lib_path()
+@@ -4163,7 +4162,7 @@ int nvmtl_vk_cmd_dispatch_sass(nvk_cmdbuf *c,
+     if (!looked) {
+ 
+         const char *path = getenv("NVMTL_NVK_DYLIB");
+-        void *h = dlopen(path && *path ? path : "/Library/GPUBundles/nvmtl/libvulkan_nouveau.dylib",
++        void *h = dlopen(path && *path ? path : NVMTL_GPU_PATH("nvmtl/libvulkan_nouveau.dylib"),
+                          RTLD_NOW | RTLD_LOCAL);
+         looked = 1;
+         if (!h) nvlog("sass dispatch: cannot open NVK: %s", dlerror());

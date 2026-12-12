@@ -1,0 +1,99 @@
+--- a/plugin/NVMTLDevice.m	2026-12-13 04:34:19.427566877 +0800
++++ b/plugin/NVMTLDevice.m	2026-12-13 04:35:03.866691170 +0800
+@@ -824,32 +824,68 @@
+     }
+     return on;
+ }
+-static int nvmtl_surface_host_image(NVMTLTexture *t, IOSurfaceRef surf, uint32_t w, uint32_t h, uint32_t vkf, uint32_t bpp,
+-                                    int a8, int stex)
++/* MeowXE3 (video): a video frame is a multi-plane IOSurface (420v/420f/x420/xf20: a Y plane and a CbCr plane) that
++   the compositor wraps plane by plane (R8/RG8, R16/RG16) every frame. Those planes used to be private images, copied
++   in on every new frame: a 4K frame is 12 MB, uploaded synchronously on WindowServer's render thread, which is what
++   made video stutter. A plane is an image over the surface's own pages as well: the pages that hold the plane are
++   imported and the linear image is bound at the plane's offset in them. When that offset does not suit the image's
++   alignment (or anything else is refused) the plane keeps the private image and its copies, as before.
++   NVMTL_NO_HOST_PLANES=1, or the file /var/db/nvmtl-no-host-planes, keeps every multi-plane surface private. */
++static int nvmtl_surface_host_planes_on(void)
+ {
+-    void *base = IOSurfaceGetBaseAddress(surf);
+-    const size_t row = IOSurfaceGetBytesPerRow(surf), sh = IOSurfaceGetHeight(surf);
+-    const size_t len = (IOSurfaceGetAllocSize(surf) + 4095) & ~(size_t)4095;
+-    const char *why = !base ? "no CPU mapping" : ((uintptr_t)base & 4095) ? "base not page-aligned"
+-                    : (size_t)w * (bpp ? bpp : 4) > row || h > sh ? "image larger than the surface"
+-                    : row % 64 ? "row not a multiple of 64 bytes" : row * (h - 1) + (size_t)w * (bpp ? bpp : 4) > len ? "rows pass the allocation" : NULL;
++    static int on = -1;
++    if (on < 0) {
++        const char *e = getenv("NVMTL_NO_HOST_PLANES");
++        const int off = (e && e[0] == '1') || access("/var/db/nvmtl-no-host-planes", F_OK) == 0;
++        on = !off;
++        nvlog("IOSurface planes (video frames) %s", on ? "are images over the surface's own pages (no copies)" : "are private images, copied in and out (turned off)");
++    }
++    return on;
++}
++static unsigned long long g_plane_host, g_plane_host_refused;
++static int nvmtl_surface_host_image(NVMTLTexture *t, IOSurfaceRef surf, NSUInteger plane, uint32_t w, uint32_t h, uint32_t vkf,
++                                    uint32_t bpp, int a8, int stex)
++{
++    const size_t planes = IOSurfaceGetPlaneCount(surf);
++    const int multi = planes > 1;
++    uint8_t *base = IOSurfaceGetBaseAddress(surf);
++    uint8_t *pbase = multi ? IOSurfaceGetBaseAddressOfPlane(surf, (size_t)plane) : base;
++    const size_t row = multi ? IOSurfaceGetBytesPerRowOfPlane(surf, (size_t)plane) : IOSurfaceGetBytesPerRow(surf);
++    const size_t sh = multi ? IOSurfaceGetHeightOfPlane(surf, (size_t)plane) : IOSurfaceGetHeight(surf);
++    const size_t alloc = IOSurfaceGetAllocSize(surf);
++    const size_t texrow = (size_t)w * (bpp ? bpp : 4);
++    const size_t need = row * (h - 1) + texrow;
++    /* one plane: the whole allocation from its (page-aligned) base, the image at offset 0, as before.
++       a plane of several: just the pages that hold it, the image at the plane's offset in the first one. */
++    uint8_t *ibase = multi ? (uint8_t *)((uintptr_t)pbase & ~(uintptr_t)4095) : base;
++    const size_t off = (size_t)(pbase - ibase);
++    const size_t len = multi ? ((off + need + 4095) & ~(size_t)4095) : ((alloc + 4095) & ~(size_t)4095);
++    const char *why = !base || !pbase ? "no CPU mapping" : ((uintptr_t)base & 4095) ? "base not page-aligned"
++                    : pbase < base || (size_t)(pbase - base) >= alloc ? "plane outside the allocation"
++                    : texrow > row || h > sh ? "image larger than the surface"
++                    : row % 64 ? "row not a multiple of 64 bytes"
++                    : multi ? ((size_t)(pbase - base) + need > alloc ? "plane rows pass the allocation" : NULL)
++                    : row * (h - 1) + texrow > len ? "rows pass the allocation" : NULL;
+     nvk_buffer hb;
+-    if (!why && nvmtl_vk_buffer_import_host(base, len, &hb)) why = "host import refused";
++    if (!why && nvmtl_vk_buffer_import_host(ibase, len, &hb)) why = "host import refused";
+     if (!why) {
+-        if (nvmtl_vk_image_create_buffer_alias(w, h, vkf, bpp, a8, 1, 1, &hb, 0, row, &t->_i)) { why = "no linear image over it"; nvmtl_vk_buffer_destroy(&hb); }
++        if (nvmtl_vk_image_create_buffer_alias(w, h, vkf, bpp, a8, 1, 1, &hb, off, row, &t->_i)) {
++            why = multi ? "no linear image at the plane's offset" : "no linear image over it"; nvmtl_vk_buffer_destroy(&hb); }
+         else if (stex && !t->_i.storage) { why = "ShaderWrite asked, linear storage refused"; nvmtl_vk_image_destroy(&t->_i); nvmtl_vk_buffer_destroy(&hb); }
+     }
+     if (why) {
+-        g_surf_host_refused++;
++        g_surf_host_refused++; if (multi) g_plane_host_refused++;
+         static unsigned n; if (n++ < 16 || n % 1000 == 0)
+-            nvlog("host surface %u %ux%u (row %zu, fmt %u): %s - private image + copies (%llu host, %llu refused)",
+-                  (unsigned)IOSurfaceGetID(surf), w, h, row, vkf, why, g_surf_host, g_surf_host_refused);
++            nvlog("host surface %u %ux%u plane %lu/%zu (row %zu, offset %zu, fmt %u): %s - private image + copies (%llu host, %llu refused; planes %llu host, %llu refused)",
++                  (unsigned)IOSurfaceGetID(surf), w, h, (unsigned long)plane, planes, row, off, vkf, why, g_surf_host, g_surf_host_refused,
++                  g_plane_host, g_plane_host_refused);
+         return -1;
+     }
+-    t->_hostBuf = hb; t->_hostOn = YES; g_surf_host++;
++    t->_hostBuf = hb; t->_hostOn = YES; g_surf_host++; if (multi) g_plane_host++;
+     static unsigned n; if (n++ < 8 || n % 2000 == 0)
+-        nvlog("host surface %u %ux%u row %zu fmt %u: image over its own pages (%llu host, %llu refused)",
+-              (unsigned)IOSurfaceGetID(surf), w, h, row, vkf, g_surf_host, g_surf_host_refused);
++        nvlog("host surface %u %ux%u plane %lu/%zu row %zu offset %zu fmt %u: image over its own pages (%llu host, %llu refused; planes %llu host, %llu refused)",
++              (unsigned)IOSurfaceGetID(surf), w, h, (unsigned long)plane, planes, row, off, vkf, g_surf_host, g_surf_host_refused,
++              g_plane_host, g_plane_host_refused);
+     return 0;
+ }
+ static int nvmtl_surface_image_create(NVMTLTexture *t, IOSurfaceRef surf, NSUInteger plane, uint32_t w, uint32_t h,
+@@ -874,8 +910,9 @@
+             }
+         }
+     }
+-    if (surf && plane == 0 && IOSurfaceGetPlaneCount(surf) <= 1 && nvmtl_surface_host_on()) {
+-        if (!nvmtl_surface_host_image(t, surf, w, h, vkf, bpp, a8, stex)) return 0;
++    if (surf && nvmtl_surface_host_on() && ((plane == 0 && IOSurfaceGetPlaneCount(surf) <= 1)
++                                            || (IOSurfaceGetPlaneCount(surf) > 1 && nvmtl_surface_host_planes_on()))) {
++        if (!nvmtl_surface_host_image(t, surf, plane, w, h, vkf, bpp, a8, stex)) return 0;
+     }
+     g_surf_private++;
+     // A private image stands for the whole surface: wrappers that read it and wrappers that write it must share ONE image

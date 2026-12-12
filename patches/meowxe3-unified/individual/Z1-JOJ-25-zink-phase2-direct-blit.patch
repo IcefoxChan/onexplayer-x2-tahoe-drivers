@@ -1,0 +1,79 @@
+diff --git a/zink/nvk_zink.c b/zink/nvk_zink.c
+index c353e2f..0f0cecb 100644
+--- a/zink/nvk_zink.c
++++ b/zink/nvk_zink.c
+@@ -283,6 +283,7 @@ NVK_EXPORT void nvk_zink_present_release(struct nvk_zink_context *ctx)
+       if (!nvk_zink_present_wait(ctx, i)) return;
+       pipe_resource_reference(&ctx->present[i].buffer, NULL);
+       pipe_resource_reference(&ctx->present[i].image, NULL);
++      pipe_resource_reference(&ctx->present[i].direct, NULL);
+       if (ctx->present[i].surface) CFRelease(ctx->present[i].surface);
+       ctx->present[i].surface = NULL;
+    }
+@@ -327,8 +328,30 @@ NVK_EXPORT int nvk_zink_present_import(struct nvk_zink_context *ctx, unsigned sl
+    templ.usage = PIPE_USAGE_DEFAULT;
+    struct pipe_resource *image = screen->resource_create(screen, &templ);
+    if (!image) { pipe_resource_reference(&buffer, NULL); return 0; }
++   /*
++    * MeowXE3 (zink-fps, NVKZINK_DIRECT=1): a LINEAR render target over the same IOSurface pages, so the swizzle/flip
++    * blit writes the surface itself and the second full-frame pass (image_copy_buffer from the scratch image) goes away.
++    * Used only when the driver's linear pitch is exactly the surface's bytes per row; otherwise the two-pass path stays.
++    */
++   static int direct_env = -1;
++   if (direct_env < 0) { const char *e = getenv("NVKZINK_DIRECT"); direct_env = e && e[0] == '1'; }
++   struct pipe_resource *direct = NULL;
++   if (direct_env && screen->resource_get_param && IOSurfaceLock(surface, 0, NULL) == kIOReturnSuccess) {
++      struct pipe_resource linear = templ;
++      linear.bind = PIPE_BIND_RENDER_TARGET | PIPE_BIND_LINEAR;
++      void *pages = IOSurfaceGetBaseAddress(surface);
++      direct = pages ? screen->resource_from_user_memory(screen, &linear, pages) : NULL;
++      uint64_t pitch = 0;
++      if (direct && (!screen->resource_get_param(screen, NULL, direct, 0, 0, 0, PIPE_RESOURCE_PARAM_STRIDE, 0, &pitch) ||
++                     pitch != stride))
++         pipe_resource_reference(&direct, NULL);
++      if (IOSurfaceUnlock(surface, 0, NULL) != kIOReturnSuccess) pipe_resource_reference(&direct, NULL);
++      fprintf(stderr, "NVK Zink: direct IOSurface present %s (pitch %llu, row %zu)\n", direct ? "on" : "off",
++              (unsigned long long)pitch, stride);
++   }
+    ctx->present[slot].buffer = buffer;
+    ctx->present[slot].image = image;
++   ctx->present[slot].direct = direct;
+    ctx->present[slot].surface = (IOSurfaceRef)CFRetain(surface);
+    return 1;
+ }
+@@ -390,12 +413,18 @@ NVK_EXPORT int nvk_zink_present_begin(struct nvk_zink_context *ctx, unsigned slo
+ {
+    if (!ctx || slot >= 2 || st_api_get_current() != ctx->st ||
+        !ctx->present[slot].surface || ctx->present[slot].fence) return 0;
+-   if (!blit_default(ctx, ctx->present[slot].image, bottom_up, opaque)) return 0;
++   struct pipe_resource *direct = ctx->present[slot].direct;
++   if (!blit_default(ctx, direct ? direct : ctx->present[slot].image, bottom_up, opaque)) return 0;
+    struct pipe_context *pipe = ctx->st->pipe;
+-   struct pipe_box box = {.width = ctx->width, .height = ctx->height, .depth = 1};
+-   unsigned stride = (unsigned)IOSurfaceGetBytesPerRow(ctx->present[slot].surface);
+-   pipe->image_copy_buffer(pipe, ctx->present[slot].buffer, ctx->present[slot].image, 0,
+-                           stride, stride * ctx->height, 0, &box);
++   if (!direct) {
++      struct pipe_box box = {.width = ctx->width, .height = ctx->height, .depth = 1};
++      unsigned stride = (unsigned)IOSurfaceGetBytesPerRow(ctx->present[slot].surface);
++      pipe->image_copy_buffer(pipe, ctx->present[slot].buffer, ctx->present[slot].image, 0,
++                              stride, stride * ctx->height, 0, &box);
++   } else {
++      /* Make the render target's writes visible to the host-mapped pages before the fence (Apple side reads them). */
++      pipe->flush_resource(pipe, direct);
++   }
+    pipe->memory_barrier(pipe, PIPE_BARRIER_MAPPED_BUFFER);
+    st_context_flush(ctx->st, 0, &ctx->present[slot].fence, NULL, NULL);
+    if (ctx->present[slot].fence) return 1;
+diff --git a/zink/nvk_zink_private.h b/zink/nvk_zink_private.h
+index be2b2cc..6aaa0d7 100644
+--- a/zink/nvk_zink_private.h
++++ b/zink/nvk_zink_private.h
+@@ -24,6 +24,7 @@ struct nvk_zink_context {
+    struct {
+       IOSurfaceRef surface;
+       struct pipe_resource *buffer, *image;
++      struct pipe_resource *direct;   /* MeowXE3 (zink-fps): linear image over the IOSurface's pages, or NULL */
+       struct pipe_fence_handle *fence;
+    } present[2];
+    struct nvk_iosurface_group *iosurfaces;

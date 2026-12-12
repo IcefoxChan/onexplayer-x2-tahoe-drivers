@@ -31,6 +31,7 @@ Open-source Hackintosh EFI template, Panther Lake ACPI patches, custom macOS 26 
 
 - **PCIe Bluetooth (8086:E476) works and survives reboots.** The kext lives in the approved AuxKC, firmware in the permanent path above, and the VHCI daemon is started by a LaunchDaemon (RunAtLoad + KeepAlive). Verified live under launchd: State On, address 9C:97:1B:9B:82:63. Fix commit 517e221 (bluetoothd acceptance of the virtual controller); install steps: build-kits/bt-pcie-e476/ROUTE-C-README.md section 6 and install-persistent.sh. Not yet verified: pairing/A2DP/SCO soak, sleep/wake, and a cold-boot firmware upload from the permanent directory.
 - **MeowXE3 1.0.16** (CI build of dd4b221) = 1.0.15 native HiDPI scaled modes (08bf316) + ad-hoc signing of the unsigned GPUBundles Mach-O (libvulkan_intel.dylib, the Mesa Zink Vulkan ICD). Root cause of the Photos.app crash: Apple library-validation (AMFI) refused the unsigned dylib, so Zink found no Vulkan device inside PAOpenGLDevice. The kernel code of 1.0.16 equals 1.0.15, so a device already running the approved 1.0.15 cache does not need to reinstall it. The HiDPI modes appear after the next reboot.
+- **MeowXE3 unified build (2026-12-13, built and signed, not installed yet)**: one NVMTLDriver with the sandbox-storm fix and fc prune (first CA uber-shader compile about 5 s -> about 0.1 s), zero-copy video planes (3-4x per frame) and Safari WebGL Option A, plus Zink Phase 2; kernel 1.0.17 with S4 wake, external display hot-plug/mirror, HiDPI 0119, the logout-hang watchdog and the extended desktop (second head). Clean 16:10 display override. VoodooInput 1.1.8 fixes the shutdown/restart panic. Details: [patches/meowxe3-unified/](patches/meowxe3-unified/README.md).
 - **Input**: Novatek touchscreen (NVTK0603), magnetic keyboard/touchpad (K2445) in use on the device.
 - **Boot**: OpenCanopy 1.0.8 picker (PickerMode External, GoldenGate). Windows boot repaired with PlatformInfo UpdateSMBIOSMode = Custom plus Kernel Quirks CustomSMBIOSGuid = true (EFI-TEMPLATE/OC/config.plist carries both settings; the template itself still uses the Builtin picker and does not ship OpenCanopy).
 - Still open: sleep (S0ix unsupported); Wi-Fi 7 BE201 is cloud-built and not covered by this status update.
@@ -53,7 +54,9 @@ Open-source Hackintosh EFI template, Panther Lake ACPI patches, custom macOS 26 
 │   └── bt-pcie-e476/                  # XNU PCIe BT kext + CLI + VHCI daemon + firmware + install-persistent.sh (LaunchDaemon)
 ├── patches/
 │   ├── audio-alc245-e428/             # AppleALC Panther Lake 0xE428 + ALC245 Layout 14 patch
-│   └── i2c-gpio-pantherlake/          # VoodooI2C (E450/E478-E47B) & VoodooGPIO (INTC10BC) patches
+│   ├── i2c-gpio-pantherlake/          # VoodooI2C (E450/E478-E47B) & VoodooGPIO (INTC10BC) patches
+│   ├── voodoo-input-shutdown-panic/   # VoodooInput 1.1.8: no manual child stop/detach (didTerminate panic)
+│   └── meowxe3-unified/               # 2026-12-13 unified MeowXE3 userspace + kernel patches, 16:10 override, install/rollback
 ├── scripts/
 │   ├── download-tahoe.ps1             # Pure PowerShell macOS 26 Tahoe Recovery & FullInstaller downloader
 │   └── test-all-tahoe.sh              # Unified safe staged macOS bring-up & log collection script

@@ -1,0 +1,52 @@
+From f0ee2f20670fdafd502424a3a67aa3cd5c61cdb3 Mon Sep 17 00:00:00 2001
+From: IcefoxChan <IcefoxChan@users.noreply.github.com>
+Date: Sun, 13 Dec 2026 04:59:41 +0800
+Subject: [PATCH 8/8] unified: 1.0.17 (repo CI already used 1.0.16); NMXAccel
+ personality names the Zink GL bundle like the live MeowXE3Accel
+
+---
+ gpu-port/xkpi/kext/Info.plist   | 4 ++--
+ kexts/NVRM/accel/nmx/Info.plist | 5 +++--
+ 2 files changed, 5 insertions(+), 4 deletions(-)
+
+diff --git a/gpu-port/xkpi/kext/Info.plist b/gpu-port/xkpi/kext/Info.plist
+index fa1d0a4..74c004b 100644
+--- a/gpu-port/xkpi/kext/Info.plist
++++ b/gpu-port/xkpi/kext/Info.plist
+@@ -5,8 +5,8 @@
+   <key>CFBundleName</key><string>NMXGPU</string>
+   <key>CFBundleExecutable</key><string>NMXGPU</string>
+   <key>CFBundlePackageType</key><string>KEXT</string>
+-  <key>CFBundleVersion</key><string>1.0.16</string>
+-  <key>CFBundleShortVersionString</key><string>1.0.16</string>
++  <key>CFBundleVersion</key><string>1.0.17</string>
++  <key>CFBundleShortVersionString</key><string>1.0.17</string>
+   <key>CFBundleInfoDictionaryVersion</key><string>6.0</string>
+   <key>IOKitPersonalities</key><dict>
+     <key>NMXGPUAMD</key><dict>
+diff --git a/kexts/NVRM/accel/nmx/Info.plist b/kexts/NVRM/accel/nmx/Info.plist
+index 1c1019b..67c27cc 100644
+--- a/kexts/NVRM/accel/nmx/Info.plist
++++ b/kexts/NVRM/accel/nmx/Info.plist
+@@ -8,8 +8,8 @@
+ 	<key>CFBundleInfoDictionaryVersion</key><string>6.0</string>
+ 	<key>CFBundleName</key><string>NMXAccel</string>
+ 	<key>CFBundlePackageType</key><string>KEXT</string>
+-	<key>CFBundleShortVersionString</key><string>1.0.16</string>
+-	<key>CFBundleVersion</key><string>1.0.16</string>
++	<key>CFBundleShortVersionString</key><string>1.0.17</string>
++	<key>CFBundleVersion</key><string>1.0.17</string>
+ 	<key>OSBundleLibraries</key>
+ 	<dict>
+ 		<key>com.apple.iokit.IOAcceleratorFamily2</key><string>2.0.0</string>
+@@ -36,6 +36,7 @@
+ 			<key>IOProbeScore</key><integer>100</integer>
+ 			<key>MetalPluginName</key><string>../../../Library/GPUBundles/NVMTLDriver</string>
+ 			<key>MetalPluginClassName</key><string>NVMTLDevice</string>
++			<key>IOGLBundleName</key><string>NVKZinkGLDriver</string>
+ 		</dict>
+ 	</dict>
+ </dict>
+-- 
+2.53.0
+

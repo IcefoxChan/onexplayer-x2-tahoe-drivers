@@ -1,0 +1,338 @@
+Subject: [PATCH 0070] NMXAccel: logout-login hang -- never leave finishTransactionQueue sleeping (NotReady retry kick + WSAA drain watchdog)
+
+IOAcceleratorFamily2 (macOS 26.7.3 25G342): WindowServer's exit sets WSAA From_Accelerated/Unaccelerated;
+IOFramebuffer::setWSAAAttribute (framebuffer gate held) -> kIOFBNotifyWSAAWillEnterDefer/WillExitDefer ->
+IOAccelDisplayMachine::wsaa_will_{enter,exit}_defer (accelerator lock_busy held) -> pipe->wsaaWill{Enter,Exit}Defer
+(vtable +0x908/+0x8f8) -> finishTransactionQueue -> transaction_queue_idle_gated, which commandSleep(THREAD_UNINT)s
+with no deadline while queue head(+0x238) != tail(+0x23c). Only an interrupt (barrier stamp, or
+signalTransactionInterrupt while +0x2a4 != 0) can wake it; the 300 ms/9 s transaction timer only logs.
+A performTransaction answer of kIOReturnNotReady leaves the transaction at the head with no interrupt coming, and a
+live transaction whose last completion signal came before isTransactionComplete turned true is never re-checked.
+Fix: bounded NotReady retry kicks; a watchdog (debug.nmxaccel_logout_watchdog, _ms) around both WSAA drains that kicks
+the pipe every 50 ms and, past the deadline, completes the live / fails the queued transactions.
+Stacks on unified-step2-kernel.patch + hidpi-fix/fix.patch (0119).
+---
+ kexts/NVRM/accel/nvaccel_stubs.h |   3 +
+ kexts/NVRM/accel/nvrm-accel.cpp  | 256 ++++++++++++++++++++++++++++++++++++++-
+ 2 files changed, 257 insertions(+), 2 deletions(-)
+
+diff --git a/kexts/NVRM/accel/nvaccel_stubs.h b/kexts/NVRM/accel/nvaccel_stubs.h
+index ce6e6e2..5125b50 100644
+--- a/kexts/NVRM/accel/nvaccel_stubs.h
++++ b/kexts/NVRM/accel/nvaccel_stubs.h
+@@ -144,6 +144,9 @@ public:
+     IOReturn iopCopyTail(IOService *fb, unsigned head, const volatile unsigned int *src, unsigned w, unsigned h, unsigned pitch, bool fromRes);
+     bool     isTransactionComplete(IOAccelDisplayPipeTransaction2 *txn) APPLE_KEXT_OVERRIDE;
+     void     free() APPLE_KEXT_OVERRIDE;
++    // MeowXE3 logout hang: the two WSAA drains (finishTransactionQueue) run under the logout watchdog
++    void     wsaaWillEnterDefer(int v) APPLE_KEXT_OVERRIDE;
++    void     wsaaWillExitDefer(int v) APPLE_KEXT_OVERRIDE;
+     enum { kIopSrcSlots = 4 };
+     struct NVIopSrc { unsigned id; IOMemoryDescriptor *md; IOMemoryMap *map; } fIopSrc[kIopSrcSlots];
+     unsigned fIopNext;
+diff --git a/kexts/NVRM/accel/nvrm-accel.cpp b/kexts/NVRM/accel/nvrm-accel.cpp
+index 5bf5e9c..748107a 100644
+--- a/kexts/NVRM/accel/nvrm-accel.cpp
++++ b/kexts/NVRM/accel/nvrm-accel.cpp
+@@ -1100,14 +1100,261 @@ static void nmxFrontInit()
+ }
+ #endif
+ 
++/*
++ * MeowXE3: logout-login hang (IOAcceleratorFamily2 of macOS 26.7.3 25G342, from its disassembly).
++ * WindowServer leaving (logout) sets kIOWSAA_From_Accelerated / kIOWSAA_Unaccelerated. IOFramebuffer::setWSAAAttribute
++ * (framebuffer gate held) delivers kIOFBNotifyWSAAWillEnterDefer / WillExitDefer -> IOAccelDisplayPipe::
++ * display_change_handler -> IOAccelDisplayMachine::wsaa_will_{enter,exit}_defer (IOGraphicsAccelerator2::lock_busy
++ * held) -> pipe->wsaaWill{Enter,Exit}Defer (vtable +0x908 / +0x8f8) -> finishTransactionQueue ->
++ * transaction_queue_idle_gated:
++ *     while (queue head +0x238 != tail +0x23c) { [live +0x248 == 0: test the head, event_interrupt_gated()]
++ *                                                commandSleep(this, THREAD_UNINT); }      -- no deadline
++ * Only commandWakeup (event_interrupt_gated / completeTransaction) ends a sleep, and those run from an interrupt
++ * only: the head's barrier-stamp interrupt, or signalTransactionInterrupt (dropped while +0x2a4 is 0). A transaction
++ * stays queued for good when
++ *   (a) performTransaction answers kIOReturnNotReady (0xe00002d8): the family keeps it at the head, clears the live
++ *       slot and waits for an interrupt nobody sends (iopCopyTail answers NotReady when the framebuffer will not
++ *       describe its scan-out, which is what a framebuffer in a WSAA / mode transition does), or
++ *   (b) it went live and isTransactionComplete is still false when the last signalTransactionInterrupt came: the
++ *       300 ms / 9 s transaction_timeout_timer only calls logTransactionTimeoutDiagnosisReport, it never completes.
++ * The sleeper holds the framebuffer gate and the accelerator busy lock, so WindowServer cannot finish exiting and the
++ * next one cannot open the framebuffer: the logout hang.
++ * Here: (a) NotReady is never left without a retry kick (16 ms, at most kNotReadyMax in a row, then the transaction
++ * fails so the queue moves); (b) the two WSAA drains run under a watchdog that kicks the pipe every 50 ms and, after
++ * debug.{nmx,nv}accel_logout_watchdog_ms, completes the live transaction and fails the queued ones, so
++ * finishTransactionQueue always returns. debug.{nmx,nv}accel_logout_watchdog: 0 = off (the family's own behaviour),
++ * 1 = on (default), 2 = on and log every drain.
++ */
++extern "C" void _ZN18IOAccelDisplayPipe26signalTransactionInterruptEPv(void *pipe, void *arg);
++#define NMXWD_CNT(nm, var, desc) SYSCTL_QUAD(_debug, OID_AUTO, nm, CTLFLAG_RD | CTLFLAG_LOCKED, (SInt64 *)&var, desc)
++static IOReturn nvPerformTransactionFront(NVDisplayPipe *self, IOAccelDisplayPipeTransaction2 *txn);
++static int gLogoutWd = 1;
++static int gLogoutWdMs = 2000;
++static volatile SInt32 gLogoutWdForcedAny;   // drains past their deadline right now (fast path of the hooks)
++static SInt64 gCntWdDrains, gCntWdKicks, gCntWdForced, gCntWdForcedDone, gCntWdAborted, gCntWdNotReady,
++              gCntWdNotReadyFailed, gCntWdSlowestMs;
++static constexpr unsigned kWdKickMs = 50, kNotReadyKickMs = 16, kNotReadyMax = 32;
++struct NMXLogoutWd {
++    NVDisplayPipe *pipe;                 // the pipe in a drain (its caller holds it)
++    NVDisplayPipe *wdPipe, *kickPipe;    // retained while the watchdog / the NotReady kick is armed
++    struct thread_call *call, *kick;
++    volatile SInt32 armed, kickArmed, depth, force, notReadyRun;
++    uint64_t t0;
++    unsigned kicks, stallLogs;
++};
++static NMXLogoutWd gLogoutWdE[kNvMaxFB];
++static SInt32 gWdNotReadyLogs;
++// IOAccelDisplayPipe fields (25G342): +0xb0 command gate, +0xd0 transaction interrupt source, +0x238/+0x23c queue
++// head/tail, +0x248 live transaction, +0x2a4 transaction interrupt enabled. Read for diagnostics and guards only.
++static inline uint32_t nmxPipeU32(const void *p, unsigned off) { return *(const volatile uint32_t *)((const volatile uint8_t *)p + off); }
++static inline const void *nmxPipePtr(const void *p, unsigned off) { return *(const void *const volatile *)((const volatile uint8_t *)p + off); }
++static inline uint64_t nmxWdNowMs() { return mach_absolute_time() / 1000000ull; }   // x86: the timebase is ns
++static NMXLogoutWd *nmxWdFor(const NVDisplayPipe *pipe)
++{
++    NVAccel *a = NVAccel::gAccel;
++    unsigned head = 0;
++    if (!a || !pipe || !a->pipeFramebuffer(pipe, &head) || head >= kNvMaxFB) return nullptr;
++    return &gLogoutWdE[head];
++}
++static bool nmxWdForced(const NVDisplayPipe *pipe)
++{
++    for (unsigned h = 0; h < kNvMaxFB; h++)
++        if (gLogoutWdE[h].pipe == pipe && __atomic_load_n(&gLogoutWdE[h].force, __ATOMIC_ACQUIRE)) return true;
++    return false;
++}
++static void nmxWdLog(const char *what, const NVDisplayPipe *p, const NMXLogoutWd *e, uint64_t ms)
++{
++    ALOG("logout-wd: %s -- pipe %p after %llu ms: queue %u..%u live %p txn-irq %u, %u kicks", what, p,
++         (unsigned long long)ms, nmxPipeU32(p, 0x238), nmxPipeU32(p, 0x23c), nmxPipePtr(p, 0x248), nmxPipeU32(p, 0x2a4),
++         e->kicks);
++}
++// signalTransactionInterrupt -> transaction_interrupt_gated: completes the live transaction if it is complete, then
++// event_interrupt_gated retries the head and ends with commandWakeup. teardown_workloop clears +0xb0 / +0xd0.
++static void nmxWdKickPipe(NVDisplayPipe *p)
++{
++    if (!nmxPipePtr(p, 0xb0) || !nmxPipePtr(p, 0xd0)) return;
++    _ZN18IOAccelDisplayPipe26signalTransactionInterruptEPv(p, nullptr);
++}
++static void nmxWdArm(NMXLogoutWd *e, NVDisplayPipe *p, unsigned ms)
++{
++    SInt32 idle = 0;
++    if (!e->call || !__atomic_compare_exchange_n(&e->armed, &idle, 1, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) return;
++    p->retain(); e->wdPipe = p;
++    uint64_t d; clock_interval_to_deadline(ms, kMillisecondScale, &d);
++    thread_call_enter_delayed(e->call, d);
++}
++static void nmxWdRun(void *p0, void *)
++{
++    NMXLogoutWd *e = (NMXLogoutWd *)p0;
++    NVDisplayPipe *p = e->wdPipe; e->wdPipe = nullptr;
++    __atomic_store_n(&e->armed, 0, __ATOMIC_RELEASE);
++    if (!p) return;
++    if (__atomic_load_n(&e->depth, __ATOMIC_ACQUIRE) > 0 && e->pipe == p) {
++        const uint64_t ms = nmxWdNowMs() - e->t0;
++        e->kicks++; OSAddAtomic64(1, &gCntWdKicks);
++        const int limit = gLogoutWdMs < 100 ? 100 : (gLogoutWdMs > 30000 ? 30000 : gLogoutWdMs);
++        if (!__atomic_load_n(&e->force, __ATOMIC_ACQUIRE) && ms >= (uint64_t)limit) {
++            __atomic_store_n(&e->force, 1, __ATOMIC_RELEASE); OSIncrementAtomic(&gLogoutWdForcedAny);
++            OSAddAtomic64(1, &gCntWdForced);
++            nmxWdLog("drain overdue, completing the live transaction and failing the queued ones", p, e, ms);
++        }
++        if (!nmxPipeU32(p, 0x2a4) && nmxPipeU32(p, 0x238) != nmxPipeU32(p, 0x23c) && e->stallLogs < 4) {
++            e->stallLogs++;
++            nmxWdLog("queue waits on a barrier stamp with the transaction interrupt off (kicks cannot reach it)", p, e, ms);
++        }
++        nmxWdKickPipe(p);
++        nmxWdArm(e, p, kWdKickMs);
++    }
++    p->release();
++}
++static void nmxWdKickRun(void *p0, void *)
++{
++    NMXLogoutWd *e = (NMXLogoutWd *)p0;
++    NVDisplayPipe *p = e->kickPipe; e->kickPipe = nullptr;
++    __atomic_store_n(&e->kickArmed, 0, __ATOMIC_RELEASE);
++    if (!p) return;
++    nmxWdKickPipe(p);
++    p->release();
++}
++// a NotReady transaction is retried once the kick's signalTransactionInterrupt runs event_interrupt_gated again
++static void nmxWdKickLater(NMXLogoutWd *e, NVDisplayPipe *p, unsigned ms)
++{
++    if (!e->kick) e->kick = thread_call_allocate(nmxWdKickRun, e);
++    SInt32 idle = 0;
++    if (!e->kick || !__atomic_compare_exchange_n(&e->kickArmed, &idle, 1, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) return;
++    p->retain(); e->kickPipe = p;
++    uint64_t d; clock_interval_to_deadline(ms, kMillisecondScale, &d);
++    thread_call_enter_delayed(e->kick, d);
++}
++static bool nvAccelIopAsyncBusy(const void *pipe);
++static NMXLogoutWd *nmxWdEnter(NVDisplayPipe *p, const char *why, int v)
++{
++    if (!gLogoutWd) return nullptr;
++    NMXLogoutWd *e = nmxWdFor(p);
++    if (!e) return nullptr;
++    if (!e->call) e->call = thread_call_allocate(nmxWdRun, e);
++    if (!e->call) return nullptr;
++    if (OSIncrementAtomic(&e->depth) == 0) { e->pipe = p; e->t0 = nmxWdNowMs(); e->kicks = 0; e->stallLogs = 0; }
++    OSAddAtomic64(1, &gCntWdDrains);
++    // our frame thread calls (nvAccelIopAsyncRun, nmxOrderedRun, nmxPanelOrderedRun) end in signalTransactionInterrupt
++    // within ~100 ms: let them land before the family starts sleeping
++    unsigned waited = 0;
++    for (; waited < 200 && nvAccelIopAsyncBusy(p); waited++) IOSleep(1);
++    if (gLogoutWd >= 2)
++        ALOG("logout-wd: %s(0x%x) pipe %p: drain starts (frame thread calls waited %u ms), queue %u..%u live %p txn-irq %u",
++             why, (unsigned)v, p, waited, nmxPipeU32(p, 0x238), nmxPipeU32(p, 0x23c), nmxPipePtr(p, 0x248), nmxPipeU32(p, 0x2a4));
++    nmxWdArm(e, p, kWdKickMs);
++    return e;
++}
++static void nmxWdLeave(NMXLogoutWd *e, NVDisplayPipe *p, const char *why, int v)
++{
++    if (!e) return;
++    const uint64_t ms = nmxWdNowMs() - e->t0;
++    const bool forced = __atomic_load_n(&e->force, __ATOMIC_ACQUIRE) != 0;
++    const unsigned kicks = e->kicks;
++    if (OSDecrementAtomic(&e->depth) == 1) {
++        if (forced) { __atomic_store_n(&e->force, 0, __ATOMIC_RELEASE); OSDecrementAtomic(&gLogoutWdForcedAny); }
++        e->pipe = nullptr;   // a timer still armed sees depth 0 and stops
++    }
++    if ((SInt64)ms > gCntWdSlowestMs) gCntWdSlowestMs = (SInt64)ms;
++    if (forced || ms >= 250 || gLogoutWd >= 2)
++        ALOG("logout-wd: %s(0x%x) pipe %p drained in %llu ms (%u kicks%s)", why, (unsigned)v, p, (unsigned long long)ms,
++             kicks, forced ? ", FORCED by the watchdog" : "");
++}
++static void nmxWdForget(const NVDisplayPipe *p)
++{
++    for (unsigned h = 0; h < kNvMaxFB; h++) if (gLogoutWdE[h].pipe == p) gLogoutWdE[h].pipe = nullptr;
++}
++// the family's own wsaaWill{Enter,Exit}Defer (IOAccelLegacyDisplayPipe inherits IOAccelDisplayPipe's; both symbols are
++// exported on 25G342 -- the unpatched NMXAccel imported them for these vtable slots, +0x8f8 / +0x908)
++static void nmxBaseWsaaWillEnterDefer(NVDisplayPipe *p, int v) { p->IOAccelLegacyDisplayPipe::wsaaWillEnterDefer(v); }
++static void nmxBaseWsaaWillExitDefer(NVDisplayPipe *p, int v)  { p->IOAccelLegacyDisplayPipe::wsaaWillExitDefer(v); }
++void NVDisplayPipe::wsaaWillEnterDefer(int v)
++{
++    NMXLogoutWd *e = nmxWdEnter(this, "wsaaWillEnterDefer", v);
++    nmxBaseWsaaWillEnterDefer(this, v);
++    nmxWdLeave(e, this, "wsaaWillEnterDefer", v);
++}
++void NVDisplayPipe::wsaaWillExitDefer(int v)
++{
++    NMXLogoutWd *e = nmxWdEnter(this, "wsaaWillExitDefer", v);
++    nmxBaseWsaaWillExitDefer(this, v);
++    nmxWdLeave(e, this, "wsaaWillExitDefer", v);
++}
++#ifdef NMX_ACCEL
++SYSCTL_INT(_debug, OID_AUTO, nmxaccel_logout_watchdog, CTLFLAG_RW | CTLFLAG_LOCKED, &gLogoutWd, 0,
++           "logout hang: 0 = off (the family's own drain), 1 = kick and bound the WSAA transaction drains (default), 2 = also log every drain");
++SYSCTL_INT(_debug, OID_AUTO, nmxaccel_logout_watchdog_ms, CTLFLAG_RW | CTLFLAG_LOCKED, &gLogoutWdMs, 0,
++           "logout hang: ms a WSAA drain may take before its transactions are completed/failed (100..30000)");
++NMXWD_CNT(nmxaccel_logout_wd_drains,   gCntWdDrains,         "logout hang: WSAA drains watched");
++NMXWD_CNT(nmxaccel_logout_wd_kicks,    gCntWdKicks,          "logout hang: signalTransactionInterrupt kicks during drains");
++NMXWD_CNT(nmxaccel_logout_wd_forced,   gCntWdForced,         "logout hang: drains past the deadline (forced)");
++NMXWD_CNT(nmxaccel_logout_wd_completed,gCntWdForcedDone,     "logout hang: live transactions completed by a forced drain");
++NMXWD_CNT(nmxaccel_logout_wd_aborted,  gCntWdAborted,        "logout hang: queued transactions failed by a forced drain");
++NMXWD_CNT(nmxaccel_logout_wd_notready, gCntWdNotReady,       "logout hang: kIOReturnNotReady transactions given a retry kick");
++NMXWD_CNT(nmxaccel_logout_wd_notready_failed, gCntWdNotReadyFailed, "logout hang: NotReady runs failed after the retry limit");
++NMXWD_CNT(nmxaccel_logout_wd_slowest_ms, gCntWdSlowestMs,    "logout hang: slowest WSAA drain (ms)");
++static void nmxWdInstallSysctls(void)
++{
++    sysctl_register_oid(&sysctl__debug_nmxaccel_logout_watchdog);   sysctl_register_oid(&sysctl__debug_nmxaccel_logout_watchdog_ms);
++    sysctl_register_oid(&sysctl__debug_nmxaccel_logout_wd_drains);  sysctl_register_oid(&sysctl__debug_nmxaccel_logout_wd_kicks);
++    sysctl_register_oid(&sysctl__debug_nmxaccel_logout_wd_forced);  sysctl_register_oid(&sysctl__debug_nmxaccel_logout_wd_completed);
++    sysctl_register_oid(&sysctl__debug_nmxaccel_logout_wd_aborted); sysctl_register_oid(&sysctl__debug_nmxaccel_logout_wd_notready);
++    sysctl_register_oid(&sysctl__debug_nmxaccel_logout_wd_notready_failed);
++    sysctl_register_oid(&sysctl__debug_nmxaccel_logout_wd_slowest_ms);
++}
++#else
++SYSCTL_INT(_debug, OID_AUTO, nvaccel_logout_watchdog, CTLFLAG_RW | CTLFLAG_LOCKED, &gLogoutWd, 0,
++           "logout hang: 0 = off (the family's own drain), 1 = kick and bound the WSAA transaction drains (default), 2 = also log every drain");
++SYSCTL_INT(_debug, OID_AUTO, nvaccel_logout_watchdog_ms, CTLFLAG_RW | CTLFLAG_LOCKED, &gLogoutWdMs, 0,
++           "logout hang: ms a WSAA drain may take before its transactions are completed/failed (100..30000)");
++NMXWD_CNT(nvaccel_logout_wd_drains,   gCntWdDrains,         "logout hang: WSAA drains watched");
++NMXWD_CNT(nvaccel_logout_wd_kicks,    gCntWdKicks,          "logout hang: signalTransactionInterrupt kicks during drains");
++NMXWD_CNT(nvaccel_logout_wd_forced,   gCntWdForced,         "logout hang: drains past the deadline (forced)");
++NMXWD_CNT(nvaccel_logout_wd_completed,gCntWdForcedDone,     "logout hang: live transactions completed by a forced drain");
++NMXWD_CNT(nvaccel_logout_wd_aborted,  gCntWdAborted,        "logout hang: queued transactions failed by a forced drain");
++NMXWD_CNT(nvaccel_logout_wd_notready, gCntWdNotReady,       "logout hang: kIOReturnNotReady transactions given a retry kick");
++NMXWD_CNT(nvaccel_logout_wd_notready_failed, gCntWdNotReadyFailed, "logout hang: NotReady runs failed after the retry limit");
++NMXWD_CNT(nvaccel_logout_wd_slowest_ms, gCntWdSlowestMs,    "logout hang: slowest WSAA drain (ms)");
++static void nmxWdInstallSysctls(void)
++{
++    sysctl_register_oid(&sysctl__debug_nvaccel_logout_watchdog);   sysctl_register_oid(&sysctl__debug_nvaccel_logout_watchdog_ms);
++    sysctl_register_oid(&sysctl__debug_nvaccel_logout_wd_drains);  sysctl_register_oid(&sysctl__debug_nvaccel_logout_wd_kicks);
++    sysctl_register_oid(&sysctl__debug_nvaccel_logout_wd_forced);  sysctl_register_oid(&sysctl__debug_nvaccel_logout_wd_completed);
++    sysctl_register_oid(&sysctl__debug_nvaccel_logout_wd_aborted); sysctl_register_oid(&sysctl__debug_nvaccel_logout_wd_notready);
++    sysctl_register_oid(&sysctl__debug_nvaccel_logout_wd_notready_failed);
++    sysctl_register_oid(&sysctl__debug_nvaccel_logout_wd_slowest_ms);
++}
++#endif
+ IOReturn NVDisplayPipe::performTransaction(IOAccelDisplayPipeTransaction2 *txn)
++{
++    // a drain past its deadline: fail what is still queued (the family completes it with an error and moves on)
++    if (gLogoutWdForcedAny && nmxWdForced(this)) { OSAddAtomic64(1, &gCntWdAborted); return kIOReturnAborted; }
++    IOReturn r = nvPerformTransactionFront(this, txn);
++    if (gLogoutWd) {
++        if (NMXLogoutWd *e = nmxWdFor(this)) {
++            if (r != kIOReturnNotReady) e->notReadyRun = 0;
++            else if (++e->notReadyRun > (SInt32)kNotReadyMax) {
++                e->notReadyRun = 0; OSAddAtomic64(1, &gCntWdNotReadyFailed);
++                if (gWdNotReadyLogs < 8) { gWdNotReadyLogs++; ALOG("logout-wd: pipe %p answered NotReady %u times in a row -- failing the transaction so the queue moves", this, kNotReadyMax); }
++                r = kIOReturnTimeout;
++            } else {
++                OSAddAtomic64(1, &gCntWdNotReady);
++                nmxWdKickLater(e, this, kNotReadyKickMs);
++            }
++        }
++    }
++    return r;
++}
++
++static IOReturn nvPerformTransactionFront(NVDisplayPipe *self, IOAccelDisplayPipeTransaction2 *txn)
+ {
+ #ifdef NMX_ACCEL
+     if (gNmxVmDisplay && gNvIop) {
+         nmxFrontInit();
+         if (gNmxFrontLock) {
+             IOLockLock(gNmxFrontLock);
+-            IOReturn r = performTransactionCopy(txn);
++            IOReturn r = self->performTransactionCopy(txn);
+             const int hz = gNmxFrontHz;
+             gNmxFrontTicksLeft = hz > 0 ? (unsigned)(hz < (int)kNmxFrontMaxHz ? hz : kNmxFrontMaxHz) : 0;
+             const bool arm = gNmxFront.src != nullptr && gNmxFrontTicksLeft && !gNmxFrontArmed;
+@@ -1118,11 +1365,12 @@ IOReturn NVDisplayPipe::performTransaction(IOAccelDisplayPipeTransaction2 *txn)
+         }
+     }
+ #endif
+-    return performTransactionCopy(txn);
++    return self->performTransactionCopy(txn);
+ }
+ 
+ void NVDisplayPipe::free()
+ {
++    nmxWdForget(this);
+ #ifdef NMX_ACCEL
+     if (gNmxFrontLock) {
+         IOLockLock(gNmxFrontLock);
+@@ -1160,6 +1408,8 @@ IOReturn NVDisplayPipe::validateTransaction(IOAccelDisplayPipeTransaction2 *)
+ static bool nvAccelIopAsyncBusy(const void *pipe);
+ bool NVDisplayPipe::isTransactionComplete(IOAccelDisplayPipeTransaction2 *)
+ {
++    // logout watchdog: a drain past its deadline completes the live transaction so finishTransactionQueue can return
++    if (gLogoutWdForcedAny && nmxWdForced(this)) { OSAddAtomic64(1, &gCntWdForcedDone); return true; }
+     return gNvIop != 0 && !nvAccelIopAsyncBusy(this);
+ }
+ 
+@@ -1778,6 +2028,7 @@ static void nvaccelInstallSysctl(void)
+     // only this one here: the NVIDIA accelerator may be loaded too, and owns the debug.nvaccel* names. A VM display
+     // (NMXVGAFB) adds the rest when it publishes (nmxInstallVmSysctls).
+     sysctl_register_oid(&sysctl__debug_nmxaccel_headless);
++    nmxWdInstallSysctls();   // MeowXE3 logout watchdog (debug.nmxaccel_logout_watchdog*)
+     gSysctlInstalled = true;
+ }
+ static bool gVmSysctlInstalled = false;
+@@ -1836,6 +2087,7 @@ static void nmxInstallVmSysctls(void)
+     sysctl_register_oid(&sysctl__debug_nmxfb_front_written);  sysctl_register_oid(&sysctl__debug_nmxfb_ord_trace);
+ #else
+     sysctl_register_oid(&sysctl__debug_nvaccel_headless);
++    nmxWdInstallSysctls();   // logout watchdog (debug.nvaccel_logout_watchdog*)
+ #endif
+     sysctl_register_oid(&sysctl__debug_nvaccelfb);
+ #ifdef NMX_ACCEL
