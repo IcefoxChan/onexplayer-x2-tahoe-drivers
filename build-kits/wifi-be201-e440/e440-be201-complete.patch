@@ -53,7 +53,7 @@ index 4a5558c..b9e96e9 100644
          bzFamily ? 64 : 32);
      return dmaArena != nullptr;
 diff --git a/itlwm/hal_iwx/ItlIwx.cpp b/itlwm/hal_iwx/ItlIwx.cpp
-index cadf8b5..a53482b 100644
+index cadf8b5..df80397 100644
 --- a/itlwm/hal_iwx/ItlIwx.cpp
 +++ b/itlwm/hal_iwx/ItlIwx.cpp
 @@ -1462,7 +1462,7 @@ iwx_ctxt_info_gen3_init(struct iwx_softc *sc, const struct iwx_fw_sects *fws)
@@ -540,12 +540,12 @@ index cadf8b5..a53482b 100644
 +        iwx_dma_contig_free(&sc->prph_info_dma);
 +        iwx_dma_contig_free(&sc->prph_scratch_dma);
 +        if (!ok) {
-+            sc->sc_pcitag->setProperty("AirportItlwm-TopResetResult", (uint32_t)(err ? err : EIO), 32);
++            sc->sc_pcitag->setProperty("AirportItlwm-TopResetResult", (uint64_t)(uint32_t)(err ? err : EIO), 32);
 +            XYLogE("%s: SC TOP reset failed or timed out (err=%d)\n",
 +                DEVNAME(sc), err);
 +            return err == ENXIO ? ENXIO : EIO;
 +        }
-+        sc->sc_pcitag->setProperty("AirportItlwm-TopResetResult", 0U, 32);
++        sc->sc_pcitag->setProperty("AirportItlwm-TopResetResult", 0ULL, 32);
 +        DELAY(10000);
 +        XYLogE("%s: SC TOP reset successful, reinitializing hardware\n",
 +            DEVNAME(sc));
@@ -560,7 +560,7 @@ index cadf8b5..a53482b 100644
 +    err = iwx_load_firmware(sc);
 +    if (err && sc->sc_device_family >= IWX_DEVICE_FAMILY_SC &&
 +        sc->sc_do_top_reset && !top_reset_done) {
-+        sc->sc_pcitag->setProperty("AirportItlwm-TopResetRetry", 1U, 32);
++        sc->sc_pcitag->setProperty("AirportItlwm-TopResetRetry", 1ULL, 32);
 +        iwx_stop_device(sc);
 +#ifdef AIRPORT_VTD
 +        if (sc->sc_dmat)
