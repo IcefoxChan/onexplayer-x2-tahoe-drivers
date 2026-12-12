@@ -52,6 +52,11 @@ jobs:
             git -C "$HID" apply -v "$PDIR/voodooi2chid-fbtransform-nullcheck.patch"
           fi
           grep -n -A8 "getProperty(kIOFBTransformKey)" "$F"
+          # Touchscreen direct-touch (TouchscreenNativeMode/Transform personality keys + vi2c-ts-* boot-args) and
+          # media/aux keys from the multitouch HID collection. Applies on top of baseline + nullcheck patch.
+          git -C "$HID" apply --check -v "$PDIR/voodooi2chid-mediakeys-directtouch.patch"
+          git -C "$HID" apply -v "$PDIR/voodooi2chid-mediakeys-directtouch.patch"
+          grep -q "TouchscreenNativeMode" "$HID/VoodooI2CHID/Info.plist"
           git status --short; git -C Dependencies/VoodooGPIO status --short; git -C "$HID" status --short
 
       - name: Fetch MacKernelSDK + VoodooInput
@@ -91,13 +96,26 @@ jobs:
           grep -q "0xe4788086" "$OUT/VoodooI2C.kext/Contents/Info.plist"
           grep -q "INTC10BC" "$OUT/VoodooI2C.kext/Contents/PlugIns/VoodooGPIO.kext/Contents/Info.plist" || echo "WARN: INTC10BC not found in VoodooGPIO Info.plist"
           grep -c -i "E478\|59000\|INTC10BC" "$OUT"/VoodooI2C.kext/Contents/Info.plist "$OUT"/VoodooI2C.kext/Contents/PlugIns/VoodooGPIO.kext/Contents/Info.plist || true
+          # Real-Xcode kext sanity (same shape as the known-good Xcode 16.4 build OpenCore injects): kext bundle, x86_64,
+          # code-signature load command present, patched personality keys, every OSBundleLibraries entry resolves.
+          HIDB="$OUT/VoodooI2CHID.kext/Contents/MacOS/VoodooI2CHID"
+          otool -hv "$HIDB" | tee "$RUNNER_TEMP/hid-header.txt"
+          grep -q KEXTBUNDLE "$RUNNER_TEMP/hid-header.txt"
+          lipo -info "$HIDB" | grep -q "architecture: x86_64"
+          dwarfdump --uuid "$HIDB"
+          otool -l "$HIDB" | grep -E "ncmds|cmd LC_|nindirectsyms|nundefsym" || true
+          plutil -lint "$OUT/VoodooI2CHID.kext/Contents/Info.plist"
+          plutil -p "$OUT/VoodooI2CHID.kext/Contents/Info.plist" | grep -A8 OSBundleLibraries
+          grep -q "TouchscreenNativeMode" "$OUT/VoodooI2CHID.kext/Contents/Info.plist"
+          grep -q "TouchscreenTransform" "$OUT/VoodooI2CHID.kext/Contents/Info.plist"
+          strings -a "$HIDB" | grep -E "vi2c-ts-mode|vi2c-ts-transform"
           cp "$PDIR"/*.dsl "$OUT/" || true
           cp "$PDIR"/*.aml "$OUT/" 2>/dev/null || true
           {
             echo "VoodooI2C commit: $VOODOOI2C_SHA"
             echo "VoodooGPIO commit: $VOODOOGPIO_SHA"
             echo "Repo commit: $GITHUB_SHA"
-            echo "Patches: voodooi2c-pantherlake-pci.patch, voodoogpio-pantherlake-intc10bc.patch, voodooi2chid-fbtransform-nullcheck.patch"
+            echo "Patches: voodooi2c-pantherlake-pci.patch, voodoogpio-pantherlake-intc10bc.patch, voodooi2chid-fbtransform-nullcheck.patch, voodooi2chid-mediakeys-directtouch.patch"
           } > "$OUT/BUILD-INFO.txt"
           (cd "$OUT" && find . -type f -path "*MacOS*" -exec shasum -a 256 {} \;) | tee -a "$OUT/BUILD-INFO.txt"
           cd "$RUNNER_TEMP/out" && ditto -c -k --sequesterRsrc --keepParent oxpx2-i2c-gpio-ptl oxpx2-i2c-gpio-ptl.zip

@@ -1,0 +1,555 @@
+diff --git a/VoodooI2CHID/Info.plist b/VoodooI2CHID/Info.plist
+index f3c8588..4cc4af8 100644
+--- a/VoodooI2CHID/Info.plist
++++ b/VoodooI2CHID/Info.plist
+@@ -51,6 +51,10 @@
+ 			</array>
+ 			<key>IOProbeScore</key>
+ 			<integer>400</integer>
++			<key>TouchscreenNativeMode</key>
++			<integer>1</integer>
++			<key>TouchscreenTransform</key>
++			<integer>3</integer>
+ 			<key>IOClass</key>
+ 			<string>VoodooI2CTouchscreenHIDEventDriver</string>
+ 			<key>IOProviderClass</key>
+diff --git a/VoodooI2CHID/VoodooI2CMultitouchHIDEventDriver.cpp b/VoodooI2CHID/VoodooI2CMultitouchHIDEventDriver.cpp
+index d534865..113f9a1 100644
+--- a/VoodooI2CHID/VoodooI2CMultitouchHIDEventDriver.cpp
++++ b/VoodooI2CHID/VoodooI2CMultitouchHIDEventDriver.cpp
+@@ -12,6 +12,8 @@
+ #include <IOKit/usb/USBSpec.h>
+ #include <IOKit/bluetooth/BluetoothAssignedNumbers.h>
+ #include <IOKit/IOLib.h>
++#include <IOKit/hid/AppleHIDUsageTables.h>
++#include <pexpert/pexpert.h>
+ 
+ #define GetReportType(type)                                             \
+ ((type <= kIOHIDElementTypeInput_ScanCodes) ? kIOHIDReportTypeInput :   \
+@@ -84,7 +86,181 @@ const char* VoodooI2CMultitouchHIDEventDriver::getProductName() {
+     return "Multitouch HID Device";
+ }
+ 
++#define AUX_BIT_SET(map, id)  ((map)[((id) & 0xFF) >> 3] |= (UInt8)(1u << ((id) & 7)))
++#define AUX_BIT_TEST(map, id) (((map)[((id) & 0xFF) >> 3] >> ((id) & 7)) & 1)
++#define AUX_MAX_KEY_ELEMENTS  4096
++
++static bool isAuxKeyCollection(IOHIDElement* collection) {
++    UInt32 page = collection->getUsagePage();
++    UInt32 usage = collection->getUsage();
++
++    if (page == kHIDPage_Consumer && usage == kHIDUsage_Csmr_ConsumerControl)
++        return true;
++    if (page == kHIDPage_GenericDesktop && (usage == kHIDUsage_GD_SystemControl || usage == kHIDUsage_GD_WirelessRadioControls))
++        return true;
++    return false;
++}
++
++static bool isInputElement(IOHIDElement* element) {
++    IOHIDElementType type = element->getType();
++    return type == kIOHIDElementTypeInput_Misc || type == kIOHIDElementTypeInput_Button || type == kIOHIDElementTypeInput_Axis;
++}
++
++// Walks a collection; key = true collects 1-bit key elements, otherwise only records report IDs
++static void collectAuxElements(IOHIDElement* parent, bool key, OSArray* out, UInt8* key_ids, UInt8* other_ids, int depth) {
++    OSArray* children = parent->getChildElements();
++    if (!children || depth > 8)
++        return;
++
++    for (unsigned int i = 0; i < children->getCount(); i++) {
++        IOHIDElement* element = OSDynamicCast(IOHIDElement, children->getObject(i));
++        if (!element)
++            continue;
++
++        if (element->getType() == kIOHIDElementTypeCollection) {
++            collectAuxElements(element, key, out, key_ids, other_ids, depth + 1);
++            continue;
++        }
++
++        if (!isInputElement(element))
++            continue;
++
++        UInt32 report_id = element->getReportID();
++
++        if (!key) {
++            AUX_BIT_SET(other_ids, report_id);
++            continue;
++        }
++
++        UInt32 page = element->getUsagePage();
++        UInt32 usage = element->getUsage();
++
++        // Array handlers carry usage 0xFFFFFFFF and the raw selector; array items and
++        // variable bits are reported by IOHIDFamily as 0/1 one-bit buttons
++        bool is_key = (page == kHIDPage_Consumer || page == kHIDPage_GenericDesktop)
++                      && usage != 0 && usage <= 0xFFFF
++                      && element->getLogicalMin() == 0 && element->getLogicalMax() == 1
++                      && element->getReportSize() == 1;
++
++        // Array handlers and padding inside key collections are not digitizer data either
++        if (is_key && out->getCount() < AUX_MAX_KEY_ELEMENTS) {
++            out->setObject(element);
++            AUX_BIT_SET(key_ids, report_id);
++        }
++    }
++}
++
++void VoodooI2CMultitouchHIDEventDriver::parseAuxKeyElements() {
++    releaseAuxKeyElements();
++
++    if (!hid_device)
++        return;
++
++    OSArray* top_level = OSDynamicCast(OSArray, hid_device->getProperty(kIOHIDElementKey));
++    if (!top_level)
++        return;
++
++    OSArray* found = OSArray::withCapacity(8);
++    if (!found)
++        return;
++
++    for (unsigned int i = 0; i < top_level->getCount(); i++) {
++        IOHIDElement* collection = OSDynamicCast(IOHIDElement, top_level->getObject(i));
++        if (!collection)
++            continue;
++
++        if (collection->getType() != kIOHIDElementTypeCollection) {
++            if (isInputElement(collection))
++                AUX_BIT_SET(digitizer_report_ids, collection->getReportID());
++            continue;
++        }
++
++        collectAuxElements(collection, isAuxKeyCollection(collection), found, aux_key_report_ids, digitizer_report_ids, 0);
++    }
++
++    if (found->getCount() == 0) {
++        found->release();
++        memset(aux_key_report_ids, 0, sizeof(aux_key_report_ids));
++        return;
++    }
++
++    aux_key_capacity = found->getCount();
++    aux_key_last_values = IONew(UInt8, aux_key_capacity);
++    if (!aux_key_last_values) {
++        found->release();
++        aux_key_capacity = 0;
++        memset(aux_key_report_ids, 0, sizeof(aux_key_report_ids));
++        return;
++    }
++    memset(aux_key_last_values, 0, aux_key_capacity);
++    aux_key_elements = found;
++
++    int dummy = 0;
++    aux_allow_sleep_key = PE_parse_boot_argn("-vi2chid-sleepkey", &dummy, sizeof(dummy));
++
++    IOLog("%s::%s Forwarding %u Consumer/System Control key elements as keyboard events\n", getName(), name, aux_key_capacity);
++    setProperty("AuxKeyElementCount", aux_key_capacity, 32);
++}
++
++void VoodooI2CMultitouchHIDEventDriver::releaseAuxKeyElements() {
++    if (aux_key_last_values) {
++        IODelete(aux_key_last_values, UInt8, aux_key_capacity);
++        aux_key_last_values = NULL;
++    }
++    OSSafeReleaseNULL(aux_key_elements);
++    aux_key_capacity = 0;
++}
++
++bool VoodooI2CMultitouchHIDEventDriver::handleAuxKeyReport(AbsoluteTime timestamp, UInt32 report_id) {
++    if (!aux_key_elements || !aux_key_last_values || report_id > 0xFF || !AUX_BIT_TEST(aux_key_report_ids, report_id))
++        return false;
++
++    UInt32 count = aux_key_elements->getCount();
++    if (count > aux_key_capacity)
++        count = aux_key_capacity;
++
++    for (UInt32 i = 0; i < count; i++) {
++        IOHIDElement* element = OSDynamicCast(IOHIDElement, aux_key_elements->getObject(i));
++        if (!element || element->getReportID() != report_id)
++            continue;
++
++        UInt8 value = element->getValue() ? 1 : 0;
++        if (value == aux_key_last_values[i])
++            continue;
++        aux_key_last_values[i] = value;
++
++        UInt32 page = element->getUsagePage();
++        UInt32 usage = element->getUsage();
++
++        if (page == kHIDPage_Consumer) {
++            // macOS drives display brightness from the Apple top case usages (as BrightnessKeys does)
++            if (usage == kHIDUsage_Csmr_DisplayBrightnessIncrement) {
++                page = kHIDPage_AppleVendorTopCase;
++                usage = kHIDUsage_AV_TopCase_BrightnessUp;
++            } else if (usage == kHIDUsage_Csmr_DisplayBrightnessDecrement) {
++                page = kHIDPage_AppleVendorTopCase;
++                usage = kHIDUsage_AV_TopCase_BrightnessDown;
++            }
++        } else if (page == kHIDPage_GenericDesktop && usage == kHIDUsage_GD_SystemSleep && !aux_allow_sleep_key) {
++            // Sleep is not usable on this platform yet; opt in with -vi2chid-sleepkey
++            continue;
++        }
++
++        dispatchKeyboardEvent(timestamp, page, usage, value);
++    }
++
++    // Shared report IDs still go through the digitizer path
++    return !AUX_BIT_TEST(digitizer_report_ids, report_id);
++}
++
+ void VoodooI2CMultitouchHIDEventDriver::handleInterruptReport(AbsoluteTime timestamp, IOMemoryDescriptor* report, IOHIDReportType report_type, UInt32 report_id) {
++    // Key collections sharing this interface are not part of the touchpad and must work
++    // even when the touchpad is disabled or the user is typing
++    if (report_type == kIOHIDReportTypeInput && aux_key_elements && readyForReports()) {
++        if (handleAuxKeyReport(timestamp, report_id))
++            return;
++    }
++
+     // Touchpad is disabled through ApplePS2Keyboard request
+     if (ignore_all)
+         return;
+@@ -448,6 +624,8 @@ bool VoodooI2CMultitouchHIDEventDriver::handleStart(IOService* provider) {
+         IOLog("%s::%s Could not parse multitouch elements\n", getName(), name);
+         return false;
+     }
++
++    parseAuxKeyElements();
+     
+     if (!hid_interface->open(this, 0, OSMemberFunctionCast(IOHIDInterface::InterruptReportAction, this, &VoodooI2CMultitouchHIDEventDriver::handleInterruptReport), NULL))
+         return false;
+@@ -479,6 +657,8 @@ void VoodooI2CMultitouchHIDEventDriver::handleStop(IOService* provider) {
+     OSSafeReleaseNULL(work_loop);
+ 
+     
++    releaseAuxKeyElements();
++
+     OSSafeReleaseNULL(digitiser.transducers);
+     OSSafeReleaseNULL(digitiser.wrappers);
+     OSSafeReleaseNULL(digitiser.styluses);
+diff --git a/VoodooI2CHID/VoodooI2CMultitouchHIDEventDriver.hpp b/VoodooI2CHID/VoodooI2CMultitouchHIDEventDriver.hpp
+index a3c8fee..d06d71d 100644
+--- a/VoodooI2CHID/VoodooI2CMultitouchHIDEventDriver.hpp
++++ b/VoodooI2CHID/VoodooI2CMultitouchHIDEventDriver.hpp
+@@ -49,6 +49,11 @@
+ // Latency Mode feature of Windows Precision Touchpads (Digitizer page)
+ #define kHIDUsage_Dig_Latency_Mode      0x60
+ 
++// Generic Desktop collections that carry keys rather than pointer data
++#ifndef kHIDUsage_GD_WirelessRadioControls
++#define kHIDUsage_GD_WirelessRadioControls 0x0C
++#endif
++
+ // Message types defined by ApplePS2Keyboard
+ enum {
+     // from keyboard to mouse/touchpad
+@@ -274,6 +279,30 @@ class EXPORT VoodooI2CMultitouchHIDEventDriver : public IOHIDEventService {
+  protected:
+     const char* name;
+     bool awake = true;
++
++    /* Composite interfaces (e.g. ONEXPLAYER X2 magnetic keyboard K2445, USB 1A86:1305) put
++     * Consumer Control / System Control / Wireless Radio key collections next to the
++     * digitizer collection. IOHIDEventService does not parse reports for subclasses, so
++     * without this these reports were silently fed into the digitizer path and the keys lost.
++     */
++    OSArray* aux_key_elements = NULL;
++    UInt8*   aux_key_last_values = NULL;
++    UInt32   aux_key_capacity = 0;
++    UInt8    aux_key_report_ids[32] = {0};   // report IDs carrying aux key elements
++    UInt8    digitizer_report_ids[32] = {0}; // report IDs carrying any other input element
++    bool     aux_allow_sleep_key = false;
++
++    /* Collects 1-bit key elements (variable bits and array items) from Consumer Control,
++     * System Control and Wireless Radio application collections.
++     */
++    void parseAuxKeyElements();
++
++    /* Dispatches changed aux key elements of the given report as keyboard events.
++     * @return *true* if the report only carries aux key elements and must not reach the digitizer path
++     */
++    bool handleAuxKeyReport(AbsoluteTime timestamp, UInt32 report_id);
++
++    void releaseAuxKeyElements();
+     IOHIDInterface* hid_interface;
+     IOHIDDevice* hid_device;
+     VoodooI2CMultitouchInterface* multitouch_interface;
+diff --git a/VoodooI2CHID/VoodooI2CTouchscreenHIDEventDriver.cpp b/VoodooI2CHID/VoodooI2CTouchscreenHIDEventDriver.cpp
+index d292c23..148722b 100755
+--- a/VoodooI2CHID/VoodooI2CTouchscreenHIDEventDriver.cpp
++++ b/VoodooI2CHID/VoodooI2CTouchscreenHIDEventDriver.cpp
+@@ -7,6 +7,7 @@
+ //
+ 
+ #include "VoodooI2CTouchscreenHIDEventDriver.hpp"
++#include <pexpert/pexpert.h>
+ 
+ #define super VoodooI2CMultitouchHIDEventDriver
+ 
+@@ -119,7 +120,7 @@ void VoodooI2CTouchscreenHIDEventDriver::getCoordinates(VoodooI2CDigitiserTransd
+ }
+ 
+ void VoodooI2CTouchscreenHIDEventDriver::checkRotation(IOFixed* x, IOFixed* y) {
+-    if (active_framebuffer) {
++    if (active_framebuffer || transform_override >= 0) {
+         if (current_rotation & kIOFBSwapAxes) {
+             IOFixed old_x = *x;
+             *x = *y;
+@@ -186,6 +187,12 @@ void VoodooI2CTouchscreenHIDEventDriver::fingerLift() {
+     uint64_t now_abs;
+     clock_get_uptime(&now_abs);
+ 
++    if (touchscreen_mode != TOUCHSCREEN_MODE_LEGACY) {
++        // Watchdog: the device stopped reporting while a contact was down
++        nativeRelease(now_abs);
++        return;
++    }
++
+     if (!is_dragging && (!is_right_clicking || moved_during_right_click)) {
+         dispatchDigitizerEventWithTiltOrientation(now_abs, last_id, kDigitiserTransducerFinger, 0x1, LEFT_CLICK, last_x, last_y);
+     }
+@@ -231,7 +238,7 @@ IOFramebuffer* VoodooI2CTouchscreenHIDEventDriver::getFramebuffer() {
+     return framebuffer;
+ }
+ 
+-void VoodooI2CTouchscreenHIDEventDriver::forwardReport(VoodooI2CMultitouchEvent event, AbsoluteTime timestamp) {
++void VoodooI2CTouchscreenHIDEventDriver::updateRotation() {
+     if (!active_framebuffer) {
+         active_framebuffer = getFramebuffer();
+         
+@@ -240,16 +247,139 @@ void VoodooI2CTouchscreenHIDEventDriver::forwardReport(VoodooI2CMultitouchEvent
+         }
+     }
+ 
+-    if (active_framebuffer) {
++    if (transform_override >= 0) {
++        // MeowXE3 Layer C rotates inside the driver and keeps IOFBTransform at 0
++        current_rotation = (UInt8)transform_override;
++    } else if (active_framebuffer) {
+         OSNumber* number = OSDynamicCast(OSNumber, active_framebuffer->getProperty(kIOFBTransformKey));
+         // OXP X2: framebuffer (MeowXE3) may not publish IOFBTransform; avoid NULL deref panic
+         if (number) {
+             current_rotation = number->unsigned8BitValue() / 0x10;
+         }
+-        if (multitouch_interface) {
+-            multitouch_interface->setProperty(kIOFBTransformKey, current_rotation, 8);
++    }
++
++    // Only publish on change: every setProperty makes the engines notify VoodooInput
++    if (multitouch_interface && published_rotation != current_rotation) {
++        multitouch_interface->setProperty(kIOFBTransformKey, current_rotation, 8);
++        published_rotation = current_rotation;
++    }
++}
++
++void VoodooI2CTouchscreenHIDEventDriver::nativeRelease(AbsoluteTime timestamp) {
++    if (timer_source)
++        timer_source->cancelTimeout();
++
++    if (!native_down)
++        return;
++
++    dispatchDigitizerEventWithTiltOrientation(timestamp, native_id, kDigitiserTransducerFinger, 0x1, HOVER, last_x, last_y);
++
++    last_click_x = last_x;
++    last_click_y = last_y;
++    absolutetime_to_nanoseconds(timestamp, &last_click_time);
++
++    native_down = false;
++    native_moved = false;
++}
++
++void VoodooI2CTouchscreenHIDEventDriver::handleNativeTouch(AbsoluteTime timestamp, VoodooI2CMultitouchEvent event) {
++    VoodooI2CDigitiserTransducer* contact = NULL;
++    VoodooI2CDigitiserTransducer* first = NULL;
++
++    if (event.transducers) {
++        // Only the transducers of the current frame are fresh (+1: the first one may be the stylus)
++        unsigned int limit = event.contact_count + 1;
++        if (limit > event.transducers->getCount())
++            limit = event.transducers->getCount();
++
++        for (unsigned int index = 0; index < limit; index++) {
++            VoodooI2CDigitiserTransducer* transducer = OSDynamicCast(VoodooI2CDigitiserTransducer, event.transducers->getObject(index));
++
++            if (!transducer || transducer->type != kDigitiserTransducerFinger || !transducer->is_valid || !transducer->tip_switch.value())
++                continue;
++
++            if (!first)
++                first = transducer;
++
++            if (native_down && transducer->secondary_id == native_id) {
++                contact = transducer;
++                break;
++            }
+         }
+     }
++
++    // Keep following the contact that went down; if it lifted, release instead of jumping
++    if (native_down && !contact) {
++        nativeRelease(timestamp);
++        return;
++    }
++
++    if (!contact)
++        contact = first;
++
++    if (!contact) {
++        nativeRelease(timestamp);
++        return;
++    }
++
++    IOFixed x;
++    IOFixed y;
++    getCoordinates(contact, &x, &y);
++
++    uint64_t now_ns;
++    absolutetime_to_nanoseconds(timestamp, &now_ns);
++
++    if (!native_down) {
++        // Second tap of a double tap lands where the first one did
++        if (isCloseTo(x, y, last_click_x, last_click_y) && (now_ns - last_click_time) <= DOUBLE_CLICK_TIME) {
++            x = last_click_x;
++            y = last_click_y;
++        }
++
++        native_down = true;
++        native_moved = false;
++        native_id = contact->secondary_id;
++        native_start_x = x;
++        native_start_y = y;
++    } else if (!native_moved) {
++        // Dead zone so a tap does not turn into a tiny drag
++        if (isCloseTo(x, y, native_start_x, native_start_y)) {
++            x = native_start_x;
++            y = native_start_y;
++        } else {
++            native_moved = true;
++        }
++    }
++
++    dispatchDigitizerEventWithTiltOrientation(timestamp, native_id, kDigitiserTransducerFinger, 0x1, LEFT_CLICK, x, y);
++
++    last_x = x;
++    last_y = y;
++    last_id = native_id;
++
++    if (timer_source)
++        timer_source->setTimeoutMS(NATIVE_LIFT_TIMEOUT);
++}
++
++void VoodooI2CTouchscreenHIDEventDriver::forwardReport(VoodooI2CMultitouchEvent event, AbsoluteTime timestamp) {
++    updateRotation();
++
++    if (touchscreen_mode != TOUCHSCREEN_MODE_LEGACY) {
++        if (touchscreen_mode == TOUCHSCREEN_MODE_DIRECT_GESTURE && event.contact_count >= 2) {
++            nativeRelease(timestamp);
++            if (multitouch_interface)
++                multitouch_interface->handleInterruptReport(event, timestamp);
++            return;
++        }
++
++        if (event.contact_count && event.transducers && checkStylus(timestamp, event)) {
++            nativeRelease(timestamp);
++            return;
++        }
++
++        handleNativeTouch(timestamp, event);
++        return;
++    }
+     
+     if (event.contact_count) {
+         // Send multitouch information to the multitouch interface
+@@ -319,10 +449,46 @@ bool VoodooI2CTouchscreenHIDEventDriver::handleStart(IOService* provider) {
+         active_framebuffer->retain();
+     }
+ 
++    loadTouchscreenOptions();
++
+     return true;
+ }
+ 
++void VoodooI2CTouchscreenHIDEventDriver::loadTouchscreenOptions() {
++    OSNumber* number = OSDynamicCast(OSNumber, getProperty("TouchscreenNativeMode"));
++    if (number)
++        touchscreen_mode = number->unsigned32BitValue();
++
++    number = OSDynamicCast(OSNumber, getProperty("TouchscreenTransform"));
++    if (number)
++        transform_override = (SInt32)number->unsigned32BitValue();
++
++    UInt32 value = 0;
++    if (PE_parse_boot_argn("vi2c-ts-mode", &value, sizeof(value)))
++        touchscreen_mode = value;
++
++    value = 0;
++    if (PE_parse_boot_argn("vi2c-ts-transform", &value, sizeof(value)))
++        transform_override = (value <= 7) ? (SInt32)value : -1;   // 8+ = follow the framebuffer
++
++    if (touchscreen_mode > TOUCHSCREEN_MODE_DIRECT_GESTURE)
++        touchscreen_mode = TOUCHSCREEN_MODE_LEGACY;
++    if (transform_override > 7)
++        transform_override = -1;
++
++    setProperty("TouchscreenActiveMode", touchscreen_mode, 32);
++    setProperty("TouchscreenActiveTransform", (UInt64)(SInt64)transform_override, 32);
++
++    IOLog("%s::%s touchscreen mode %u, transform %d\n", getName(), name, touchscreen_mode, (int)transform_override);
++}
++
+ void VoodooI2CTouchscreenHIDEventDriver::handleStop(IOService* provider) {
++    if (native_down) {
++        uint64_t now_abs;
++        clock_get_uptime(&now_abs);
++        nativeRelease(now_abs);
++    }
++
+     if (timer_source) {
+         work_loop->removeEventSource(timer_source);
+         OSSafeReleaseNULL(timer_source);
+diff --git a/VoodooI2CHID/VoodooI2CTouchscreenHIDEventDriver.hpp b/VoodooI2CHID/VoodooI2CTouchscreenHIDEventDriver.hpp
+index 0963f07..0ac016b 100755
+--- a/VoodooI2CHID/VoodooI2CTouchscreenHIDEventDriver.hpp
++++ b/VoodooI2CHID/VoodooI2CTouchscreenHIDEventDriver.hpp
+@@ -30,6 +30,12 @@
+ #define MULTITOUCH_TIMEOUT  250 * 1000000
+ #define FINGER_LIFT_DELAY   50 // milliseconds
+ #define DRAG_START_DELAY    50
++#define NATIVE_LIFT_TIMEOUT 100 // milliseconds without a report before a direct touch is released
++
++// Touchscreen modes (Info.plist "TouchscreenNativeMode", boot-arg vi2c-ts-mode=)
++#define TOUCHSCREEN_MODE_LEGACY         0 // upstream: hover + tap-to-click, 2+ fingers as Magic Trackpad
++#define TOUCHSCREEN_MODE_DIRECT         1 // macOS digitizer semantics: touch = button down where touched
++#define TOUCHSCREEN_MODE_DIRECT_GESTURE 2 // direct single touch, 2+ fingers still go to VoodooInput
+ 
+ #define HOVER       0x0
+ #define LEFT_CLICK  0x1
+@@ -94,6 +100,29 @@ class EXPORT VoodooI2CTouchscreenHIDEventDriver : public VoodooI2CMultitouchHIDE
+     
+     IOFramebuffer* active_framebuffer;
+     UInt8 current_rotation;
++    UInt8 published_rotation = 0xFF;
++
++    /* Native/direct touch options
++     */
++    UInt32 touchscreen_mode = TOUCHSCREEN_MODE_LEGACY;
++    SInt32 transform_override = -1; // IOFB transform bits (kIOFBSwapAxes|kIOFBInvertX|kIOFBInvertY), -1 = framebuffer
++    bool native_down = false;
++    bool native_moved = false;
++    SInt32 native_id = 0;
++    IOFixed native_start_x = 0;
++    IOFixed native_start_y = 0;
++
++    /* Reads TouchscreenNativeMode/TouchscreenTransform properties and vi2c-ts-mode/vi2c-ts-transform boot-args */
++    void loadTouchscreenOptions();
++
++    /* Updates current_rotation from the framebuffer or the override and publishes it for VoodooInput */
++    void updateRotation();
++
++    /* Direct touch: the tracked contact holds the left button down at its absolute position */
++    void handleNativeTouch(AbsoluteTime timestamp, VoodooI2CMultitouchEvent event);
++
++    /* Direct touch: releases the button at the last position */
++    void nativeRelease(AbsoluteTime timestamp);
+     
+     /* transducer variables
+      */
