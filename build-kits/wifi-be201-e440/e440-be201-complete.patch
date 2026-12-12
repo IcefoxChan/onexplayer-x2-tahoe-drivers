@@ -38,7 +38,7 @@ index cb1065a..e4b7ded 100644
  			<integer>70000</integer>
  			<key>IOProviderClass</key>
 diff --git a/itlwm/hal_iwx/ItlIwx.cpp b/itlwm/hal_iwx/ItlIwx.cpp
-index cadf8b5..90093b8 100644
+index cadf8b5..488c011 100644
 --- a/itlwm/hal_iwx/ItlIwx.cpp
 +++ b/itlwm/hal_iwx/ItlIwx.cpp
 @@ -1462,7 +1462,7 @@ iwx_ctxt_info_gen3_init(struct iwx_softc *sc, const struct iwx_fw_sects *fws)
@@ -883,7 +883,7 @@ index cadf8b5..90093b8 100644
 +    .device_family = IWX_DEVICE_FAMILY_SC,
 +    .uhb_supported = true,
 +    .max_tx_agg_size = IEEE80211_MAX_AMPDU_BUF_HT,
-+    .num_rbds = IWL_NUM_RBDS_BZ_EHT,
++    .num_rbds = IWX_RX_MQ_RING_COUNT, /* 512 RBDs (2 MiB) instead of 8192 (32 MiB) so 32 MiB DMA arena never overflows! */
 +};
  #endif
  
@@ -1025,7 +1025,7 @@ index cadf8b5..90093b8 100644
      }
      XYLogE("Found PCI dev %04x/%04x, rev=0x%x, rfid=0x%x fw: %s\n",
            device, subsystem_device,
-@@ -24109,6 +24455,7 @@ iwx_attach(struct iwx_softc *sc, struct pci_attach_args *pa)
+@@ -24109,38 +24455,51 @@ iwx_attach(struct iwx_softc *sc, struct pci_attach_args *pa)
          err = iwx_dma_contig_alloc(sc->sc_dmat, &sc->ctxt_info_dma,
                                     sizeof(struct iwx_context_info), 0);
      if (err) {
@@ -1033,7 +1033,19 @@ index cadf8b5..90093b8 100644
          XYLog("%s: could not allocate memory for loading firmware\n",
                DEVNAME(sc));
          return false;
-@@ -24125,6 +24472,8 @@ iwx_attach(struct iwx_softc *sc, struct pci_attach_args *pa)
+     }
+     
++    pa->pa_tag->setProperty("AirportItlwm-AttachStage", "dma-ict");
+     /* Allocate interrupt cause table (ICT).*/
+     err = iwx_dma_contig_alloc(sc->sc_dmat, &sc->ict_dma,
+                                IWX_ICT_SIZE, 1<<IWX_ICT_PADDR_SHIFT);
+     if (err) {
++        pa->pa_tag->setProperty("AirportItlwm-AttachFail", "dma-ict-alloc");
+         XYLog("%s: could not allocate ICT table\n", DEVNAME(sc));
+         goto fail0;
+     }
+     
++    pa->pa_tag->setProperty("AirportItlwm-AttachStage", "dma-txq");
      for (txq_i = 0; txq_i < nitems(sc->txq); txq_i++) {
          err = iwx_alloc_tx_ring(sc, &sc->txq[txq_i], txq_i);
          if (err) {
@@ -1042,6 +1054,30 @@ index cadf8b5..90093b8 100644
              XYLog("%s: could not allocate TX ring %d\n",
                    DEVNAME(sc), txq_i);
              goto fail4;
+         }
+     }
+     
++    pa->pa_tag->setProperty("AirportItlwm-AttachStage", "dma-rxq");
+     err = iwx_alloc_rx_ring(sc, &sc->rxq);
+     if (err) {
++        pa->pa_tag->setProperty("AirportItlwm-AttachFail", "dma-rxq-alloc");
++        pa->pa_tag->setProperty("AirportItlwm-RxRingErr", (uint32_t)err, 32);
+         XYLog("%s: could not allocate RX ring\n", DEVNAME(sc));
+         goto fail4;
+     }
+     
++    pa->pa_tag->setProperty("AirportItlwm-AttachStage", "taskq");
+     taskq_init();
+     sc->sc_nswq = taskq_create("iwxns", 1, IPL_NET, 0);
+-    if (sc->sc_nswq == NULL)
++    if (sc->sc_nswq == NULL) {
++        pa->pa_tag->setProperty("AirportItlwm-AttachFail", "taskq-null");
+         goto fail4;
++    }
++    pa->pa_tag->setProperty("AirportItlwm-AttachStage", "pre-preinit");
+     
+     ic->ic_phytype = IEEE80211_T_OFDM;    /* not only, but not used */
+     ic->ic_opmode = IEEE80211_M_STA;    /* default to BSS mode */
 diff --git a/itlwm/hal_iwx/ItlIwx.hpp b/itlwm/hal_iwx/ItlIwx.hpp
 index ca28ef9..d5f18bf 100644
 --- a/itlwm/hal_iwx/ItlIwx.hpp
