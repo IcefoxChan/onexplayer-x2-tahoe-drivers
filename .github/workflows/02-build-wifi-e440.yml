@@ -1,0 +1,132 @@
+name: Build AirportItlwm Tahoe (8086:E440 BE201)
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - 'build-kits/wifi-be201-e440/**'
+      - '.github/workflows/02-build-wifi-e440.yml'
+  workflow_dispatch:
+    inputs:
+      configuration:
+        description: Xcode build configuration
+        type: choice
+        required: true
+        default: Debug
+        options: [Debug, Release]
+      tahoe_abi:
+        description: macOS 26 Tahoe WCL ABI target
+        type: choice
+        required: true
+        default: "26.4-and-later"
+        options: ["26.4-and-later", "26.0-26.3"]
+
+permissions:
+  contents: read
+
+jobs:
+  build-tahoe-e440:
+    name: Build AirportItlwm-Tahoe x86_64 (BE201 8086:E440)
+    runs-on: macos-15
+    timeout-minutes: 30
+    env:
+      UPSTREAM_SHA: f821a0a2d3fea46a0ed015abf73eb571115098c1
+      CONFIGURATION: ${{ inputs.configuration || 'Debug' }}
+      TAHOE_ABI: ${{ inputs.tahoe_abi || '26.4-and-later' }}
+      FW_NAME: iwlwifi-sc-a0-fm-c0-c106.ucode
+      FW_SHA256: 7a4b428edf7dfc5ec1573bc1b8f98804b52e3a469aeec8187cae9aae66b583fd
+    steps:
+      - name: Checkout monorepo
+        uses: actions/checkout@v4
+
+      - name: Clone pinned Ersiter/Eric-AirportItlwm & apply e440-be201-complete.patch
+        run: |
+          set -euo pipefail
+          git init eric-src
+          git -C eric-src remote add origin https://github.com/Ersiter/Eric-AirportItlwm.git
+          git -C eric-src fetch --depth 1 origin "$UPSTREAM_SHA"
+          git -C eric-src checkout -q FETCH_HEAD
+          git -C eric-src apply --check "$PWD/build-kits/wifi-be201-e440/e440-be201-complete.patch"
+          git -C eric-src apply         "$PWD/build-kits/wifi-be201-e440/e440-be201-complete.patch"
+          echo "Applied e440-be201-complete.patch cleanly!"
+
+      - name: Install pinned MacKernelSDK
+        uses: actions/checkout@v4
+        with:
+          repository: acidanthera/MacKernelSDK
+          ref: 3f750085caa17ec3a7880f11c11bf4f48cd6a164
+          path: eric-src/MacKernelSDK
+
+      - name: Expose public Tahoe MSI-X API
+        working-directory: eric-src
+        run: python3 scripts/prepare_tahoe_sdk.py
+
+      - name: Fetch & verify official Intel SC/FM Core 106 firmware
+        working-directory: eric-src
+        run: |
+          set -euo pipefail
+          fw_path="itlwm/firmware/${FW_NAME}"
+          curl -fSL --retry 5 \
+            "https://git.kernel.org/pub/scm/linux/kernel/git/firmware/linux-firmware.git/plain/intel/iwlwifi/${FW_NAME}" \
+            -o "$fw_path" || \
+          curl -fSL --retry 5 \
+            "https://gitlab.com/kernel-firmware/linux-firmware/-/raw/main/intel/iwlwifi/${FW_NAME}" \
+            -o "$fw_path"
+          actual_sha="$(shasum -a 256 "$fw_path" | awk '{print $1}')"
+          echo "Firmware: $fw_path ($(stat -f%z "$fw_path") bytes) SHA256=${actual_sha}"
+          test "$actual_sha" = "$FW_SHA256"
+
+      - name: Build AirportItlwm-Tahoe (x86_64) for ONEXPLAYER X2 BE201 (8086:E440)
+        working-directory: eric-src
+        run: |
+          set -euo pipefail
+          mkdir -p logs artifacts
+          xcodebuild -version > logs/toolchain.txt
+
+          flags=()
+          if [[ "$TAHOE_ABI" == "26.0-26.3" ]]; then
+            flags+=('OTHER_CPLUSPLUSFLAGS=$(inherited) -DITL_TAHOE_25D2140')
+          fi
+
+          xcodebuild -project itlwm.xcodeproj -target AirportItlwm-Tahoe \
+            -configuration "$CONFIGURATION" -jobs 3 \
+            ARCHS=x86_64 ONLY_ACTIVE_ARCH=NO \
+            SYMROOT="$PWD/build/Tahoe-E440/products" \
+            OBJROOT="$PWD/build/Tahoe-E440/obj" \
+            ${flags[@]+"${flags[@]}"} \
+            CODE_SIGNING_ALLOWED=NO \
+            build > "logs/build-Tahoe-E440.txt" 2>&1 || {
+              grep -n -A3 -B2 'error:' "logs/build-Tahoe-E440.txt" || true
+              tail -80 "logs/build-Tahoe-E440.txt"
+              exit 1
+            }
+
+          product="$PWD/build/Tahoe-E440/products/$CONFIGURATION/Tahoe/AirportItlwm.kext"
+          test -d "$product"
+          grep -q "0xe4408086" "$product/Contents/Info.plist"
+          strings "$product/Contents/MacOS/AirportItlwm" | grep -Fx "${FW_NAME}"
+          lipo -info "$product/Contents/MacOS/AirportItlwm" | tee logs/lipo.txt
+          dwarfdump --uuid "$product/Contents/MacOS/AirportItlwm" | tee logs/UUID.txt
+
+          stage="$PWD/build/Tahoe-E440/stage"
+          rm -rf "$stage" && mkdir -p "$stage"
+          cp -R "$product" "$stage/AirportItlwm.kext"
+          package="$PWD/artifacts/AirportItlwm-Tahoe-${TAHOE_ABI}-E440-${CONFIGURATION}.zip"
+          ditto -c -k --keepParent "$stage/AirportItlwm.kext" "$package"
+          zip -q -j "$package" logs/UUID.txt logs/lipo.txt LICENSE iwlwifi-firmware-license
+          unzip -tq "$package"
+
+      - name: Upload compiler logs
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: build-logs-wifi-e440
+          path: eric-src/logs/
+          retention-days: 14
+
+      - name: Upload AirportItlwm-Tahoe-E440.kext artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: AirportItlwm-Tahoe-E440
+          path: eric-src/artifacts/*.zip
+          retention-days: 30

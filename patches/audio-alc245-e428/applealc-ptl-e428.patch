@@ -1,0 +1,93 @@
+diff --git a/Resources/ALC245/Info.plist b/Resources/ALC245/Info.plist
+--- a/Resources/ALC245/Info.plist
++++ b/Resources/ALC245/Info.plist
+@@ -36,6 +36,14 @@
+ 				<key>Path</key>
+ 				<string>layout12.xml.zlib</string>
+ 			</dict>
++			<dict>
++				<key>Comment</key>
++				<string>Realtek ALC245 for ONEXPLAYER X2 (1F75:1602)</string>
++				<key>Id</key>
++				<integer>14</integer>
++				<key>Path</key>
++				<string>layout12.xml.zlib</string>
++			</dict>
+ 		</array>
+ 		<key>Platforms</key>
+ 		<array>
+@@ -63,6 +71,14 @@
+ 				<key>Path</key>
+ 				<string>Platforms12.xml.zlib</string>
+ 			</dict>
++			<dict>
++				<key>Comment</key>
++				<string>Realtek ALC245 for ONEXPLAYER X2 (1F75:1602)</string>
++				<key>Id</key>
++				<integer>14</integer>
++				<key>Path</key>
++				<string>Platforms12.xml.zlib</string>
++			</dict>
+ 		</array>
+ 	</dict>
+ 	<key>Patches</key>
+diff --git a/Resources/Controllers.plist b/Resources/Controllers.plist
+--- a/Resources/Controllers.plist
++++ b/Resources/Controllers.plist
+@@ -1489,5 +1489,28 @@
+ 		<key>Vendor</key>
+ 		<string>Intel</string>
+ 	</dict>
++	<dict>
++		<key>Device</key>
++		<integer>58408</integer>
++		<key>Name</key>
++		<string>Panther Lake-H/U/P Smart Sound Technology Audio Controller (0xE428)</string>
++		<key>Patches</key>
++		<array>
++			<dict>
++				<key>Count</key>
++				<integer>1</integer>
++				<key>Find</key>
++				<data>DgAAvgIAAABIid8=</data>
++				<key>MinKernel</key>
++				<integer>19</integer>
++				<key>Name</key>
++				<string>AppleHDAController</string>
++				<key>Replace</key>
++				<data>DgAAuEijAADrBpA=</data>
++			</dict>
++		</array>
++		<key>Vendor</key>
++		<string>Intel</string>
++	</dict>
+ </array>
+ </plist>
+diff --git a/Resources/PinConfigs.kext/Contents/Info.plist b/Resources/PinConfigs.kext/Contents/Info.plist
+--- a/Resources/PinConfigs.kext/Contents/Info.plist
++++ b/Resources/PinConfigs.kext/Contents/Info.plist
+@@ -1786,6 +1786,24 @@
+ 					<key>WakeVerbReinit</key>
+ 					<true/>
+ 				</dict>
++				<dict>
++					<key>AFGLowPowerState</key>
++					<data>AwAAAA==</data>
++					<key>Codec</key>
++					<string>Realtek ALC245 for ONEXPLAYER X2 (1F75:1602)</string>
++					<key>CodecID</key>
++					<integer>283902533</integer>
++					<key>ConfigData</key>
++					<data>ASccMAEnHQEBJx6mAScfkAFHHPABRx0RAUceEQFHH0EBdxwQAXcdAQF3HhcBdx+QAXcMAgGXHEABlx0QAZcegQGXHwQCFxwgAhcdQAIXHiECFx8EAhcMAg==</data>
++					<key>FuncGroup</key>
++					<integer>1</integer>
++					<key>LayoutID</key>
++					<integer>14</integer>
++					<key>WakeConfigData</key>
++					<data>AXcMAgIXDAI=</data>
++					<key>WakeVerbReinit</key>
++					<true/>
++				</dict>
+ 				<dict>
+ 					<key>AFGLowPowerState</key>
+ 					<data>AwAAAA==</data>

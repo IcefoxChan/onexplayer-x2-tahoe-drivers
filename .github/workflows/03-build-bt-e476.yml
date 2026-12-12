@@ -1,0 +1,118 @@
+name: Build Tahoe Intel PCIe BT 8086:E476 (Route C)
+
+on:
+  workflow_dispatch:
+  push:
+    paths:
+      - 'build-kits/bt-pcie-e476/**'
+      - 'src/**'
+      - 'Makefile'
+      - '.github/workflows/03-build-bt-e476.yml'
+
+jobs:
+  build-bt-pcie-e476:
+    name: Build IntelPCIeBluetoothTransport + CLI + VHCI (x86_64 macOS)
+    runs-on: macos-15
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Locate Route C build-kit directory
+        id: kit
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [ -f "build-kits/bt-pcie-e476/Makefile" ]; then
+            echo "dir=build-kits/bt-pcie-e476" >> "$GITHUB_OUTPUT"
+          elif [ -f "Makefile" ] && [ -d "src/kext" ]; then
+            echo "dir=." >> "$GITHUB_OUTPUT"
+          else
+            echo "ERROR: Could not locate bt-pcie-e476 Makefile"
+            exit 1
+          fi
+
+      - name: Verify toolchain & Xcode SDK
+        shell: bash
+        run: |
+          set -euo pipefail
+          sw_vers
+          xcodebuild -version || true
+          clang++ --version
+          xcrun --show-sdk-path
+
+      - name: Fetch acidanthera/MacKernelSDK
+        shell: bash
+        run: |
+          set -euo pipefail
+          git clone --depth 1 https://github.com/acidanthera/MacKernelSDK.git "${{ steps.kit.outputs.dir }}/MacKernelSDK"
+
+      - name: Verify official firmware SHA-256 checksums
+        shell: bash
+        working-directory: ${{ steps.kit.outputs.dir }}
+        run: |
+          set -euo pipefail
+          (cd firmware && shasum -a 256 -c SHA256SUMS.txt)
+
+      - name: Build & verify kext, btintel-ctl, and btintel-vhcid
+        shell: bash
+        working-directory: ${{ steps.kit.outputs.dir }}
+        run: |
+          set -euo pipefail
+          make MACKERNELSDK="$PWD/MacKernelSDK" all verify
+
+      - name: Inspect Mach-O symbols & entitlements
+        shell: bash
+        working-directory: ${{ steps.kit.outputs.dir }}
+        run: |
+          set -euo pipefail
+          echo "=== KEXT Mach-O Header ==="
+          otool -hv build/IntelPCIeBluetoothTransport.kext/Contents/MacOS/IntelPCIeBluetoothTransport
+          echo "=== KEXT Undefined Symbols (KPI Dependencies) ==="
+          nm -u build/IntelPCIeBluetoothTransport.kext/Contents/MacOS/IntelPCIeBluetoothTransport | head -n 60
+          echo "=== KEXT Defined External Symbols ==="
+          nm -gU build/IntelPCIeBluetoothTransport.kext/Contents/MacOS/IntelPCIeBluetoothTransport | grep -E "kmod_info|IntelPCIeBluetooth"
+          echo "=== VHCI Entitlements ==="
+          codesign -dv --entitlements :- build/btintel-vhcid
+
+      - name: Stage release bundle
+        shell: bash
+        working-directory: ${{ steps.kit.outputs.dir }}
+        run: |
+          set -euo pipefail
+          STAGE="$PWD/dist/oxpx2-bt-pcie-e476-tahoe"
+          rm -rf "$PWD/dist"
+          mkdir -p "$STAGE/firmware" "$STAGE/prebuilt" "$STAGE/launchd"
+
+          cp -R build/IntelPCIeBluetoothTransport.kext "$STAGE/"
+          cp build/btintel-ctl "$STAGE/"
+          cp build/btintel-vhcid "$STAGE/"
+          chmod +x "$STAGE/btintel-ctl" "$STAGE/btintel-vhcid"
+
+          cp firmware/ibt-00a0-0291-iml.sfi "$STAGE/firmware/"
+          cp firmware/ibt-00a0-0291-pci.sfi "$STAGE/firmware/"
+          cp firmware/ibt-00a0-0291-pci.ddc "$STAGE/firmware/"
+          cp firmware/SHA256SUMS.txt        "$STAGE/firmware/"
+
+          if [ -d "prebuilt/BlueToolFixup.kext" ]; then
+            cp -R prebuilt/BlueToolFixup.kext "$STAGE/prebuilt/"
+          fi
+
+          cp src/vhcid/com.oxpx2.btintel-vhcid.plist "$STAGE/launchd/"
+          cp src/vhcid/entitlements.plist            "$STAGE/launchd/"
+          cp test-bt-e476.sh                         "$STAGE/"
+          cp ROUTE-C-README.md                       "$STAGE/"
+          chmod +x "$STAGE/test-bt-e476.sh"
+
+          (cd "$PWD/dist" && zip -qry oxpx2-bt-pcie-e476-tahoe.zip oxpx2-bt-pcie-e476-tahoe)
+          (cd "$PWD/dist" && shasum -a 256 oxpx2-bt-pcie-e476-tahoe.zip > oxpx2-bt-pcie-e476-tahoe.zip.sha256)
+          ls -lh "$PWD/dist"
+
+      - name: Upload Tahoe BT PCIe E476 artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: oxpx2-bt-pcie-e476-tahoe
+          path: |
+            ${{ steps.kit.outputs.dir }}/dist/oxpx2-bt-pcie-e476-tahoe.zip
+            ${{ steps.kit.outputs.dir }}/dist/oxpx2-bt-pcie-e476-tahoe.zip.sha256
+          retention-days: 30

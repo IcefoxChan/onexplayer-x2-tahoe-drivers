@@ -1,0 +1,255 @@
+name: Build Patched MeowXE3 (ONEXPLAYER X2 Arc B370 + 270° Landscape)
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - 'build-kits/b370-gpu/**'
+      - '.github/workflows/01-build-b370-gpu.yml'
+  workflow_dispatch:
+    inputs:
+      version:
+        description: "Release version tag (bump on every rebuild so kmutil updates AuxKC)"
+        required: true
+        default: "1.0.14-b370"
+      meowxe3_ref:
+        description: "cuadra8998/MeowXE3 branch or commit"
+        required: true
+        default: "main"
+
+jobs:
+  build-tahoe-b370:
+    name: Build MeowXE3 Tahoe x86_64 (B370 8086:B081 + 270° Rotation)
+    runs-on: macos-15
+    timeout-minutes: 90
+
+    env:
+      NULLMOTH_NVMD_SHA: d96eaca3f47e748ce5b1f5fa3913a85e48f1f5fb
+      ERICEK_SHA: 7246d386e94a2f5e8fe4f8a17099d11514b0ae40
+      MESA_SHA: bffd91947efc1932da99aca69fc540d6d4201b0c
+      OGKM_TAG: "610.57.04"
+      BASE_ZIP_URL: https://github.com/cuadra8998/MeowXE3/releases/download/v1.0.13/MeowXE3-1.0.13.zip
+
+    steps:
+      - name: Checkout repository (patches + EDID override)
+        uses: actions/checkout@v4
+
+      - name: Verify macOS SDK & Command Line Tools (no Xcode.app / Rust / Meson / LLVM build needed)
+        run: |
+          set -euo pipefail
+          echo "NULLMOTH_BUILD_ROOT=$HOME/nmx" >> "$GITHUB_ENV"
+          echo "Host: $(sw_vers -productVersion) ($(uname -m))"
+          echo "SDK : $(xcrun --sdk macosx --show-sdk-path)"
+          xcrun clang --version | head -n 2
+          python3 --version
+          git --version
+          mkdir -p "$HOME/nmx"/{repos,src,out,dist}
+
+      - name: Locate Route A patch directory
+        id: paths
+        run: |
+          set -euo pipefail
+          PDIR=""
+          for cand in \
+            "patched-source/patches" \
+            "build-kits/b370-gpu/patched-source/patches" \
+            "patches"; do
+            if [ -f "$cand/0116-nmxgpu-edid-and-portrait-rotation.patch" ]; then
+              PDIR="$(cd "$cand" && pwd)"
+              break
+            fi
+          done
+          [ -n "$PDIR" ] || { echo "ERROR: Could not find B370 patches in repo"; exit 1; }
+          echo "patch_dir=$PDIR" >> "$GITHUB_OUTPUT"
+          ls -la "$PDIR"
+
+          EDID=""
+          for cand in \
+            "stage1-2-prebuilt/edid/DisplayVendorID-2278/DisplayProductID-a23" \
+            "build-kits/b370-gpu/stage1-2-prebuilt/edid/DisplayVendorID-2278/DisplayProductID-a23" \
+            "edid/DisplayVendorID-2278/DisplayProductID-a23"; do
+            if [ -f "$cand" ]; then
+              EDID="$(cd "$(dirname "$cand")" && pwd)/$(basename "$cand")"
+              break
+            fi
+          done
+          echo "edid_file=$EDID" >> "$GITHUB_OUTPUT"
+
+      - name: Fetch cuadra8998/MeowXE3 & run setup-nmxgpu-wcl.sh
+        run: |
+          set -euo pipefail
+          git clone --depth 1 --branch "${{ inputs.meowxe3_ref || 'main' }}" \
+            https://github.com/cuadra8998/MeowXE3.git "$NULLMOTH_BUILD_ROOT/repos/MeowXE3"
+          bash "$NULLMOTH_BUILD_ROOT/repos/MeowXE3/patches/nmxgpu/setup-nmxgpu-wcl.sh"
+
+      - name: Fetch nvmd (d96eaca), NVIDIA OGKM 610.57.04 headers, and Mesa Vulkan headers
+        run: |
+          set -euo pipefail
+          ROOT="$NULLMOTH_BUILD_ROOT"
+          fetch_repo() {
+            local dir=$1 url=$2 rev=$3; shift 3
+            git init -q "$dir"
+            git -C "$dir" remote add origin "$url"
+            if [ $# -gt 0 ]; then
+              git -C "$dir" sparse-checkout init --cone
+              git -C "$dir" sparse-checkout set "$@"
+            fi
+            git -C "$dir" fetch -q --depth 1 --filter=blob:none origin "$rev"
+            git -C "$dir" -c advice.detachedHead=false checkout -q -f FETCH_HEAD
+          }
+
+          fetch_repo "$ROOT/src/nvmd" https://github.com/nullmoth/nvidia-macos-driver "$NULLMOTH_NVMD_SHA"
+          for p in "$ROOT/repos/ericek"/patches/nvidia-macos-driver/*.patch; do
+            git -C "$ROOT/src/nvmd" apply --whitespace=nowarn "$p"
+          done
+          for p in "$ROOT/repos/MeowXE3"/patches/nvidia-macos-driver/*.patch; do
+            git -C "$ROOT/src/nvmd" apply --whitespace=nowarn "$p"
+          done
+
+          fetch_repo "$ROOT/src/ogkm610" https://github.com/NVIDIA/open-gpu-kernel-modules "$OGKM_TAG" src
+          fetch_repo "$ROOT/src/mesa" https://gitlab.freedesktop.org/mesa/mesa.git "$MESA_SHA" include
+
+      - name: Apply all 6 verified ONEXPLAYER X2 B370 + 270° patches (strict zero-reject check)
+        run: |
+          set -euo pipefail
+          ROOT="$NULLMOTH_BUILD_ROOT"
+          PDIR="${{ steps.paths.outputs.patch_dir }}"
+          DRMKMOD="$ROOT/build/gpu-src/kpi/drm-kmod"
+          XKPI="$ROOT/build/gpu-src/xkpi"
+          NVMD="$ROOT/src/nvmd"
+
+          git -C "$DRMKMOD" apply --check -p1 "$PDIR/0114-drm-kmod-ptl-30.00-safe-display.patch"
+          git -C "$DRMKMOD" apply         -p1 "$PDIR/0114-drm-kmod-ptl-30.00-safe-display.patch"
+
+          for p in \
+            "$PDIR/0053-ericek-linux-idr-preload-deadlock.patch" \
+            "$PDIR/0115-nmxgpu-ptl-b370-guc-srcu-bootfb.patch" \
+            "$PDIR/0116-nmxgpu-edid-and-portrait-rotation.patch"; do
+            git -C "$XKPI" apply --check --whitespace=nowarn -p3 "$p"
+            git -C "$XKPI" apply         --whitespace=nowarn -p3 "$p"
+          done
+
+          for p in \
+            "$PDIR/0066-nmxaccel-tiled-scanout-rotation.patch" \
+            "$PDIR/0067-nvmtl-32b-bpr-standin-alignment.patch"; do
+            git -C "$NVMD" apply --check --whitespace=nowarn -p1 "$p"
+            git -C "$NVMD" apply         --whitespace=nowarn -p1 "$p"
+          done
+          echo "All 6 B370 + 270° patches applied with ZERO rejects!"
+
+      - name: Build NMXGPU.kext (Linux 6.14 xe + PTL Display 30.00 + EDID + 270° FB)
+        run: |
+          set -euo pipefail
+          cd "$NULLMOTH_BUILD_ROOT/build/gpu-src/xkpi"
+          ./build-guest.sh all "$NULLMOTH_BUILD_ROOT/out"
+          ls -lh "$NULLMOTH_BUILD_ROOT/out/NMXGPU.kext/Contents/MacOS/NMXGPU"
+
+      - name: Build NMXAccel.kext (Tahoe), NMXAGDC.kext, MeowXE3Boot.kext, and NVMTLDriver
+        run: |
+          set -euo pipefail
+          ROOT="$NULLMOTH_BUILD_ROOT"
+          MEOW="$ROOT/repos/MeowXE3"
+          NVMD="$ROOT/src/nvmd"
+
+          # 1. NMXAccel.kext (Tahoe -DNM_TAHOE)
+          MEOWXE3_TARGET=26 bash "$MEOW/tools/build/build-nmxaccel.sh" "$ROOT/src/nmxaccel-nmxgpu"
+
+          # 2. NMXAGDC.kext
+          mkdir -p "$ROOT/src/nmxagdc-out"
+          bash "$NVMD/kexts/NMXAGDC/build.sh" "$ROOT/src/nmxagdc-out"
+
+          # 3. MeowXE3Boot.kext
+          mkdir -p "$ROOT/src/meowxe3boot-out"
+          bash "$MEOW/src/MeowXE3Boot/build.sh" "$ROOT/src/meowxe3boot-out"
+
+          # 4. NVMTLDriver (Metal plugin)
+          mkdir -p "$ROOT/src/nvmtl-out"
+          cd "$NVMD/plugin"
+          xcrun clang -arch x86_64 -mmacosx-version-min=15.0 -bundle -fobjc-arc -O1 \
+            -Wno-protocol -Wno-incomplete-implementation -I"$ROOT/src/mesa/include" \
+            -o "$ROOT/src/nvmtl-out/NVMTLDriver" NVMTLDevice.m \
+            -framework Foundation -framework Metal -framework IOSurface -framework IOKit
+          file "$ROOT/src/nvmtl-out/NVMTLDriver"
+          ls -lh "$ROOT/src/nvmtl-out/NVMTLDriver"
+
+      - name: Repack complete Tahoe release zip with PTL i915/xe3lpd_dmc.bin & verify symbols
+        run: |
+          set -euo pipefail
+          ROOT="$NULLMOTH_BUILD_ROOT"
+          MEOW="$ROOT/repos/MeowXE3"
+          V="${{ inputs.version || '1.0.14-b370' }}"
+
+          curl -fsSL -L "$BASE_ZIP_URL" -o "$ROOT/MeowXE3-1.0.13.zip"
+          mkdir -p "$ROOT/stage/base" "$ROOT/MeowXE3"
+          ditto -x -k "$ROOT/MeowXE3-1.0.13.zip" "$ROOT/stage/base"
+          BASE_PAY=$(echo "$ROOT"/stage/base/*/payload)
+
+          for x in MeowXE3.kext GPUBundles firmware OpenCore install-meowxe3.sh; do
+            ditto "$BASE_PAY/$x" "$ROOT/MeowXE3/$x"
+          done
+
+          # Copy repack.sh into $ROOT/MeowXE3 and repack all 3 kexts with version $V
+          cp "$MEOW/tools/dev/repack.sh" "$ROOT/MeowXE3/repack.sh"
+          chmod +x "$ROOT/MeowXE3/repack.sh"
+          bash "$ROOT/MeowXE3/repack.sh" "$V"
+
+          # Update MeowXE3Boot.kext
+          rm -rf "$ROOT/MeowXE3/OpenCore/MeowXE3Boot.kext"
+          ditto "$ROOT/src/meowxe3boot-out/MeowXE3Boot.kext" "$ROOT/MeowXE3/OpenCore/MeowXE3Boot.kext"
+
+          # Update NVMTLDriver and re-sign bundle ad-hoc
+          cp -f "$ROOT/src/nvmtl-out/NVMTLDriver" \
+            "$ROOT/MeowXE3/GPUBundles/NVMTLDriver.bundle/Contents/MacOS/NVMTLDriver"
+          codesign -f -s - "$ROOT/MeowXE3/GPUBundles/NVMTLDriver.bundle" 2>&1 \
+            | grep -v "replacing existing signature" || true
+          codesign -v "$ROOT/MeowXE3/GPUBundles/NVMTLDriver.bundle"
+
+          # Add Panther Lake Display 30.00 DMC firmware (i915/xe3lpd_dmc.bin)
+          mkdir -p "$ROOT/MeowXE3/firmware/i915"
+          cp -f "$ROOT/repos/linux-firmware/i915/xe3lpd_dmc.bin" \
+            "$ROOT/MeowXE3/firmware/i915/xe3lpd_dmc.bin"
+          find "$ROOT/MeowXE3/firmware" -name '._*' -delete 2>/dev/null || true
+
+          # Mandatory Mach-O binary & string verification
+          [ -f "$ROOT/build/gpu-src/xkpi/lkobj/linux_idr.o" ] \
+            || { echo "MISSING lkobj/linux_idr.o (patch 0053)"; exit 1; }
+          grep -q "idr_preload_held" "$ROOT/build/gpu-src/xkpi/override/src/linux_idr.c" \
+            || { echo "MISSING patch 0053 in override/src/linux_idr.c"; exit 1; }
+
+          file "$ROOT/MeowXE3/MeowXE3.kext/Contents/MacOS/MeowXE3" | grep -q "x86_64"
+          file "$ROOT/MeowXE3/MeowXE3.kext/Contents/PlugIns/MeowXE3Accel.kext/Contents/MacOS/MeowXE3Accel" | grep -q "x86_64"
+          file "$ROOT/MeowXE3/MeowXE3.kext/Contents/PlugIns/MeowXE3AGDC.kext/Contents/MacOS/MeowXE3AGDC" | grep -q "x86_64"
+          file "$ROOT/MeowXE3/GPUBundles/NVMTLDriver.bundle/Contents/MacOS/NVMTLDriver" | grep -q "x86_64"
+
+          for sym in "meowxe3-rotate" "captured panel EDID" "Intel Arc B370" "meowxe3-allow-psr-fbc-dc" "dropping %u KiB GOP stolen FB" "meowxe3-gpu-minfreq"; do
+            grep -a -q "$sym" "$ROOT/MeowXE3/MeowXE3.kext/Contents/MacOS/MeowXE3" \
+              || { echo "MISSING STRING in MeowXE3: $sym"; exit 1; }
+          done
+          for sym in "nvaccel_iop_rotate" "nmxfb_panel_ordered"; do
+            grep -a -q "$sym" "$ROOT/MeowXE3/MeowXE3.kext/Contents/PlugIns/MeowXE3Accel.kext/Contents/MacOS/MeowXE3Accel" \
+              || { echo "MISSING STRING in MeowXE3Accel: $sym"; exit 1; }
+          done
+          grep -a -q "NVMTL_NO_BUFTEX_STANDIN" "$ROOT/MeowXE3/GPUBundles/NVMTLDriver.bundle/Contents/MacOS/NVMTLDriver" \
+            || { echo "MISSING STRING in NVMTLDriver"; exit 1; }
+          echo "All x86_64 Mach-O binaries & B370/270° strings VERIFIED!"
+
+          # Package release zip via MeowXE3's own make-release.sh
+          MEOWXE3_TARGET=26 bash "$MEOW/tools/dev/make-release.sh" \
+            "$V" "$ROOT/MeowXE3" "$ROOT/MeowXE3/OpenCore/NullMothSafe.efi"
+
+          # Collect uploadable artifacts
+          mkdir -p "$ROOT/artifacts"
+          cp "$MEOW/dist/MeowXE3-$V.zip" "$ROOT/artifacts/"
+          cp "$ROOT/MeowXE3/firmware/i915/xe3lpd_dmc.bin" "$ROOT/artifacts/"
+          if [ -n "${{ steps.paths.outputs.edid_file }}" ]; then
+            cp "${{ steps.paths.outputs.edid_file }}" "$ROOT/artifacts/DisplayProductID-a23"
+          fi
+          (cd "$ROOT/artifacts" && shasum -a 256 * > SHA256SUMS.txt)
+          cat "$ROOT/artifacts/SHA256SUMS.txt"
+
+      - name: Upload Patched B370 Release Artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: MeowXE3-${{ inputs.version || '1.0.14-b370' }}-ONEXPLAYER-X2-Tahoe
+          path: ${{ env.NULLMOTH_BUILD_ROOT }}/artifacts/*
+          retention-days: 30

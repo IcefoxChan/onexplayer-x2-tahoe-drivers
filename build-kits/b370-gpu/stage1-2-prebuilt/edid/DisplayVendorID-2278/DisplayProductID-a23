@@ -1,0 +1,60 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<!--
+  ONEXPLAYER X2 Built-in eDP Display Override (HSX0A23 / YHBX1P23)
+  Install path on macOS 26 Tahoe:
+    /Library/Displays/Contents/Resources/Overrides/DisplayVendorID-2278/DisplayProductID-a23
+
+  Notes:
+  - DisplayVendorID = 0x2278 (8824, PNP "HSX")
+  - DisplayProductID = 0x0A23 (2595; macOS filename uses unpadded lowercase hex "a23")
+  - Native physical timing: 1600x2560 @ 120.000 Hz (585.80 MHz), 10 bpc eDP, 150mm x 230mm
+  - Requires MeowXE3 patch 0116-nmxgpu-edid-and-portrait-rotation.patch (getDDCBlock EDID exposure)
+    so IODisplay detects vendor 0x2278 / product 0x0A23 instead of generic 0x756e6b6e / 0x717.
+  - scale-resolutions below provides HiDPI 2x modes for both landscape (2560x1600 logical, when
+    using meowxe3-rotate=90/270 or IOFBTransform rotation) and portrait (1600x2560 native).
+-->
+<plist version="1.0">
+<dict>
+	<key>DisplayProductID</key>
+	<integer>2595</integer>
+	<key>DisplayVendorID</key>
+	<integer>8824</integer>
+	<key>DisplayProductName</key>
+	<string>ONEXPLAYER X2 Built-in Display (HSX0A23)</string>
+	<key>IODisplayEDID</key>
+	<data>
+	AP///////wAieCMKAAAAACohAQS1Dxd4AgzxrlI8uSMMUFQAAAABAQEBAQEBAQEBAQEB
+	AQEB1ORAqmAAxqBaKOQEluYAAAAfAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA
+	AAAAAAAAAAAA/ABZSEJYMVAyMwogICAgAbBwEisAAAMBKNPkAIQ/BqkAWYAnAP8JxQAd
+	gAMA0+QAhD8GqQBZgCcA/wmLC+OKAwDKAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA
+	AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA
+	kA==
+	</data>
+	<key>scale-resolutions</key>
+	<array>
+		<!-- Landscape 2560x1600 backing -> 1280x800 HiDPI (2x Retina on 10.8" panel) -->
+		<data>AAAKAAAABkAAAAAB</data>
+		<!-- Landscape 2880x1800 backing -> 1440x900 HiDPI -->
+		<data>AAALQAAABwgAAAAB</data>
+		<!-- Landscape 3360x2100 backing -> 1680x1050 HiDPI -->
+		<data>AAANIAAACDQAAAAB</data>
+		<!-- Landscape 3840x2400 backing -> 1920x1200 HiDPI -->
+		<data>AAAPAAAACWAAAAAB</data>
+		<!-- Landscape 2560x1600 Native 1x -->
+		<data>AAAKAAAABkAAAAAA</data>
+		<!-- Landscape 1920x1200 LoDPI -->
+		<data>AAAHgAAABLAAAAAA</data>
+		<!-- Landscape 1680x1050 LoDPI -->
+		<data>AAAGkAAABBoAAAAA</data>
+		<!-- Landscape 1440x900 LoDPI -->
+		<data>AAAFoAAAA4QAAAAA</data>
+		<!-- Landscape 1280x800 LoDPI -->
+		<data>AAAFAAAAAyAAAAAA</data>
+		<!-- Portrait 1600x2560 backing -> 800x1280 HiDPI -->
+		<data>AAAGQAAACgAAAAAB</data>
+		<!-- Portrait 1600x2560 Native 1x -->
+		<data>AAAGQAAACgAAAAAA</data>
+	</array>
+</dict>
+</plist>

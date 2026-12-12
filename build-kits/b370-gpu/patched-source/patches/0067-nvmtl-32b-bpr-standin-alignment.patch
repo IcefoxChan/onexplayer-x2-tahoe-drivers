@@ -1,0 +1,109 @@
+Subject: [PATCH 0067] plugin: 32-byte bytesPerRow stand-in alignment for Intel ANV buffer textures (adapted from Mubai patch_nvmtl.py)
+
+Intel ANV requires linear buffer-backed textures (vkCreateImage with VK_IMAGE_TILING_LINEAR aliased over a
+VkBuffer) to have row pitch aligned to 32 bytes (or 64 bytes on tiled/compressed formats). macOS apps and
+CoreAnimation occasionally call -[MTLBuffer newTextureWithDescriptor:offset:bytesPerRow:] with an unaligned
+bytesPerRow (e.g. odd-width glyphs/icons), causing nvmtl_vk_image_create_buffer_alias() to fail and return nil.
+
+Adapted to NullMoth d96eaca (MeowXE3 base + 0048..0065) from yangyishuo1124/Mubai-s-Hackintosh-Logs:
+- Adds strided host-resync metadata (_hostSrcBpr, _hostDstBpr, _hostRows) to NVMTLBuffer.
+- When (bpr % 32) != 0 in newTextureWithDescriptor:offset:bytesPerRow: (and CPU contents are available),
+  creates a 32-byte-aligned stand-in NVMTLBuffer, copies rows strided into it, and returns the live linear
+  view over the stand-in.
+- Updates BOTH nvmtl_buffer_sync_in() and nvmtl_buffer_sync_out() to preserve strided row copies and
+  nvmtl_perf_note() accounting on host<->GPU resync.
+
+NOTE on nvmtl_self_snap:
+MeowXE3's NVMTLDriver is built on NullMoth d96eaca (v2.0.2), which does NOT contain nvmtl_self_snap / _snap /
+xe-live (verified in both d96eaca NVMTLObjects.m and the MeowXE3-1.0.13 Mach-O binary). Dock blur on d96eaca
+is already fixed by MeowXE3 patch 0059 (sampler slot restore).
+
+Applies to: nullmoth/nvidia-macos-driver @ d96eaca + ericek 0001..0047 + MeowXE3 0048..0065.
+diff --git a/plugin/NVMTLObjects.h b/plugin/NVMTLObjects.h
+--- a/plugin/NVMTLObjects.h
++++ b/plugin/NVMTLObjects.h
+@@ -18,6 +18,7 @@
+ @class NVMTLHeap;
+ @interface NVMTLBuffer : NSObject <MTLBuffer> { @public nvk_buffer _b; MTLStorageMode _storage; NVMTLHeap *_heap; NSUInteger _heapOffset;
+     void *_hostPtr; size_t _hostLen; id _hostDealloc;
++    size_t _hostSrcBpr; size_t _hostDstBpr; size_t _hostRows;
+     NVMTLHeap *_subHeap; NSUInteger _subCharge; BOOL _aliased;
+     nvk_buffer _shadow; int _syncOut; int _zshadow;
+     NSUInteger _dirtyLo, _dirtyHi; } @end
+diff --git a/plugin/NVMTLObjects.m b/plugin/NVMTLObjects.m
+--- a/plugin/NVMTLObjects.m
++++ b/plugin/NVMTLObjects.m
+@@ -808,6 +808,32 @@
+     uint32_t vkf = 0, bpp = 0; int a8 = 0;
+     if (nvmtl_pixfmt_public(d.pixelFormat, &vkf, &bpp, &a8)) {
+         nvlog("buffer newTextureWithDescriptor: pixelFormat %lu has no VkFormat -> nil", (unsigned long)d.pixelFormat); return nil; }
++    /* Intel ANV requires linear buffer-texture bytesPerRow to be 32-byte aligned; stage through a strided stand-in */
++    if ((bpr % 32u) != 0 && offset < _b.size && [self contents] && !getenv("NVMTL_NO_BUFTEX_STANDIN")) {
++        const NSUInteger sbpr = (bpr + 31u) & ~(NSUInteger)31u;
++        const size_t sneed = (size_t)sbpr * (h - 1) + w * bpp;
++        NVMTLBuffer *sb = [NVMTLBuffer new];
++        if (sb && sneed && !nvmtl_vk_buffer_create((sneed + 4095u) & ~(size_t)4095u, 1, &sb->_b) && sb->_b.map) {
++            sb->_storage = MTLStorageModeShared;
++            sb->_hostPtr = (char *)[self contents] + offset;
++            sb->_hostLen = _b.size - offset;
++            const char *sp = (const char *)sb->_hostPtr;
++            char *dp = (char *)sb->_b.map;
++            for (size_t y = 0; y < h; y++) {
++                size_t off = y * bpr;
++                if (off >= sb->_hostLen) break;
++                size_t rlen = MIN((size_t)bpr, sb->_hostLen - off);
++                memcpy(dp + y * sbpr, sp + off, rlen);
++            }
++            sb->_hostSrcBpr = bpr;
++            sb->_hostDstBpr = sbpr;
++            sb->_hostRows = h;
++            NVMTLBuffer *src = self;
++            sb->_hostDealloc = ^(void *p, NSUInteger l) { (void)p; (void)l; (void)src; };
++            id<MTLTexture> v = [sb newTextureWithDescriptor:d offset:0 bytesPerRow:sbpr];
++            if (v) return v;
++        }
++    }
+     NVMTLTexture *t = [NVMTLTexture new];
+     static int noRecycle = -1; if (noRecycle < 0) { noRecycle = getenv("NVMTL_NO_BUFTEX_RECYCLE") != NULL;
+         nvlog("buffer texture: dres R3 recycle %s", noRecycle ? "OFF (NVMTL_NO_BUFTEX_RECYCLE)" : "ON"); }
+@@ -5531,7 +5557,19 @@
+ {
+     if (!b || !b->_hostPtr || !b->_b.map || !b->_hostLen) return;
+     const uint64_t t0 = nvmtl_perf_now();
+-    memcpy(b->_b.map, b->_hostPtr, b->_hostLen);
++    if (b->_hostRows && b->_hostDstBpr && b->_hostSrcBpr && b->_hostDstBpr != b->_hostSrcBpr) {
++        const char *sp = (const char *)b->_hostPtr;
++        char *dp = (char *)b->_b.map;
++        const size_t sbpr = b->_hostSrcBpr, dbpr = b->_hostDstBpr, avail = b->_hostLen;
++        for (size_t y = 0; y < b->_hostRows; y++) {
++            size_t off = y * sbpr;
++            if (off >= avail) break;
++            size_t rlen = MIN(sbpr, avail - off);
++            memcpy(dp + y * dbpr, sp + off, rlen);
++        }
++    } else {
++        memcpy(b->_b.map, b->_hostPtr, b->_hostLen);
++    }
+     nvmtl_perf_note(NVP_SYNCIN, t0, b->_hostLen);
+ }
+ 
+@@ -5544,6 +5582,18 @@
+     }
+     if (!b || !b->_hostPtr || !b->_b.map || !b->_hostLen) return;
+     const uint64_t t0 = nvmtl_perf_now();
+-    memcpy(b->_hostPtr, b->_b.map, b->_hostLen);
++    if (b->_hostRows && b->_hostDstBpr && b->_hostSrcBpr && b->_hostDstBpr != b->_hostSrcBpr) {
++        const char *sp = (const char *)b->_b.map;
++        char *dp = (char *)b->_hostPtr;
++        const size_t sbpr = b->_hostSrcBpr, dbpr = b->_hostDstBpr, avail = b->_hostLen;
++        for (size_t y = 0; y < b->_hostRows; y++) {
++            size_t off = y * sbpr;
++            if (off >= avail) break;
++            size_t rlen = MIN(sbpr, avail - off);
++            memcpy(dp + off, sp + y * dbpr, rlen);
++        }
++    } else {
++        memcpy(b->_hostPtr, b->_b.map, b->_hostLen);
++    }
+     nvmtl_perf_note(NVP_SYNCOUT, t0, b->_hostLen);
+ }

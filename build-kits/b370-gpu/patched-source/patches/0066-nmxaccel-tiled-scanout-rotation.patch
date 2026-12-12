@@ -1,0 +1,177 @@
+Subject: [PATCH 0066] NMXAccel: L1-tiled WC-friendly 270/90/180 scanout rotation for native portrait panels (1600x2560)
+
+Companion to NMXGPU patch 0116 (meowxe3-rotate=270|90|180).
+Confirmed ONEXPLAYER X2 orientation: native bottom is on the LEFT (BIOS Display Policy = Left Rotation),
+so meowxe3-rotate=270 (270 deg CW = 90 deg CCW) turns native 1600x2560 portrait into upright 2560x1600 landscape.
+
+Intel Xe3 Display 30.00 hardware has no 90/270-degree display plane rotation (removed in Display 13+).
+When NMXIntelGPUFB runs in driver-side virtual landscape mode (meowxe3-rotate=270 or 90), macOS and
+WindowServer composite landscape 2560x1600 IOSurfaces while Xe3 Pipe A scans out physical 1600x2560
+linear stolen-memory buffers via triple-buffered MMIO flips.
+
+This patch extends NVDisplayPipe::iopCopyTail():
+- Reads NMX_SCANOUT_ROT_* from NVRMVramRequest::flags (or runtime override sysctl debug.nvaccel_iop_rotate).
+- Accepts swapped source dimensions (w == q.height && h == q.width, i.e. 2560x1600 -> 1600x2560).
+- Performs a 16x16 L1-cache-blocked transpose using a 1 KiB stack tile (uint32_t tile[16][16], safe on
+  XNU's 16 KiB kernel stack):
+    * Phase 1 reads contiguous WB source rows into the L1 tile transposed.
+    * Phase 2 writes each 16-pixel (64-byte = 1 full x86 cache line / WC fill buffer) tile row
+      contiguously via memcpy into WC BAR2 stolen memory -- zero strided WC stalls!
+- Coordinate mappings (verified exact on all 4 corners for W=2560, H=1600):
+    * rot == 270 (ONEXPLAYER X2 Left Rotation, panel mounted 90 CW): dx = sy,           dy = (W - 1) - sx
+    * rot == 90  (90 deg CW image, panel mounted 90 CCW):            dx = (H - 1) - sy, dy = sx
+    * rot == 180 (180 deg inverted):                                 dx = (W - 1) - sx, dy = (H - 1) - sy
+
+Applies to: nullmoth/nvidia-macos-driver @ d96eaca + ericek 0001..0047 + MeowXE3 0048..0065.
+diff --git a/kexts/NVRM/accel/nvrm-accel.cpp b/kexts/NVRM/accel/nvrm-accel.cpp
+--- a/kexts/NVRM/accel/nvrm-accel.cpp
++++ b/kexts/NVRM/accel/nvrm-accel.cpp
+@@ -1001,6 +1001,7 @@
+ static SInt64 gCntIopCopyUs;       // MeowXE3: microseconds spent copying frames into the panel buffer (total)
+ static SInt64 gCntIopFlipUs;       // MeowXE3: microseconds spent in nmxScanoutFlip (total)
+ static int gIopFastCopy = 1;       // MeowXE3: 1 = memcpy rows (vectorised), 0 = the volatile word loop
++static int gIopRotateOverride = -1;// MeowXE3: -1 = follow framebuffer flags, 0/90/180/270 = force rotation (deg; X2 = 270)
+ static const OSSymbol *gSymScanBack = nullptr, *gSymScanFlip = nullptr;   // NMXGPU's panel flips
+ static SInt64 gCntIopOkHead[kNvMaxFB];
+ #define NVIOP_LOG_MAX 40
+@@ -1275,6 +1276,91 @@
+     return iopCopyTail(fb, head, src, w, h, pitch, false);
+ }
+ 
++/* Encoded in NVRMVramRequest::flags by NMXGPUFB (patch 0116) */
++enum {
++    kNmxScanoutRotShift = 8u,
++    kNmxScanoutRotMask  = 3u << kNmxScanoutRotShift,
++    kNmxScanoutRot90    = 1u << kNmxScanoutRotShift,
++    kNmxScanoutRot270   = 2u << kNmxScanoutRotShift,
++    kNmxScanoutRot180   = 3u << kNmxScanoutRotShift,
++};
++
++static unsigned nmxResolveRotation(unsigned reqFlags)
++{
++    if (gIopRotateOverride == 0 || gIopRotateOverride == 90 ||
++        gIopRotateOverride == 180 || gIopRotateOverride == 270)
++        return (unsigned)gIopRotateOverride;
++    switch (reqFlags & kNmxScanoutRotMask) {
++    case kNmxScanoutRot90:  return 90u;
++    case kNmxScanoutRot270: return 270u;
++    case kNmxScanoutRot180: return 180u;
++    default:                return 0u;
++    }
++}
++
++/*
++ * Cache-blocked 16x16 tiled rotation from WB system RAM (src: W x H, stride spr uint32s)
++ * into WC BAR2 stolen memory (dst: H x W, stride dpr uint32s).
++ * Stack footprint is 1 KiB (safe on XNU's 16 KiB kernel stack); every WC destination row write is a
++ * contiguous 64-byte (16 x uint32_t) cache-line burst so x86 write-combining buffers never split.
++ */
++static void nmxCopyRotated90(uint32_t *dst, unsigned dpr,
++                             const uint32_t *src, unsigned spr,
++                             unsigned W, unsigned H)
++{
++    uint32_t tile[16][16];
++    for (unsigned dy0 = 0; dy0 < W; dy0 += 16) {
++        const unsigned bh = (W - dy0 < 16) ? (W - dy0) : 16;
++        for (unsigned dx0 = 0; dx0 < H; dx0 += 16) {
++            const unsigned bw = (H - dx0 < 16) ? (H - dx0) : 16;
++            for (unsigned tx = 0; tx < bw; tx++) {
++                const uint32_t *srow = src + (size_t)((H - 1u) - (dx0 + tx)) * spr + dy0;
++                for (unsigned ty = 0; ty < bh; ty++)
++                    tile[ty][tx] = srow[ty];
++            }
++            for (unsigned ty = 0; ty < bh; ty++)
++                memcpy(dst + (size_t)(dy0 + ty) * dpr + dx0, tile[ty], (size_t)bw * sizeof(uint32_t));
++        }
++    }
++}
++
++static void nmxCopyRotated270(uint32_t *dst, unsigned dpr,
++                              const uint32_t *src, unsigned spr,
++                              unsigned W, unsigned H)
++{
++    uint32_t tile[16][16];
++    for (unsigned dy0 = 0; dy0 < W; dy0 += 16) {
++        const unsigned bh = (W - dy0 < 16) ? (W - dy0) : 16;
++        for (unsigned dx0 = 0; dx0 < H; dx0 += 16) {
++            const unsigned bw = (H - dx0 < 16) ? (H - dx0) : 16;
++            for (unsigned tx = 0; tx < bw; tx++) {
++                const uint32_t *srow = src + (size_t)(dx0 + tx) * spr + ((W - 1u) - dy0);
++                for (unsigned ty = 0; ty < bh; ty++)
++                    tile[ty][tx] = srow[-(ptrdiff_t)ty];
++            }
++            for (unsigned ty = 0; ty < bh; ty++)
++                memcpy(dst + (size_t)(dy0 + ty) * dpr + dx0, tile[ty], (size_t)bw * sizeof(uint32_t));
++        }
++    }
++}
++
++static void nmxCopyRotated180(uint32_t *dst, unsigned dpr,
++                              const uint32_t *src, unsigned spr,
++                              unsigned W, unsigned H)
++{
++    uint32_t rowbuf[16];
++    for (unsigned y = 0; y < H; y++) {
++        const uint32_t *srow = src + (size_t)(H - 1u - y) * spr;
++        uint32_t *drow = dst + (size_t)y * dpr;
++        for (unsigned x0 = 0; x0 < W; x0 += 16) {
++            const unsigned bw = (W - x0 < 16) ? (W - x0) : 16;
++            for (unsigned i = 0; i < bw; i++)
++                rowbuf[i] = srow[(W - 1u) - (x0 + i)];
++            memcpy(drow + x0, rowbuf, (size_t)bw * sizeof(uint32_t));
++        }
++    }
++}
++
+ // Copies a frame (src, w x h, pitch) onto head's scan-out, or into the panel's back buffer and flips it on.
+ IOReturn NVDisplayPipe::iopCopyTail(IOService *fb, unsigned head, const volatile unsigned int *src, unsigned w, unsigned h,
+                                     unsigned pitch, bool fromRes)
+@@ -1288,7 +1374,15 @@
+     q.version = NVRM_VRAM_ABI_VERSION;
+     IOReturn ret = a->askFramebufferForScanout(&q, fb);
+     if (ret != kIOReturnSuccess || !q.kva || q.pitch < 4 || !q.height) NVIOP_FAIL(kIOReturnNotReady, "framebuffer would not describe its scanout (0x%x kva %p pitch %u)", (unsigned)ret, q.kva, q.pitch);
+-    if (w != q.width || h != q.height) NVIOP_FAIL(kIOReturnBadArgument, "source %ux%u is not the scanout's %ux%u", w, h, q.width, q.height);
++    const unsigned rot = nmxResolveRotation(q.flags);
++    const bool swapped = (rot == 90u || rot == 270u);
++    if (swapped) {
++        if (w != q.height || h != q.width)
++            NVIOP_FAIL(kIOReturnBadArgument, "rotated(%u) source %ux%u does not match swapped scanout %ux%u",
++                       rot, w, h, q.height, q.width);
++    } else if (w != q.width || h != q.height) {
++        NVIOP_FAIL(kIOReturnBadArgument, "source %ux%u is not the scanout's %ux%u", w, h, q.width, q.height);
++    }
+ 
+     nvAccelIopHome(fb, head);
+ #ifdef NMX_ACCEL
+@@ -1313,7 +1407,13 @@
+     const unsigned spr = pitch / 4, dpr = q.pitch / 4;
+     volatile unsigned int *d = (volatile unsigned int *)q.kva;
+     const uint64_t tCopy = mach_absolute_time();
+-    if (gIopFastCopy) {
++    if (rot == 90u) {
++        nmxCopyRotated90((uint32_t *)d, dpr, (const uint32_t *)src, spr, w, h);
++    } else if (rot == 270u) {
++        nmxCopyRotated270((uint32_t *)d, dpr, (const uint32_t *)src, spr, w, h);
++    } else if (rot == 180u) {
++        nmxCopyRotated180((uint32_t *)d, dpr, (const uint32_t *)src, spr, w, h);
++    } else if (gIopFastCopy) {
+         // MeowXE3: both sides are ordinary kernel mappings of memory (the IOSurface in system RAM, the panel buffer in
+         // stolen memory); memcpy moves them in wide stores instead of 2 million volatile 32-bit ones per 1080p frame
+         if (spr == dpr && words == spr)
+@@ -1453,6 +1553,8 @@
+ NVACCEL_CNT(nvaccel_iop_flip_us,      gCntIopFlipUs,      "MeowXE3: total microseconds in nmxScanoutFlip (includes waiting for vertical blank)");
+ SYSCTL_INT(_debug, OID_AUTO, nvaccel_iop_fastcopy, CTLFLAG_RW | CTLFLAG_LOCKED, &gIopFastCopy, 0,
+            "MeowXE3: 1 = copy frames with memcpy, 0 = the original volatile 32-bit loop");
++SYSCTL_INT(_debug, OID_AUTO, nvaccel_iop_rotate, CTLFLAG_RW | CTLFLAG_LOCKED, &gIopRotateOverride, 0,
++           "MeowXE3: scanout copy rotation override (-1=framebuffer flags, 0/90/180/270 degrees; ONEXPLAYER X2=270)");
+ NVACCEL_CNT(nvaccel_iop_copy_skip,    gCntIopCopySkip,    "frames kept on the panel because the surface's newest pixels were not yet in system memory");
+ static int    gIopFlip = 0;
+ static SInt64 gCntIopFlip, gCntIopFlipHome, gCntIopFlipNo[8];
+@@ -1559,6 +1661,7 @@
+     sysctl_register_oid(&sysctl__debug_nvaccel_iop_empty);
+     sysctl_register_oid(&sysctl__debug_nvaccel_iop_src_res);    sysctl_register_oid(&sysctl__debug_nvaccel_iop_src_surf);
+     sysctl_register_oid(&sysctl__debug_nvaccel_iop_blank);      sysctl_register_oid(&sysctl__debug_nvaccel_iop_panel_flips);      sysctl_register_oid(&sysctl__debug_nvaccel_iop_copy_skip); sysctl_register_oid(&sysctl__debug_nvaccel_iop_copy_us); sysctl_register_oid(&sysctl__debug_nvaccel_iop_flip_us); sysctl_register_oid(&sysctl__debug_nvaccel_iop_fastcopy);
++    sysctl_register_oid(&sysctl__debug_nvaccel_iop_rotate);
+     sysctl_register_oid(&sysctl__debug_nvaccel_iop_flip);       sysctl_register_oid(&sysctl__debug_nvaccel_iop_flips);
+     sysctl_register_oid(&sysctl__debug_nvaccel_iop_flip_home);  sysctl_register_oid(&sysctl__debug_nvaccel_iop_flip_lock);
+     sysctl_register_oid(&sysctl__debug_nvaccel_iop_flip_novram); sysctl_register_oid(&sysctl__debug_nvaccel_iop_flip_stale);

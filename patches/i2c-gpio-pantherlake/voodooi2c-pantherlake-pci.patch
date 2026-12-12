@@ -1,0 +1,196 @@
+diff --git a/Dependencies/VoodooI2CACPIResourcesParser/VoodooI2CACPIResourcesParser.cpp b/Dependencies/VoodooI2CACPIResourcesParser/VoodooI2CACPIResourcesParser.cpp
+index 75a6fd0..a8c4e12 100644
+--- a/Dependencies/VoodooI2CACPIResourcesParser/VoodooI2CACPIResourcesParser.cpp
++++ b/Dependencies/VoodooI2CACPIResourcesParser/VoodooI2CACPIResourcesParser.cpp
+@@ -16,7 +16,11 @@
+ 
+ VoodooI2CACPIResourcesParser::VoodooI2CACPIResourcesParser() {
+     found_gpio_interrupts = false;
++    found_gpio_io = false;
+     found_i2c = false;
++    memset(&i2c_info, 0, sizeof(i2c_info));
++    memset(&gpio_interrupts, 0, sizeof(gpio_interrupts));
++    memset(&gpio_io, 0, sizeof(gpio_io));
+ }
+ 
+ void VoodooI2CACPIResourcesParser::parseACPISerialBus(uint8_t const* res, uint32_t offset, uint32_t sz) {
+@@ -76,8 +80,14 @@ void VoodooI2CACPIResourcesParser::parseACPIGPIO(uint8_t const* res, uint32_t of
+     if (opcode != 0x8c)
+         return;
+     
++    if (offset + 23 > sz)
++        return;
++
+     uint16_t len;
+     memcpy(&len, res + offset + 1, sizeof(uint16_t));
++    uint32_t desc_size = static_cast<uint32_t>(len) + 3;
++    if (desc_size < 23 || offset + desc_size > sz)
++        return;
+     
+     uint8_t gpio_type = res[offset + 4];
+     uint8_t flags = res[offset + 5];
+@@ -89,22 +99,47 @@ void VoodooI2CACPIResourcesParser::parseACPIGPIO(uint8_t const* res, uint32_t of
+     uint16_t pin_offset;
+     memcpy(&pin_offset, res + offset + 14, sizeof(uint16_t));
+     
+-    /*uint16_t resourceOffset;
++    uint16_t resourceOffset;
+     memcpy(&resourceOffset, res + offset + 17, sizeof(uint16_t));
+     
+     uint16_t vendorOffset;
+-    memcpy(&vendorOffset, res + offset + 19, sizeof(uint16_t));*/
++    memcpy(&vendorOffset, res + offset + 19, sizeof(uint16_t));
++
++    if (pin_offset < 23 || static_cast<uint32_t>(pin_offset) + sizeof(uint16_t) > desc_size)
++        return;
+     
+     uint16_t pin_number;
+     memcpy(&pin_number, res + offset + pin_offset, sizeof(uint16_t));
+     
+     if (pin_number == 0xFFFF) // pinNumber 0xFFFF is invalid
+         return;
+-    
+-    /*char *gpioController = (char *)malloc(vendorOffset - resourceOffset);
+-    memcpy(gpioController, res + offset + resourceOffset, vendorOffset - resourceOffset);
+-    IOLog("GPIO Controller: %s\n", gpioController);*/
+-    
++
++    char controller_leaf[sizeof(gpio_interrupts.controller_name)] = {0};
++    if (resourceOffset >= 23 && vendorOffset > resourceOffset && vendorOffset <= desc_size) {
++        const char* src = reinterpret_cast<const char*>(res + offset + resourceOffset);
++        uint32_t max_len = static_cast<uint32_t>(vendorOffset - resourceOffset);
++        uint32_t str_len = 0;
++        while (str_len < max_len && src[str_len] != '\0') {
++            str_len++;
++        }
++        if (str_len > 0) {
++            uint32_t leaf_start = 0;
++            for (uint32_t i = 0; i < str_len; i++) {
++                if (src[i] == '.' || src[i] == '\\') {
++                    leaf_start = i + 1;
++                }
++            }
++            uint32_t leaf_len = str_len - leaf_start;
++            while (leaf_len > 1 && src[leaf_start + leaf_len - 1] == '_') {
++                leaf_len--;
++            }
++            if (leaf_len > 0 && leaf_len < sizeof(controller_leaf)) {
++                memcpy(controller_leaf, src + leaf_start, leaf_len);
++                controller_leaf[leaf_len] = '\0';
++            }
++        }
++    }
++
+     if (gpio_type == 0) {
+         // GPIOInt
+         
+@@ -120,6 +155,7 @@ void VoodooI2CACPIResourcesParser::parseACPIGPIO(uint8_t const* res, uint32_t of
+         
+         gpio_interrupts.pin_config = pin_config;
+         gpio_interrupts.pin_number = pin_number;
++        memcpy(gpio_interrupts.controller_name, controller_leaf, sizeof(gpio_interrupts.controller_name));
+         
+         int irq = 0;
+         if (gpio_interrupts.level_interrupt) {
+diff --git a/Dependencies/VoodooI2CACPIResourcesParser/VoodooI2CACPIResourcesParser.hpp b/Dependencies/VoodooI2CACPIResourcesParser/VoodooI2CACPIResourcesParser.hpp
+index 1a357b0..9c7e41d 100644
+--- a/Dependencies/VoodooI2CACPIResourcesParser/VoodooI2CACPIResourcesParser.hpp
++++ b/Dependencies/VoodooI2CACPIResourcesParser/VoodooI2CACPIResourcesParser.hpp
+@@ -33,6 +33,7 @@ struct gpio_int_info {
+     uint16_t pin_number;
+     
+     int irq_type;
++    char controller_name[16];
+ };
+ 
+ struct gpio_io_info {
+diff --git a/VoodooI2C/VoodooI2C/Info.plist b/VoodooI2C/VoodooI2C/Info.plist
+index 729ce71..f3a8b21 100644
+--- a/VoodooI2C/VoodooI2C/Info.plist
++++ b/VoodooI2C/VoodooI2C/Info.plist
+@@ -659,6 +659,27 @@
+ 			<key>IOProviderClass</key>
+ 			<string>IOPCIDevice</string>
+ 		</dict>
++		<key>VoodooI2CPCIPantherLakeController</key>
++		<dict>
++			<key>I2CClkRate</key>
++			<integer>100000000</integer>
++			<key>I2CSdaHoldTimeNs</key>
++			<integer>42</integer>
++			<key>I2CSdaFallingTimeNs</key>
++			<integer>171</integer>
++			<key>I2CSclFallingTimeNs</key>
++			<integer>208</integer>
++			<key>CFBundleIdentifier</key>
++			<string>com.alexandred.VoodooI2C</string>
++			<key>IOClass</key>
++			<string>VoodooI2CPCIController</string>
++			<key>IOPCIMatch</key>
++			<string>0xe4788086&amp;0xFFFCFFFF 0xe4508086&amp;0xFFFEFFFF 0xe3788086&amp;0xFFFCFFFF 0xe3508086&amp;0xFFFEFFFF</string>
++			<key>IOProbeScore</key>
++			<integer>9999</integer>
++			<key>IOProviderClass</key>
++			<string>IOPCIDevice</string>
++		</dict>
+ 	</dict>
+ 	<key>NSHumanReadableCopyright</key>
+ 	<string>Copyright © 2020 Alexandre Daoud. All rights reserved.</string>
+diff --git a/VoodooI2C/VoodooI2C/VoodooI2CDevice/VoodooI2CDeviceNub.cpp b/VoodooI2C/VoodooI2C/VoodooI2CDevice/VoodooI2CDeviceNub.cpp
+index 595e193..d4f2a89 100644
+--- a/VoodooI2C/VoodooI2C/VoodooI2CDevice/VoodooI2CDeviceNub.cpp
++++ b/VoodooI2C/VoodooI2C/VoodooI2CDevice/VoodooI2CDeviceNub.cpp
+@@ -247,6 +247,12 @@ IOReturn VoodooI2CDeviceNub::getDeviceResources() {
+         setProperty("gpioPin", resource_parser.gpio_interrupts.pin_number, 16);
+         setProperty("gpioIRQ", resource_parser.gpio_interrupts.irq_type, 16);
+ 
++        if (resource_parser.gpio_interrupts.controller_name[0] != '\0') {
++            strlcpy(gpio_controller_name, resource_parser.gpio_interrupts.controller_name, sizeof(gpio_controller_name));
++            setProperty("gpioController", gpio_controller_name);
++            IOLog("%s::%s GPIO interrupt controller source: %s (pin 0x%x)\n", getName(), acpi_device->getName(), gpio_controller_name, resource_parser.gpio_interrupts.pin_number);
++        }
++
+         has_gpio_interrupts = true;
+         gpio_pin = resource_parser.gpio_interrupts.pin_number;
+         gpio_irq = resource_parser.gpio_interrupts.irq_type;
+@@ -263,6 +269,19 @@ VoodooGPIO* VoodooI2CDeviceNub::getGPIOController() {
+ 
+     // Wait for GPIO controller, up to 1 second
+     OSDictionary* name_match = IOService::serviceMatching("VoodooGPIO");
++    if (!name_match)
++        return NULL;
++
++    // On multi-community ACPI GPIO platforms (e.g. Panther Lake GPI0/GPI1/GPI3/GPI4/GPI5),
++    // match the exact VoodooGPIO instance whose parent ACPI device matches the GpioInt
++    // ResourceSource (e.g. \_SB.GPI3 -> "GPI3") instead of binding to the first controller.
++    if (gpio_controller_name[0] != '\0') {
++        OSDictionary* parent_match = IOService::nameMatching(gpio_controller_name);
++        if (parent_match) {
++            name_match->setObject(gIOParentMatchKey, parent_match);
++            parent_match->release();
++        }
++    }
+ 
+     IOService* matched = waitForMatchingService(name_match, 1000000000);
+     // Avoid referencing the VoodooGPIO::metaClass symbol directly. In a
+@@ -274,6 +293,8 @@ VoodooGPIO* VoodooI2CDeviceNub::getGPIOController() {
+ 
+     if (gpio_controller != NULL) {
+         IOLog("%s::%s Got GPIO Controller! %s\n", getName(), acpi_device->getName(), gpio_controller->getName());
++    } else if (gpio_controller_name[0] != '\0') {
++        IOLog("%s::%s Timed out waiting for GPIO Controller on ACPI node %s\n", getName(), acpi_device->getName(), gpio_controller_name);
+     }
+     name_match->release();
+     OSSafeReleaseNULL(matched);
+diff --git a/VoodooI2C/VoodooI2C/VoodooI2CDevice/VoodooI2CDeviceNub.hpp b/VoodooI2C/VoodooI2C/VoodooI2CDevice/VoodooI2CDeviceNub.hpp
+index aeae0f5..e5b710a 100644
+--- a/VoodooI2C/VoodooI2C/VoodooI2CDevice/VoodooI2CDeviceNub.hpp
++++ b/VoodooI2C/VoodooI2C/VoodooI2CDevice/VoodooI2CDeviceNub.hpp
+@@ -206,6 +206,7 @@ class EXPORT VoodooI2CDeviceNub : public IOService {
+     bool has_gpio_interrupts {false};
+     bool use_10bit_addressing {false};
+     IOWorkLoop* work_loop = nullptr;
++    char gpio_controller_name[16] {0};
+ 
+     /* Check if a valid interrupt is available less than 0x2f
+      *

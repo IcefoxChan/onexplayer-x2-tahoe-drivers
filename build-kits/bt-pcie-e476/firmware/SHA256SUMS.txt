@@ -1,0 +1,9 @@
+# Official Intel Scorpius Peak A0 + Filmore Peak 2 C0 (BE201, PCI 8086:E476 Subsys 8086:000E)
+# Source: https://git.kernel.org/pub/scm/linux/kernel/git/firmware/linux-firmware.git/plain/intel/
+# Verified sizes & SFI headers (2026-12-12):
+#   ibt-00a0-0291-iml.sfi :  63180 bytes (RSA+ECDSA CSS 0x00010000/0x00020000, 259 cmds, bootAddr=0xB02FF000, fwVer=110-44.26)
+#   ibt-00a0-0291-pci.sfi : 990792 bytes (RSA+ECDSA CSS 0x00010000/0x00020000, 4014 cmds, bootAddr=0x10000800, fwVer=110-44.26)
+#   ibt-00a0-0291-pci.ddc :      4 bytes (hex: 03 28 01 18 -> 1 DDC TLV record ID 0x0128 = 0x18)
+48c1f0008ddfedd2a2f2fc9f8dba4bbac88099dbaf4f3412aad9180731c6a5f2  ibt-00a0-0291-iml.sfi
+42e5402ee7977a78c1b04c529ee82718d76ece130d44f5980b08f01aafa9a09b  ibt-00a0-0291-pci.sfi
+e0fb10fe29f60607d6507ced3f697492d9611f62c4765feaee59c4bd4101d3e7  ibt-00a0-0291-pci.ddc

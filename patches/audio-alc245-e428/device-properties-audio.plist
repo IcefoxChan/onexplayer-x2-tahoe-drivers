@@ -1,0 +1,62 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<!--
+  ONEXPLAYER X2 (ONE-NETBOOK, Board 1002-B, Panther Lake) — Audio DeviceProperties Snippet
+  =========================================================================================
+  Hardware (verified from hardware-dump/pci-topology.json & Windows live registry):
+    - Controller : Intel Panther Lake SST/HDA Audio Controller (PCI\VEN_8086&DEV_E428&SUBSYS_16021F75&REV_01)
+    - PCI Class  : 0x040100 (Multimedia audio controller; matched natively by AppleHDAController)
+    - Location   : Bus 0, Device 31 (0x1F), Function 3 (0x3)  -> PciRoot(0x0)/Pci(0x1F,0x3)
+    - ACPI Path  : \_SB.PC00.HDAS (auto-renamed to HDEF by AppleALC / SimpleHDA)
+    - Codec      : Realtek ALC245 (0x10EC0245, Subsystem 0x1F751602, Rev 0x1000)
+    - Pin Map    : 0x17 IntSpeaker (DAC 0x03), 0x21 Headphone (DAC 0x02),
+                   0x12 IntMic DMIC (Mux 0x23 -> ADC 0x08), 0x19 Headset Mic (Mux 0x22 -> ADC 0x09)
+
+  Configuration Modes:
+    1) STOCK PREBUILT MODE (AppleALC 1.9.8 RELEASE / SimpleHDA 1.0.3 — DEFAULT BELOW):
+       - Keep device-id = <CA510000> (ylEAAA==) to spoof 8086:51CA (Raptor Lake cAVS),
+         triggering AppleALC's built-in AppleHDAController 0xA348 PCI-ID bypass patch.
+       - Keep layout-id = <0C000000> (DAAAAA==) = decimal 12 (ALC245 layout 12: 0x17 spk / 0x21 hp / 0x12 mic / 0x19 jack mic).
+       - Optional alternative layouts to test via boot-arg without editing DeviceProperties:
+           alcid=12  (primary: speaker pin 0x17, HP 0x21, int mic 0x12, jack mic 0x19)
+           alcid=11  (fallback: speaker pin 0x14, HP 0x21, int mic 0x12, jack mic 0x19)
+           alcid=13  (fallback: speaker pin 0x17, HP 0x21, mic 0x19 only)
+
+    2) CUSTOM PATCHED APPLEALC MODE (built from applealc-ptl-e428.patch):
+       - REMOVE the `device-id` key below (0xE428 / 58408 is matched natively in Controllers.plist).
+       - Change `layout-id` to <0E000000> (<data>DgAAAA==</data>) = decimal 14 (ONEXPLAYER X2 explicit pin config).
+
+  Recommended OpenCore NVRAM boot-args (merge into NVRAM -> Add -> 7C436110-AB2A-4BBB-A880-FE41995C9F82):
+    - Daily (with SimpleHDA 1.0.3 + AppleALC 1.9.8):   (none required if layout-id is set below, or add alcid=12)
+    - Bring-up / Debug (AppleALC DEBUG + alc-verb):    alcid=12 alcverbs=1 -alcdbg
+    - SimpleHDA standalone (no external AppleALC):     shdaid=12  (or fallback generic driver: -shdavd)
+    - OCLP-CustoMac 3.0.3 root-patch alternative:      -amfipassbeta (with AMFIPass 1.4.1 + csr-active-config 03080000)
+
+  Required OpenCore Kernel Quirk for SimpleHDA on macOS 26 Tahoe:
+    - Kernel -> Quirks -> DisableLinkeditJettison = true
+-->
+<dict>
+	<key>DeviceProperties</key>
+	<dict>
+		<key>Add</key>
+		<dict>
+			<key>PciRoot(0x0)/Pci(0x1F,0x3)</key>
+			<dict>
+				<key>AAPL,slot-name</key>
+				<string>Internal@0,31,3</string>
+				<key>device-id</key>
+				<data>ylEAAA==</data>
+				<key>device_type</key>
+				<string>Audio device</string>
+				<key>layout-id</key>
+				<data>DAAAAA==</data>
+				<key>model</key>
+				<string>Intel Panther Lake Smart Sound Technology Audio Controller (Realtek ALC245)</string>
+			</dict>
+		</dict>
+		<key>Delete</key>
+		<dict/>
+	</dict>
+</dict>
+</plist>

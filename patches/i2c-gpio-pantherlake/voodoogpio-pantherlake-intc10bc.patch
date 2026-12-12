@@ -1,0 +1,817 @@
+diff --git a/VoodooGPIO.xcodeproj/project.pbxproj b/VoodooGPIO.xcodeproj/project.pbxproj
+index 8c7ae40..b7c92a4 100644
+--- a/VoodooGPIO.xcodeproj/project.pbxproj
++++ b/VoodooGPIO.xcodeproj/project.pbxproj
+@@ -24,6 +24,8 @@
+ 		B55FB5466D5EADA3C61F529B /* VoodooGPIOAlderLakeS.cpp in Sources */ = {isa = PBXBuildFile; fileRef = 013974866DE2325AF6FE4C8E /* VoodooGPIOAlderLakeS.cpp */; };
+ 		BC8C9D5E58034E0314202FB9 /* VoodooGPIOAlderLakeN.hpp in Headers */ = {isa = PBXBuildFile; fileRef = 04FE1E731388CAA67AA76527 /* VoodooGPIOAlderLakeN.hpp */; };
+ 		D83263D1BB9C3F62849472E3 /* VoodooGPIOTigerLakeLP.cpp in Sources */ = {isa = PBXBuildFile; fileRef = AD9DC9364C07EB2F707707D8 /* VoodooGPIOTigerLakeLP.cpp */; };
++		E4B010012C00000100000001 /* VoodooGPIOPantherLake.cpp in Sources */ = {isa = PBXBuildFile; fileRef = E4B010032C00000100000003 /* VoodooGPIOPantherLake.cpp */; };
++		E4B010022C00000100000002 /* VoodooGPIOPantherLake.hpp in Headers */ = {isa = PBXBuildFile; fileRef = E4B010042C00000100000004 /* VoodooGPIOPantherLake.hpp */; };
+ 		F10447AE1F4278CD00BA5A85 /* VoodooGPIOSunrisePointH.cpp in Sources */ = {isa = PBXBuildFile; fileRef = F10447AC1F4278CD00BA5A85 /* VoodooGPIOSunrisePointH.cpp */; };
+ 		F10447AF1F4278CD00BA5A85 /* VoodooGPIOSunrisePointH.hpp in Headers */ = {isa = PBXBuildFile; fileRef = F10447AD1F4278CD00BA5A85 /* VoodooGPIOSunrisePointH.hpp */; };
+ 		F142D11B1F42C255007AA5C6 /* VoodooGPIOSunrisePointLP.cpp in Sources */ = {isa = PBXBuildFile; fileRef = F142D1191F42C255007AA5C6 /* VoodooGPIOSunrisePointLP.cpp */; };
+@@ -52,6 +54,8 @@
+ 		AD9DC9364C07EB2F707707D8 /* VoodooGPIOTigerLakeLP.cpp */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.cpp.cpp; path = VoodooGPIOTigerLakeLP.cpp; sourceTree = "<group>"; };
+ 		C055E9EBA6BB9075F40693D4 /* VoodooGPIOTigerLakeH.cpp */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.cpp.cpp; path = VoodooGPIOTigerLakeH.cpp; sourceTree = "<group>"; };
+ 		C082BD22076F86D8A0BB5A94 /* VoodooGPIOTigerLakeH.hpp */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.cpp.h; path = VoodooGPIOTigerLakeH.hpp; sourceTree = "<group>"; };
++		E4B010032C00000100000003 /* VoodooGPIOPantherLake.cpp */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.cpp.cpp; path = VoodooGPIOPantherLake.cpp; sourceTree = "<group>"; };
++		E4B010042C00000100000004 /* VoodooGPIOPantherLake.hpp */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.cpp.h; path = VoodooGPIOPantherLake.hpp; sourceTree = "<group>"; };
+ 		F10447AC1F4278CD00BA5A85 /* VoodooGPIOSunrisePointH.cpp */ = {isa = PBXFileReference; fileEncoding = 4; lastKnownFileType = sourcecode.cpp.cpp; path = VoodooGPIOSunrisePointH.cpp; sourceTree = "<group>"; };
+ 		F10447AD1F4278CD00BA5A85 /* VoodooGPIOSunrisePointH.hpp */ = {isa = PBXFileReference; fileEncoding = 4; lastKnownFileType = sourcecode.cpp.h; path = VoodooGPIOSunrisePointH.hpp; sourceTree = "<group>"; };
+ 		F142D1191F42C255007AA5C6 /* VoodooGPIOSunrisePointLP.cpp */ = {isa = PBXFileReference; fileEncoding = 4; lastKnownFileType = sourcecode.cpp.cpp; path = VoodooGPIOSunrisePointLP.cpp; sourceTree = "<group>"; };
+@@ -139,6 +143,15 @@
+ 			path = "AlderLake-S";
+ 			sourceTree = "<group>";
+ 		};
++		E4B010052C00000100000005 /* PantherLake */ = {
++			isa = PBXGroup;
++			children = (
++				E4B010032C00000100000003 /* VoodooGPIOPantherLake.cpp */,
++				E4B010042C00000100000004 /* VoodooGPIOPantherLake.hpp */,
++			);
++			path = PantherLake;
++			sourceTree = "<group>";
++		};
+ 		F10447AB1F4278AB00BA5A85 /* SunrisePoint-H */ = {
+ 			isa = PBXGroup;
+ 			children = (
+@@ -177,6 +190,7 @@
+ 		F1F172C71F42263A00AD98FA /* VoodooGPIO */ = {
+ 			isa = PBXGroup;
+ 			children = (
++				E4B010052C00000100000005 /* PantherLake */,
+ 				2C4A6166B40D522EBEAFE8AA /* AlderLake-N */,
+ 				E3D8B8DC2E1F2BFD3B54433E /* AlderLake-S */,
+ 				AE843689ADC0C3455CDBD537 /* TigerLake-H */,
+@@ -226,6 +240,7 @@
+ 				40FB11654B1E77C4B764D4AB /* VoodooGPIOAlderLakeS.hpp in Headers */,
+ 				A5C9A8827EC70D37D3B3FC78 /* VoodooGPIOTigerLakeH.hpp in Headers */,
+ 				3592104E39EAB230633C8608 /* VoodooGPIOTigerLakeLP.hpp in Headers */,
++				E4B010022C00000100000002 /* VoodooGPIOPantherLake.hpp in Headers */,
+ 			);
+ 			runOnlyForDeploymentPostprocessing = 0;
+ 		};
+@@ -310,6 +325,7 @@
+ 				B55FB5466D5EADA3C61F529B /* VoodooGPIOAlderLakeS.cpp in Sources */,
+ 				2D71C844E0305098A8FDFC68 /* VoodooGPIOTigerLakeH.cpp in Sources */,
+ 				D83263D1BB9C3F62849472E3 /* VoodooGPIOTigerLakeLP.cpp in Sources */,
++				E4B010012C00000100000001 /* VoodooGPIOPantherLake.cpp in Sources */,
+ 			);
+ 			runOnlyForDeploymentPostprocessing = 0;
+ 		};
+diff --git a/VoodooGPIO/Info.plist b/VoodooGPIO/Info.plist
+index a446f3a..c72f9a1 100644
+--- a/VoodooGPIO/Info.plist
++++ b/VoodooGPIO/Info.plist
+@@ -154,6 +154,20 @@
+ 			<key>IOProviderClass</key>
+ 			<string>IOService</string>
+ 		</dict>
++		<key>VoodooGPIOPantherLake</key>
++		<dict>
++			<key>CFBundleIdentifier</key>
++			<string>org.coolstar.VoodooGPIO</string>
++			<key>IOClass</key>
++			<string>VoodooGPIOPantherLake</string>
++			<key>IONameMatch</key>
++			<array>
++				<string>INTC10BC</string>
++				<string>INTC10BB</string>
++			</array>
++			<key>IOProviderClass</key>
++			<string>IOService</string>
++		</dict>
+ 	</dict>
+ 	<key>NSHumanReadableCopyright</key>
+ 	<string>Copyright © 2017 CoolStar. All rights reserved.</string>
+diff --git a/VoodooGPIO/PantherLake/VoodooGPIOPantherLake.cpp b/VoodooGPIO/PantherLake/VoodooGPIOPantherLake.cpp
+new file mode 100644
+index 0000000..9a4c8d2
+--- /dev/null
++++ b/VoodooGPIO/PantherLake/VoodooGPIOPantherLake.cpp
+@@ -0,0 +1,261 @@
++//
++//  VoodooGPIOPantherLake.cpp
++//  VoodooGPIO
++//
++//  Intel Panther Lake-P (INTC10BC) / Panther Lake-H (INTC10BB) GPIO driver.
++//  Each ACPI GPIO device (_UID 0, 1, 3, 4, 5) represents a single community.
++//
++
++#include <IOKit/IODeviceMemory.h>
++#include <pexpert/pexpert.h>
++#include "VoodooGPIOPantherLake.hpp"
++
++OSDefineMetaClassAndStructors(VoodooGPIOPantherLake, VoodooGPIOIntel);
++
++UInt16 VoodooGPIOPantherLake::readLE16(const UInt8 *p) {
++    return static_cast<UInt16>(p[0]) | (static_cast<UInt16>(p[1]) << 8);
++}
++
++UInt32 VoodooGPIOPantherLake::readLE32(const UInt8 *p) {
++    return static_cast<UInt32>(p[0]) |
++           (static_cast<UInt32>(p[1]) << 8) |
++           (static_cast<UInt32>(p[2]) << 16) |
++           (static_cast<UInt32>(p[3]) << 24);
++}
++
++UInt64 VoodooGPIOPantherLake::readLE64(const UInt8 *p) {
++    return static_cast<UInt64>(readLE32(p)) |
++           (static_cast<UInt64>(readLE32(p + 4)) << 32);
++}
++
++bool VoodooGPIOPantherLake::parseACPIUid(IOACPIPlatformDevice *acpi, UInt32 &uid) {
++    OSObject *uidObj = nullptr;
++    if (acpi->evaluateObject("_UID", &uidObj) != kIOReturnSuccess || !uidObj) {
++        if (uidObj)
++            uidObj->release();
++        return false;
++    }
++
++    bool ok = false;
++    if (OSNumber *num = OSDynamicCast(OSNumber, uidObj)) {
++        uid = num->unsigned32BitValue();
++        ok = true;
++    } else if (OSString *str = OSDynamicCast(OSString, uidObj)) {
++        const char *cstr = str->getCStringNoCopy();
++        if (cstr && cstr[0] >= '0' && cstr[0] <= '9' && cstr[1] == '\0') {
++            uid = static_cast<UInt32>(cstr[0] - '0');
++            ok = true;
++        }
++    }
++
++    uidObj->release();
++    return ok;
++}
++
++bool VoodooGPIOPantherLake::installMemoryFromCRS(IOACPIPlatformDevice *acpi) {
++    // Panther Lake ACPI GCRS uses an Extended IRQ (0x89) plus a 64-bit QWordMemory
++    // Address Space descriptor (0x8A, 64 KiB window at SBRG + community offset).
++    // macOS AppleACPIPlatform does not always publish QWordMemory as IODeviceMemory,
++    // leaving getDeviceMemoryCount() == 0. Walk _CRS strictly to derive the MMIO range.
++    OSObject *crsObj = nullptr;
++    IOReturn ret = acpi->evaluateObject("_CRS", &crsObj);
++    OSData *crs = OSDynamicCast(OSData, crsObj);
++    if (ret != kIOReturnSuccess || !crs) {
++        if (crsObj)
++            crsObj->release();
++        IOLog("%s::%s Failed to evaluate _CRS (0x%x)\n", getName(), acpi->getName(), ret);
++        return false;
++    }
++
++    const UInt8 *buf = static_cast<const UInt8 *>(crs->getBytesNoCopy());
++    UInt32 totalLen = crs->getLength();
++    UInt64 base = 0;
++    UInt64 size = 0;
++    bool found = false;
++
++    UInt32 pos = 0;
++    while (pos < totalLen) {
++        UInt8 tag = buf[pos];
++        if ((tag & 0x80) == 0) {
++            // Small resource descriptor
++            if ((tag & 0xF8) == 0x78) {
++                // EndTag (0x78 / 0x79)
++                break;
++            }
++            UInt32 slen = static_cast<UInt32>(tag & 0x07) + 1;
++            if (pos + slen > totalLen)
++                break;
++            pos += slen;
++            continue;
++        }
++
++        // Large resource descriptor: 1-byte tag + 2-byte length
++        if (pos + 3 > totalLen)
++            break;
++        UInt32 rlen = static_cast<UInt32>(readLE16(buf + pos + 1));
++        if (pos + 3 + rlen > totalLen)
++            break;
++
++        if (tag == 0x8A && rlen >= 43) {
++            // QWord Address Space Descriptor (ACPI 6.5 Table 6.45)
++            UInt8 resType = buf[pos + 3];
++            UInt64 minAddr = readLE64(buf + pos + 14);
++            UInt64 maxAddr = readLE64(buf + pos + 22);
++            UInt64 traOff = readLE64(buf + pos + 30);
++            UInt64 addrLen = readLE64(buf + pos + 38);
++            if (resType == 0 && traOff == 0 && minAddr != 0 &&
++                (minAddr & 0xFFFFULL) == 0 && addrLen >= 0x10000ULL && addrLen <= 0x100000ULL &&
++                minAddr <= (~0ULL) - addrLen && maxAddr == minAddr + addrLen - 1) {
++                base = minAddr;
++                size = addrLen;
++                found = true;
++                break;
++            }
++        } else if (tag == 0x87 && rlen >= 23) {
++            // DWord Address Space Descriptor
++            UInt8 resType = buf[pos + 3];
++            UInt64 minAddr = readLE32(buf + pos + 10);
++            UInt64 maxAddr = readLE32(buf + pos + 14);
++            UInt64 traOff = readLE32(buf + pos + 18);
++            UInt64 addrLen = readLE32(buf + pos + 22);
++            if (resType == 0 && traOff == 0 && minAddr != 0 &&
++                (minAddr & 0xFFFFULL) == 0 && addrLen >= 0x10000ULL && addrLen <= 0x100000ULL &&
++                maxAddr == minAddr + addrLen - 1) {
++                base = minAddr;
++                size = addrLen;
++                found = true;
++                break;
++            }
++        } else if (tag == 0x86 && rlen >= 9) {
++            // 32-Bit Fixed Memory Range Descriptor
++            UInt64 minAddr = readLE32(buf + pos + 4);
++            UInt64 addrLen = readLE32(buf + pos + 8);
++            if (minAddr != 0 && (minAddr & 0xFFFFULL) == 0 &&
++                addrLen >= 0x10000ULL && addrLen <= 0x100000ULL) {
++                base = minAddr;
++                size = addrLen;
++                found = true;
++                break;
++            }
++        }
++
++        pos += 3 + rlen;
++    }
++
++    crsObj->release();
++    if (!found) {
++        IOLog("%s::%s No valid 64 KiB-aligned MMIO range found in _CRS\n", getName(), acpi->getName());
++        return false;
++    }
++
++    IODeviceMemory *memory = IODeviceMemory::withRange(base, size);
++    if (!memory)
++        return false;
++
++    OSArray *array = OSArray::withCapacity(1);
++    if (!array) {
++        memory->release();
++        return false;
++    }
++
++    array->setObject(memory);
++    acpi->setDeviceMemory(array);
++    array->release();
++    memory->release();
++
++    setProperty("PTLMemoryFromCRS", kOSBooleanTrue);
++    setProperty("PTLMemoryBase", base, 64);
++    IOLog("%s::%s Installed firmware _CRS MMIO window 0x%llx (len 0x%llx)\n",
++          getName(), acpi->getName(), (unsigned long long)base, (unsigned long long)size);
++    return true;
++}
++
++bool VoodooGPIOPantherLake::validateHardwareLayout(IOACPIPlatformDevice *acpi, size_t expectedPins) {
++    IOMemoryMap *mapping = acpi->mapDeviceMemoryWithIndex(0);
++    if (!mapping) {
++        IOLog("%s::%s Failed to map GPIO MMIO BAR 0\n", getName(), acpi->getName());
++        return false;
++    }
++
++    UInt64 length = static_cast<UInt64>(mapping->getLength());
++    IOVirtualAddress regs = mapping->getVirtualAddress();
++    UInt32 revid = (length >= 0x10 && regs) ? readl(regs + 0x00) : 0xFFFFFFFFU;
++    UInt32 padbar = (length >= 0x10 && regs) ? readl(regs + 0x0C) : 0;
++    mapping->release();
++
++    setProperty("PTLMappingLength", length, 64);
++    setProperty("PTLREVID", revid, 32);
++    setProperty("PTLPADBAR", padbar, 32);
++
++    UInt64 minRequired = static_cast<UInt64>(PTL_PADBAR) +
++                         static_cast<UInt64>(expectedPins) * static_cast<UInt64>(PTL_PAD_STRIDE);
++    if (revid == 0xFFFFFFFFU || padbar != PTL_PADBAR || length < minRequired) {
++        IOLog("%s::%s Hardware layout check failed: REVID=0x%08x PADBAR=0x%x len=0x%llx need>=0x%llx\n",
++              getName(), acpi->getName(), (unsigned int)revid, (unsigned int)padbar,
++              (unsigned long long)length, (unsigned long long)minRequired);
++        return false;
++    }
++
++    return true;
++}
++
++bool VoodooGPIOPantherLake::start(IOService *provider) {
++    IOACPIPlatformDevice *acpi = OSDynamicCast(IOACPIPlatformDevice, provider);
++    if (!acpi) {
++        IOLog("%s::Provider is not an IOACPIPlatformDevice\n", getName());
++        return false;
++    }
++
++    UInt32 uid = 0;
++    if (!parseACPIUid(acpi, uid)) {
++        IOLog("%s::%s Failed to read ACPI _UID\n", getName(), acpi->getName());
++        return false;
++    }
++
++    // Optional single-community filter when paired with stock VoodooI2C without
++    // multi-community GpioInt ResourceSource matching (e.g. ptl-gpio-uid=3 for
++    // ONEXPLAYER X2 NVTK0603 touchscreen on \_SB.GPI3).
++    UInt32 filterUid = 0;
++    if (PE_parse_boot_argn("ptl-gpio-uid", &filterUid, sizeof(filterUid)) && filterUid != uid) {
++        IOLog("%s::%s Skipping community _UID=%u (filtered to _UID=%u)\n",
++              getName(), acpi->getName(), (unsigned int)uid, (unsigned int)filterUid);
++        return false;
++    }
++
++    const ptl_community_desc *desc = nullptr;
++    for (size_t i = 0; i < ARRAY_SIZE(ptl_community_table); i++) {
++        if (ptl_community_table[i].uid == uid) {
++            desc = &ptl_community_table[i];
++            break;
++        }
++    }
++
++    if (!desc) {
++        IOLog("%s::%s Unsupported Panther Lake GPIO _UID %u\n", getName(), acpi->getName(), (unsigned int)uid);
++        return false;
++    }
++
++    if (acpi->getDeviceMemoryCount() == 0 && !installMemoryFromCRS(acpi)) {
++        return false;
++    }
++
++    if (!validateHardwareLayout(acpi, desc->npins)) {
++        return false;
++    }
++
++    // Copy community template into per-instance storage so GPI0/GPI1/GPI3/GPI4/GPI5
++    // never alias mutable runtime fields (mmap, regs, pad_regs, IRQ owner tables).
++    this->communityInstance = desc->community;
++    this->pins = desc->pins;
++    this->npins = desc->npins;
++    this->communities = &this->communityInstance;
++    this->ncommunities = 1;
++
++    setProperty("PTLCommunityUID", uid, 32);
++    setProperty("PTLCommunityName", desc->name);
++
++    IOLog("%s::Loading GPIO Data for PantherLake %s (_UID=%u, %zu pins, %zu groups)\n",
++          getName(), desc->name, (unsigned int)uid, desc->npins, desc->community.ngpps);
++
++    return VoodooGPIOIntel::start(provider);
++}
+diff --git a/VoodooGPIO/PantherLake/VoodooGPIOPantherLake.hpp b/VoodooGPIO/PantherLake/VoodooGPIOPantherLake.hpp
+new file mode 100644
+index 0000000..4e7b2c1
+--- /dev/null
++++ b/VoodooGPIO/PantherLake/VoodooGPIOPantherLake.hpp
+@@ -0,0 +1,418 @@
++//
++//  VoodooGPIOPantherLake.hpp
++//  VoodooGPIO
++//
++//  Intel Panther Lake-P (ACPI\INTC10BC) / Panther Lake-H (ACPI\INTC10BB) GPIO tables.
++//
++//  Verified against:
++//    - Linux upstream drivers/pinctrl/intel/pinctrl-intel-platform.c (INTC105F)
++//      and drivers/pinctrl/intel/pinctrl-intel.c (REVID >= 0x110 -> PINCTRL_FEATURE_3BIT_PAD_OWN)
++//    - Coreboot src/soc/intel/pantherlake/gpio.c, include/soc/gpio_defs.h,
++//      include/soc/gpio_soc_defs.h (264 total pads across Communities 0, 1, 3, 4, 5)
++//    - Zephyr dts/x86/intel/panther_lake_h.dtsi (INTC10BC _UID 0, 1, 3, 4, 5)
++//    - ONEXPLAYER X2 (Panther Lake-P) DSDT \_SB.GPI0/1/3/4/5 _DSD & GPCS tables
++//
++//  Notes:
++//    - Each ACPI device (_UID 0, 1, 3, 4, 5) owns a single community (BAR 0, 64 KiB).
++//    - Unlike older PCHs, Linux pinctrl-intel-platform.c and Panther Lake ACPI GNUM()
++//      assign contiguous per-community GPIO bases (gpio_base == base starting at 0).
++//    - Hardware REVID >= 0x110 uses 32-bit per-pad PAD_OWN registers (offset 0x130 + pad * 4,
++//      mask 0x7), handled via PINCTRL_FEATURE_3BIT_PAD_OWN in VoodooGPIOIntel.
++//
++
++#ifndef VoodooGPIOPantherLake_hpp
++#define VoodooGPIOPantherLake_hpp
++
++#include "../VoodooGPIOIntel.hpp"
++
++#define PTL_PAD_OWN         0x130
++#define PTL_PADCFGLOCK      0x290
++#define PTL_HOSTSW_OWN      0x2C0
++#define PTL_GPI_IS          0x300
++#define PTL_GPI_IE          0x310
++#define PTL_PADBAR          0x800
++#define PTL_PAD_STRIDE      0x10
++
++#define PTL_GPP(r, s, e, g)         \
++    {                               \
++        .reg_num = (r),             \
++        .base = (s),                \
++        .size = ((e) - (s) + 1),    \
++        .gpio_base = (g),           \
++    }
++
++#define PTL_COMMUNITY(s, e, g)                                                                      \
++    {                                                                                               \
++        .barno = 0,                                                                                 \
++        .padown_offset = PTL_PAD_OWN,                                                               \
++        .padcfglock_offset = PTL_PADCFGLOCK,                                                        \
++        .hostown_offset = PTL_HOSTSW_OWN,                                                           \
++        .is_offset = PTL_GPI_IS,                                                                    \
++        .ie_offset = PTL_GPI_IE,                                                                    \
++        .pin_base = (s),                                                                            \
++        .npins = ((e) - (s) + 1),                                                                   \
++        .features = PINCTRL_FEATURE_DEBOUNCE | PINCTRL_FEATURE_1K_PD | PINCTRL_FEATURE_3BIT_PAD_OWN,\
++        .gpps = (g),                                                                                \
++        .ngpps = ARRAY_SIZE(g),                                                                     \
++    }
++
++/* Community 0 (_UID = 0, \_SB.GPI0, SBREG +0x590000): GPP_V (24) + GPP_C (24) = 48 pads */
++static const struct pinctrl_pin_desc ptl_comm0_pins[] = {
++    /* GPP_V (0..23, pad cfg offset 0x0800) */
++    PINCTRL_PIN(0, (char *)"GPP_V00"),
++    PINCTRL_PIN(1, (char *)"GPP_V01"),
++    PINCTRL_PIN(2, (char *)"GPP_V02"),
++    PINCTRL_PIN(3, (char *)"GPP_V03"),
++    PINCTRL_PIN(4, (char *)"GPP_V04"),
++    PINCTRL_PIN(5, (char *)"GPP_V05"),
++    PINCTRL_PIN(6, (char *)"GPP_V06"),
++    PINCTRL_PIN(7, (char *)"GPP_V07"),
++    PINCTRL_PIN(8, (char *)"GPP_V08"),
++    PINCTRL_PIN(9, (char *)"GPP_V09"),
++    PINCTRL_PIN(10, (char *)"GPP_V10"),
++    PINCTRL_PIN(11, (char *)"GPP_V11"),
++    PINCTRL_PIN(12, (char *)"GPP_V12"),
++    PINCTRL_PIN(13, (char *)"GPP_V13"),
++    PINCTRL_PIN(14, (char *)"GPP_V14"),
++    PINCTRL_PIN(15, (char *)"GPP_V15"),
++    PINCTRL_PIN(16, (char *)"GPP_V16"),
++    PINCTRL_PIN(17, (char *)"GPP_V17"),
++    PINCTRL_PIN(18, (char *)"GPP_PWROK"),
++    PINCTRL_PIN(19, (char *)"GPP_RESET_B"),
++    PINCTRL_PIN(20, (char *)"GPP_BKLTEN"),
++    PINCTRL_PIN(21, (char *)"GPP_BKLTCTL"),
++    PINCTRL_PIN(22, (char *)"GPP_VDDEN"),
++    PINCTRL_PIN(23, (char *)"GPP_RST_B"),
++    /* GPP_C (24..47, pad cfg offset 0x0980) */
++    PINCTRL_PIN(24, (char *)"GPP_C00"),
++    PINCTRL_PIN(25, (char *)"GPP_C01"),
++    PINCTRL_PIN(26, (char *)"GPP_C02"),
++    PINCTRL_PIN(27, (char *)"GPP_C03"),
++    PINCTRL_PIN(28, (char *)"GPP_C04"),
++    PINCTRL_PIN(29, (char *)"GPP_C05"),
++    PINCTRL_PIN(30, (char *)"GPP_C06"),
++    PINCTRL_PIN(31, (char *)"GPP_C07"),
++    PINCTRL_PIN(32, (char *)"GPP_C08"),
++    PINCTRL_PIN(33, (char *)"GPP_C09"),
++    PINCTRL_PIN(34, (char *)"GPP_C10"),
++    PINCTRL_PIN(35, (char *)"GPP_C11"),
++    PINCTRL_PIN(36, (char *)"GPP_C12"),
++    PINCTRL_PIN(37, (char *)"GPP_C13"),
++    PINCTRL_PIN(38, (char *)"GPP_C14"),
++    PINCTRL_PIN(39, (char *)"GPP_C15"),
++    PINCTRL_PIN(40, (char *)"GPP_C16"),
++    PINCTRL_PIN(41, (char *)"GPP_C17"),
++    PINCTRL_PIN(42, (char *)"GPP_C18"),
++    PINCTRL_PIN(43, (char *)"GPP_C19"),
++    PINCTRL_PIN(44, (char *)"GPP_C20"),
++    PINCTRL_PIN(45, (char *)"GPP_C21"),
++    PINCTRL_PIN(46, (char *)"GPP_C22"),
++    PINCTRL_PIN(47, (char *)"GPP_C23"),
++};
++
++static struct intel_padgroup ptl_comm0_gpps[] = {
++    PTL_GPP(0, 0, 23, 0),       /* GPP_V (0x18 pads @ 0x0800) */
++    PTL_GPP(1, 24, 47, 24),     /* GPP_C (0x18 pads @ 0x0980) */
++};
++
++/* Community 1 (_UID = 1, \_SB.GPI1, SBREG +0x5A0000): GPP_F (26) + GPP_E (25) = 51 pads */
++static const struct pinctrl_pin_desc ptl_comm1_pins[] = {
++    /* GPP_F (0..25, pad cfg offset 0x0800) */
++    PINCTRL_PIN(0, (char *)"GPP_F00"),
++    PINCTRL_PIN(1, (char *)"GPP_F01"),
++    PINCTRL_PIN(2, (char *)"GPP_F02"),
++    PINCTRL_PIN(3, (char *)"GPP_F03"),
++    PINCTRL_PIN(4, (char *)"GPP_F04"),
++    PINCTRL_PIN(5, (char *)"GPP_F05"),
++    PINCTRL_PIN(6, (char *)"GPP_F06"),
++    PINCTRL_PIN(7, (char *)"GPP_F07"),
++    PINCTRL_PIN(8, (char *)"GPP_F08"),
++    PINCTRL_PIN(9, (char *)"GPP_F09"),
++    PINCTRL_PIN(10, (char *)"GPP_F10"),
++    PINCTRL_PIN(11, (char *)"GPP_F11"),
++    PINCTRL_PIN(12, (char *)"GPP_F12"),
++    PINCTRL_PIN(13, (char *)"GPP_F13"),
++    PINCTRL_PIN(14, (char *)"GPP_F14"),
++    PINCTRL_PIN(15, (char *)"GPP_F15"),
++    PINCTRL_PIN(16, (char *)"GPP_F16"),
++    PINCTRL_PIN(17, (char *)"GPP_F17"),
++    PINCTRL_PIN(18, (char *)"GPP_F18"),
++    PINCTRL_PIN(19, (char *)"GPP_F19"),
++    PINCTRL_PIN(20, (char *)"GPP_F20"),
++    PINCTRL_PIN(21, (char *)"GPP_F21"),
++    PINCTRL_PIN(22, (char *)"GPP_F22"),
++    PINCTRL_PIN(23, (char *)"GPP_F23"),
++    PINCTRL_PIN(24, (char *)"GPP_THC1_GSPI1_CLK_LPBK"),
++    PINCTRL_PIN(25, (char *)"GPP_GSPI0_CLK_LOOPBK"),
++    /* GPP_E (26..50, pad cfg offset 0x09A0; GPP_E00 is internal-only pad in PTL) */
++    PINCTRL_PIN(26, (char *)"GPP_E00"),
++    PINCTRL_PIN(27, (char *)"GPP_E01"),
++    PINCTRL_PIN(28, (char *)"GPP_E02"),
++    PINCTRL_PIN(29, (char *)"GPP_E03"),
++    PINCTRL_PIN(30, (char *)"GPP_E04"),
++    PINCTRL_PIN(31, (char *)"GPP_E05"),
++    PINCTRL_PIN(32, (char *)"GPP_E06"),
++    PINCTRL_PIN(33, (char *)"GPP_E07"),
++    PINCTRL_PIN(34, (char *)"GPP_E08"),
++    PINCTRL_PIN(35, (char *)"GPP_E09"),
++    PINCTRL_PIN(36, (char *)"GPP_E10"),
++    PINCTRL_PIN(37, (char *)"GPP_E11"),
++    PINCTRL_PIN(38, (char *)"GPP_E12"),
++    PINCTRL_PIN(39, (char *)"GPP_E13"),
++    PINCTRL_PIN(40, (char *)"GPP_E14"),
++    PINCTRL_PIN(41, (char *)"GPP_E15"),
++    PINCTRL_PIN(42, (char *)"GPP_E16"),
++    PINCTRL_PIN(43, (char *)"GPP_E17"),
++    PINCTRL_PIN(44, (char *)"GPP_E18"),
++    PINCTRL_PIN(45, (char *)"GPP_E19"),
++    PINCTRL_PIN(46, (char *)"GPP_E20"),
++    PINCTRL_PIN(47, (char *)"GPP_E21"),
++    PINCTRL_PIN(48, (char *)"GPP_E22"),
++    PINCTRL_PIN(49, (char *)"GPP_BOOTHALT_B"),
++    PINCTRL_PIN(50, (char *)"GPP_THC0_GSPI_CLK_LPBK"),
++};
++
++static struct intel_padgroup ptl_comm1_gpps[] = {
++    PTL_GPP(0, 0, 25, 0),       /* GPP_F (0x1A pads @ 0x0800) */
++    PTL_GPP(1, 26, 50, 26),     /* GPP_E (0x19 pads @ 0x09A0) */
++};
++
++/* Community 3 (_UID = 3, \_SB.GPI3, SBREG +0x5B0000):
++ * CPUJTAG (15) + GPP_H (28) + GPPASPI0 (28) + vGPIO_3 (14) = 85 pads.
++ * Note: ONEXPLAYER X2 NVTK0603 touchscreen GpioInt is pin 30 (0x1E = GPP_H15). */
++static const struct pinctrl_pin_desc ptl_comm3_pins[] = {
++    /* CPUJTAG (0..14, pad cfg offset 0x0800) */
++    PINCTRL_PIN(0, (char *)"GPP_EPD_ON"),
++    PINCTRL_PIN(1, (char *)"GPP_VDD2_PWRGD"),
++    PINCTRL_PIN(2, (char *)"GPP_JTAG_MBPB0"),
++    PINCTRL_PIN(3, (char *)"GPP_JTAG_MBPB1"),
++    PINCTRL_PIN(4, (char *)"GPP_JTAG_MBPB2"),
++    PINCTRL_PIN(5, (char *)"GPP_JTAG_MBPB3"),
++    PINCTRL_PIN(6, (char *)"GPP_JTAG_TD0"),
++    PINCTRL_PIN(7, (char *)"GPP_PRDY_B"),
++    PINCTRL_PIN(8, (char *)"GPP_PREQ_B"),
++    PINCTRL_PIN(9, (char *)"GPP_JTAG_TDI"),
++    PINCTRL_PIN(10, (char *)"GPP_JTAG_TMS"),
++    PINCTRL_PIN(11, (char *)"GPP_JTAG_TCK"),
++    PINCTRL_PIN(12, (char *)"GPP_DBG_PMODE"),
++    PINCTRL_PIN(13, (char *)"GPP_JTAG_TRST_B"),
++    PINCTRL_PIN(14, (char *)"GPP_DDSP_HPDALV"),
++    /* GPP_H (15..42, pad cfg offset 0x08F0) */
++    PINCTRL_PIN(15, (char *)"GPP_H00"),
++    PINCTRL_PIN(16, (char *)"GPP_H01"),
++    PINCTRL_PIN(17, (char *)"GPP_H02"),
++    PINCTRL_PIN(18, (char *)"GPP_H03"),
++    PINCTRL_PIN(19, (char *)"GPP_H04"),
++    PINCTRL_PIN(20, (char *)"GPP_H05"),
++    PINCTRL_PIN(21, (char *)"GPP_H06"),
++    PINCTRL_PIN(22, (char *)"GPP_H07"),
++    PINCTRL_PIN(23, (char *)"GPP_H08"),
++    PINCTRL_PIN(24, (char *)"GPP_H09"),
++    PINCTRL_PIN(25, (char *)"GPP_H10"),
++    PINCTRL_PIN(26, (char *)"GPP_H11"),
++    PINCTRL_PIN(27, (char *)"GPP_H12"),
++    PINCTRL_PIN(28, (char *)"GPP_H13"),
++    PINCTRL_PIN(29, (char *)"GPP_H14"),
++    PINCTRL_PIN(30, (char *)"GPP_H15"),
++    PINCTRL_PIN(31, (char *)"GPP_H16"),
++    PINCTRL_PIN(32, (char *)"GPP_H17"),
++    PINCTRL_PIN(33, (char *)"GPP_H18"),
++    PINCTRL_PIN(34, (char *)"GPP_H19"),
++    PINCTRL_PIN(35, (char *)"GPP_H20"),
++    PINCTRL_PIN(36, (char *)"GPP_H21"),
++    PINCTRL_PIN(37, (char *)"GPP_H22"),
++    PINCTRL_PIN(38, (char *)"GPP_H23"),
++    PINCTRL_PIN(39, (char *)"GPP_H24"),
++    PINCTRL_PIN(40, (char *)"GPP_LPI3C1_CLK_LPBK"),
++    PINCTRL_PIN(41, (char *)"GPP_LPI3C0_CLK_LPBK"),
++    PINCTRL_PIN(42, (char *)"GPP_ISHI3C1_CLK_LPBK"),
++    /* GPP_A + SPI0 (43..70, pad cfg offset 0x0AB0) */
++    PINCTRL_PIN(43, (char *)"GPP_A00"),
++    PINCTRL_PIN(44, (char *)"GPP_A01"),
++    PINCTRL_PIN(45, (char *)"GPP_A02"),
++    PINCTRL_PIN(46, (char *)"GPP_A03"),
++    PINCTRL_PIN(47, (char *)"GPP_A04"),
++    PINCTRL_PIN(48, (char *)"GPP_A05"),
++    PINCTRL_PIN(49, (char *)"GPP_A06"),
++    PINCTRL_PIN(50, (char *)"GPP_A07"),
++    PINCTRL_PIN(51, (char *)"GPP_A08"),
++    PINCTRL_PIN(52, (char *)"GPP_A09"),
++    PINCTRL_PIN(53, (char *)"GPP_A10"),
++    PINCTRL_PIN(54, (char *)"GPP_A11"),
++    PINCTRL_PIN(55, (char *)"GPP_A12"),
++    PINCTRL_PIN(56, (char *)"GPP_A13"),
++    PINCTRL_PIN(57, (char *)"GPP_A14"),
++    PINCTRL_PIN(58, (char *)"GPP_A15"),
++    PINCTRL_PIN(59, (char *)"GPP_A16"),
++    PINCTRL_PIN(60, (char *)"GPP_A17"),
++    PINCTRL_PIN(61, (char *)"GPP_SPI0_IO_2"),
++    PINCTRL_PIN(62, (char *)"GPP_SPI0_IO_3"),
++    PINCTRL_PIN(63, (char *)"GPP_SPI0_MOSI_IO_0"),
++    PINCTRL_PIN(64, (char *)"GPP_SPI0_MOSI_IO_1"),
++    PINCTRL_PIN(65, (char *)"GPP_SPI0_TPM_CS_B"),
++    PINCTRL_PIN(66, (char *)"GPP_SPI0_FLASH_0_CS_B"),
++    PINCTRL_PIN(67, (char *)"GPP_SPI0_FLASH_1_CS_B"),
++    PINCTRL_PIN(68, (char *)"GPP_SPI0_CLK"),
++    PINCTRL_PIN(69, (char *)"GPP_ESPI_CLK_LPBK"),
++    PINCTRL_PIN(70, (char *)"GPP_SPI0_CLK_LOOPBK"),
++    /* vGPIO_3 (71..84, pad cfg offset 0x0C70) */
++    PINCTRL_PIN(71, (char *)"GPP_VGPIO3_USB0"),
++    PINCTRL_PIN(72, (char *)"GPP_VGPIO3_USB1"),
++    PINCTRL_PIN(73, (char *)"GPP_VGPIO3_USB2"),
++    PINCTRL_PIN(74, (char *)"GPP_VGPIO3_USB3"),
++    PINCTRL_PIN(75, (char *)"GPP_VGPIO3_USB4"),
++    PINCTRL_PIN(76, (char *)"GPP_VGPIO3_USB5"),
++    PINCTRL_PIN(77, (char *)"GPP_VGPIO3_USB6"),
++    PINCTRL_PIN(78, (char *)"GPP_VGPIO3_USB7"),
++    PINCTRL_PIN(79, (char *)"GPP_VGPIO3_TS0"),
++    PINCTRL_PIN(80, (char *)"GPP_VGPIO3_TS1"),
++    PINCTRL_PIN(81, (char *)"GPP_VGPIO3_THC0"),
++    PINCTRL_PIN(82, (char *)"GPP_VGPIO3_THC1"),
++    PINCTRL_PIN(83, (char *)"GPP_VGPIO3_THC2"),
++    PINCTRL_PIN(84, (char *)"GPP_VGPIO3_THC3"),
++};
++
++static struct intel_padgroup ptl_comm3_gpps[] = {
++    PTL_GPP(0, 0, 14, 0),       /* CPUJTAG  (0x0F pads @ 0x0800) */
++    PTL_GPP(1, 15, 42, 15),     /* GPP_H    (0x1C pads @ 0x08F0) */
++    PTL_GPP(2, 43, 70, 43),     /* GPPASPI0 (0x1C pads @ 0x0AB0) */
++    PTL_GPP(3, 71, 84, 71),     /* vGPIO_3  (0x0E pads @ 0x0C70) */
++};
++
++/* Community 4 (_UID = 4, \_SB.GPI4, SBREG +0x5C0000): GPP_S (8) = 8 pads */
++static const struct pinctrl_pin_desc ptl_comm4_pins[] = {
++    /* GPP_S (0..7, pad cfg offset 0x0800) */
++    PINCTRL_PIN(0, (char *)"GPP_S00"),
++    PINCTRL_PIN(1, (char *)"GPP_S01"),
++    PINCTRL_PIN(2, (char *)"GPP_S02"),
++    PINCTRL_PIN(3, (char *)"GPP_S03"),
++    PINCTRL_PIN(4, (char *)"GPP_S04"),
++    PINCTRL_PIN(5, (char *)"GPP_S05"),
++    PINCTRL_PIN(6, (char *)"GPP_S06"),
++    PINCTRL_PIN(7, (char *)"GPP_S07"),
++};
++
++static struct intel_padgroup ptl_comm4_gpps[] = {
++    PTL_GPP(0, 0, 7, 0),        /* GPP_S (0x08 pads @ 0x0800) */
++};
++
++/* Community 5 (_UID = 5, \_SB.GPI5, SBREG +0x5D0000): GPP_B (27) + GPP_D (27) + vGPIO (18) = 72 pads */
++static const struct pinctrl_pin_desc ptl_comm5_pins[] = {
++    /* GPP_B (0..26, pad cfg offset 0x0800) */
++    PINCTRL_PIN(0, (char *)"GPP_B00"),
++    PINCTRL_PIN(1, (char *)"GPP_B01"),
++    PINCTRL_PIN(2, (char *)"GPP_B02"),
++    PINCTRL_PIN(3, (char *)"GPP_B03"),
++    PINCTRL_PIN(4, (char *)"GPP_B04"),
++    PINCTRL_PIN(5, (char *)"GPP_B05"),
++    PINCTRL_PIN(6, (char *)"GPP_B06"),
++    PINCTRL_PIN(7, (char *)"GPP_B07"),
++    PINCTRL_PIN(8, (char *)"GPP_B08"),
++    PINCTRL_PIN(9, (char *)"GPP_B09"),
++    PINCTRL_PIN(10, (char *)"GPP_B10"),
++    PINCTRL_PIN(11, (char *)"GPP_B11"),
++    PINCTRL_PIN(12, (char *)"GPP_B12"),
++    PINCTRL_PIN(13, (char *)"GPP_B13"),
++    PINCTRL_PIN(14, (char *)"GPP_B14"),
++    PINCTRL_PIN(15, (char *)"GPP_B15"),
++    PINCTRL_PIN(16, (char *)"GPP_B16"),
++    PINCTRL_PIN(17, (char *)"GPP_B17"),
++    PINCTRL_PIN(18, (char *)"GPP_B18"),
++    PINCTRL_PIN(19, (char *)"GPP_B19"),
++    PINCTRL_PIN(20, (char *)"GPP_B20"),
++    PINCTRL_PIN(21, (char *)"GPP_B21"),
++    PINCTRL_PIN(22, (char *)"GPP_B22"),
++    PINCTRL_PIN(23, (char *)"GPP_B23"),
++    PINCTRL_PIN(24, (char *)"GPP_B24"),
++    PINCTRL_PIN(25, (char *)"GPP_B25"),
++    PINCTRL_PIN(26, (char *)"GPP_ISHI3C0_CLK_LPBK"),
++    /* GPP_D (27..53, pad cfg offset 0x09B0) */
++    PINCTRL_PIN(27, (char *)"GPP_D00"),
++    PINCTRL_PIN(28, (char *)"GPP_D01"),
++    PINCTRL_PIN(29, (char *)"GPP_D02"),
++    PINCTRL_PIN(30, (char *)"GPP_D03"),
++    PINCTRL_PIN(31, (char *)"GPP_D04"),
++    PINCTRL_PIN(32, (char *)"GPP_D05"),
++    PINCTRL_PIN(33, (char *)"GPP_D06"),
++    PINCTRL_PIN(34, (char *)"GPP_D07"),
++    PINCTRL_PIN(35, (char *)"GPP_D08"),
++    PINCTRL_PIN(36, (char *)"GPP_D09"),
++    PINCTRL_PIN(37, (char *)"GPP_D10"),
++    PINCTRL_PIN(38, (char *)"GPP_D11"),
++    PINCTRL_PIN(39, (char *)"GPP_D12"),
++    PINCTRL_PIN(40, (char *)"GPP_D13"),
++    PINCTRL_PIN(41, (char *)"GPP_D14"),
++    PINCTRL_PIN(42, (char *)"GPP_D15"),
++    PINCTRL_PIN(43, (char *)"GPP_D16"),
++    PINCTRL_PIN(44, (char *)"GPP_D17"),
++    PINCTRL_PIN(45, (char *)"GPP_D18"),
++    PINCTRL_PIN(46, (char *)"GPP_D19"),
++    PINCTRL_PIN(47, (char *)"GPP_D20"),
++    PINCTRL_PIN(48, (char *)"GPP_D21"),
++    PINCTRL_PIN(49, (char *)"GPP_D22"),
++    PINCTRL_PIN(50, (char *)"GPP_D23"),
++    PINCTRL_PIN(51, (char *)"GPP_D24"),
++    PINCTRL_PIN(52, (char *)"GPP_D25"),
++    PINCTRL_PIN(53, (char *)"GPP_ISDI3C1_CLK_LPBK"),
++    /* vGPIO (54..71, pad cfg offset 0x0B60) */
++    PINCTRL_PIN(54, (char *)"GPP_VGPIO0"),
++    PINCTRL_PIN(55, (char *)"GPP_VGPIO5"),
++    PINCTRL_PIN(56, (char *)"GPP_VGPIO30"),
++    PINCTRL_PIN(57, (char *)"GPP_VGPIO31"),
++    PINCTRL_PIN(58, (char *)"GPP_VGPIO32"),
++    PINCTRL_PIN(59, (char *)"GPP_VGPIO33"),
++    PINCTRL_PIN(60, (char *)"GPP_VGPIO34"),
++    PINCTRL_PIN(61, (char *)"GPP_VGPIO35"),
++    PINCTRL_PIN(62, (char *)"GPP_VGPIO36"),
++    PINCTRL_PIN(63, (char *)"GPP_VGPIO37"),
++    PINCTRL_PIN(64, (char *)"GPP_VGPIO40"),
++    PINCTRL_PIN(65, (char *)"GPP_VGPIO41"),
++    PINCTRL_PIN(66, (char *)"GPP_VGPIO42"),
++    PINCTRL_PIN(67, (char *)"GPP_VGPIO43"),
++    PINCTRL_PIN(68, (char *)"GPP_VGPIO44"),
++    PINCTRL_PIN(69, (char *)"GPP_VGPIO45"),
++    PINCTRL_PIN(70, (char *)"GPP_VGPIO46"),
++    PINCTRL_PIN(71, (char *)"GPP_VGPIO47"),
++};
++
++static struct intel_padgroup ptl_comm5_gpps[] = {
++    PTL_GPP(0, 0, 26, 0),       /* GPP_B (0x1B pads @ 0x0800) */
++    PTL_GPP(1, 27, 53, 27),     /* GPP_D (0x1B pads @ 0x09B0) */
++    PTL_GPP(2, 54, 71, 54),     /* vGPIO (0x12 pads @ 0x0B60) */
++};
++
++struct ptl_community_desc {
++    UInt32 uid;
++    const char *name;
++    const struct pinctrl_pin_desc *pins;
++    size_t npins;
++    struct intel_community community;
++};
++
++static const struct ptl_community_desc ptl_community_table[] = {
++    { 0, "Community0", ptl_comm0_pins, ARRAY_SIZE(ptl_comm0_pins), PTL_COMMUNITY(0, 47, ptl_comm0_gpps) },
++    { 1, "Community1", ptl_comm1_pins, ARRAY_SIZE(ptl_comm1_pins), PTL_COMMUNITY(0, 50, ptl_comm1_gpps) },
++    { 3, "Community3", ptl_comm3_pins, ARRAY_SIZE(ptl_comm3_pins), PTL_COMMUNITY(0, 84, ptl_comm3_gpps) },
++    { 4, "Community4", ptl_comm4_pins, ARRAY_SIZE(ptl_comm4_pins), PTL_COMMUNITY(0, 7,  ptl_comm4_gpps) },
++    { 5, "Community5", ptl_comm5_pins, ARRAY_SIZE(ptl_comm5_pins), PTL_COMMUNITY(0, 71, ptl_comm5_gpps) },
++};
++
++class VoodooGPIOPantherLake : public VoodooGPIOIntel {
++    OSDeclareDefaultStructors(VoodooGPIOPantherLake);
++
++private:
++    struct intel_community communityInstance;
++
++    static UInt16 readLE16(const UInt8 *p);
++    static UInt32 readLE32(const UInt8 *p);
++    static UInt64 readLE64(const UInt8 *p);
++
++    bool parseACPIUid(IOACPIPlatformDevice *acpi, UInt32 &uid);
++    bool installMemoryFromCRS(IOACPIPlatformDevice *acpi);
++    bool validateHardwareLayout(IOACPIPlatformDevice *acpi, size_t expectedPins);
++
++public:
++    bool start(IOService *provider) override;
++};
++
++#endif /* VoodooGPIOPantherLake_hpp */
+diff --git a/VoodooGPIO/VoodooGPIOIntel.cpp b/VoodooGPIO/VoodooGPIOIntel.cpp
+index 6646675..c3e8914 100644
+--- a/VoodooGPIO/VoodooGPIOIntel.cpp
++++ b/VoodooGPIO/VoodooGPIOIntel.cpp
+@@ -122,6 +122,12 @@ bool VoodooGPIOIntel::intel_pad_owned_by_host(unsigned pin) {
+     if (!community->padown_offset)
+         return true;
+ 
++    /* Panther Lake and newer (REVID >= 0x110) allocate one 32-bit PAD_OWN register per pad */
++    if (community->features & PINCTRL_FEATURE_3BIT_PAD_OWN) {
++        padown = community->regs + community->padown_offset + pin_to_padno(community, pin) * 4;
++        return !(readl(padown) & 7);
++    }
++
+     padgrp = intel_community_get_padgroup(community, pin);
+     if (!padgrp)
+         return false;
+@@ -668,6 +674,9 @@ bool VoodooGPIOIntel::start(IOService *provider) {
+                 community->features |= PINCTRL_FEATURE_DEBOUNCE;
+                 community->features |= PINCTRL_FEATURE_1K_PD;
+             }
++            if (rev >= 0x110) {
++                community->features |= PINCTRL_FEATURE_3BIT_PAD_OWN;
++            }
+         }
+ 
+         /* Read offset of the pad configuration registers */
+diff --git a/VoodooGPIO/VoodooGPIOIntel.hpp b/VoodooGPIO/VoodooGPIOIntel.hpp
+index 6e2aa65..f4a791b 100644
+--- a/VoodooGPIO/VoodooGPIOIntel.hpp
++++ b/VoodooGPIO/VoodooGPIOIntel.hpp
+@@ -136,6 +136,7 @@ struct intel_pinctrl_context {
+ /* Additional features supported by the hardware */
+ #define PINCTRL_FEATURE_DEBOUNCE    1
+ #define PINCTRL_FEATURE_1K_PD       2
++#define PINCTRL_FEATURE_3BIT_PAD_OWN 4
+ 
+ /**
+  * PIN_GROUP - Declare a pin group

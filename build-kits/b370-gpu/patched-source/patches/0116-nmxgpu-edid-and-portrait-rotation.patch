@@ -1,0 +1,328 @@
+Subject: [PATCH 0116] NMXGPU display: expose real eDP EDID via DDC and add native portrait 270/90 rotation support
+
+ONEXPLAYER X2 uses a native portrait 1600x2560 @ 120Hz eDP panel (HSX0A23 / YHBX1P23, 150mm x 230mm).
+Confirmed hardware mount: native bottom is on the LEFT (BIOS Display Policy = Left Rotation), so 270 deg CW
+(= 90 deg CCW, NVRAM meowxe3-rotate=270) turns native portrait into upright 2560x1600 landscape.
+Intel Xe3 Display 30.00 hardware does NOT support 90/270-degree display plane scanout rotation
+(drm-kmod intel_fb.c: intel_fb_supports_90_270_rotation() returns false for DISPLAY_VER >= 13).
+
+Stock MeowXE3-1.0.13 also omits DDC EDID delivery (hasDDCConnect/getDDCBlock), causing macOS IODisplay
+to ignore DisplayVendorID-2278/DisplayProductID-a23 overrides and report generic 0x756e6b6e/0x717.
+
+This patch adds three coordinated layers:
+1. Real EDID delivery from DRM connector->edid_blob_ptr through nmx_fb_info -> NMXGPUFB::hasDDCConnect(),
+   NMXGPUFB::getDDCBlock(), and kConnectionSupportsHLDDCSense so macOS identifies HSX0A23 (0x2278/0x0A23)
+   and loads DisplayVendorID-2278/DisplayProductID-a23 overrides.
+2. Layer B (macOS WindowServer Metal rotation): publishes IOFBScalerInfo (kIOScaleCanRotate) and honors
+   optional NVRAM meowxe3-fb-transform (5 = kIOFBRotate270 [ONEXPLAYER X2], 3 = kIOFBRotate90, 6 = 180)
+   on IOFBTransform so SkyLight rotates in Metal with zero CPU transpose cost.
+3. Layer C (driver-side virtual landscape via NVRAM meowxe3-rotate=270|90|180): keeps Xe3 Pipe A scanning
+   out physical 1600x2560 linear stolen memory while advertising pure native logical 2560x1600 @ 120Hz to
+   macOS, WindowServer, LoginWindow, and NMXAGDC (NVRMTiming), encoding rotation flags in
+   NVRMVramRequest::flags for NMXAccel's 16x16 L1-staged WC tiled transpose copy (companion patch 0066).
+
+Applies to: gpu-port/xkpi after MeowXE3 0051..0113 + 0115.
+diff --git a/gpu-port/xkpi/bsdcompat/include/nmx_port.h b/gpu-port/xkpi/bsdcompat/include/nmx_port.h
+--- a/gpu-port/xkpi/bsdcompat/include/nmx_port.h
++++ b/gpu-port/xkpi/bsdcompat/include/nmx_port.h
+@@ -23,6 +23,9 @@
+     uint64_t kva;                       /* its kernel mapping */
+     uint32_t pclk_khz;                  /* timing of the largest output's mode */
+     uint32_t htotal, vtotal, hsync_start, hsync_end, vsync_start, vsync_end;
++    /* Raw EDID captured from the primary connector's edid_blob_ptr (up to 4 x 128-byte blocks) */
++    uint32_t edid_len;
++    uint8_t  edid[512];
+ };
+ /* before the driver attaches: settings the bridge needs from the driver (scan-out buffers in contiguous VRAM) */
+ void nmx_fb_before_attach(void);
+diff --git a/gpu-port/xkpi/bsdcompat/include/nmxxnu/nmx_port.h b/gpu-port/xkpi/bsdcompat/include/nmxxnu/nmx_port.h
+--- a/gpu-port/xkpi/bsdcompat/include/nmxxnu/nmx_port.h
++++ b/gpu-port/xkpi/bsdcompat/include/nmxxnu/nmx_port.h
+@@ -23,6 +23,9 @@
+     uint64_t kva;                       /* its kernel mapping */
+     uint32_t pclk_khz;                  /* timing of the largest output's mode */
+     uint32_t htotal, vtotal, hsync_start, hsync_end, vsync_start, vsync_end;
++    /* Raw EDID captured from the primary connector's edid_blob_ptr (up to 4 x 128-byte blocks) */
++    uint32_t edid_len;
++    uint8_t  edid[512];
+ };
+ /* before the driver attaches: settings the bridge needs from the driver (scan-out buffers in contiguous VRAM) */
+ void nmx_fb_before_attach(void);
+diff --git a/gpu-port/xkpi/override/src/nmx_fb_bridge.c b/gpu-port/xkpi/override/src/nmx_fb_bridge.c
+--- a/gpu-port/xkpi/override/src/nmx_fb_bridge.c
++++ b/gpu-port/xkpi/override/src/nmx_fb_bridge.c
+@@ -23,6 +23,7 @@
+ #include <drm/drm_fourcc.h>
+ #include <drm/drm_framebuffer.h>
+ #include <drm/drm_modes.h>
++#include <drm/drm_connector.h>
+ #include <drm/drm_crtc.h>
+ #include <drm/drm_file.h>
+ #include <drm/drm_gem.h>
+@@ -195,6 +196,7 @@
+     struct drm_device *drm = drm_of(dev);
+     struct drm_mode_set *ms;
+     const struct drm_display_mode *best = NULL;
++    struct drm_connector *best_conn = NULL;
+     int slot = -1, err;
+ 
+     memset(out, 0, sizeof(*out));
+@@ -226,8 +228,10 @@
+     mutex_lock(&fb->client.modeset_mutex);
+     drm_client_for_each_modeset(ms, &fb->client)
+         if (ms->mode != NULL && (best == NULL ||
+-            (u64)ms->mode->hdisplay * ms->mode->vdisplay > (u64)best->hdisplay * best->vdisplay))
++            (u64)ms->mode->hdisplay * ms->mode->vdisplay > (u64)best->hdisplay * best->vdisplay)) {
+             best = ms->mode;
++            best_conn = (ms->num_connectors > 0 && ms->connectors != NULL) ? ms->connectors[0] : NULL;
++        }
+     if (best != NULL) {
+         out->width = best->hdisplay;
+         out->height = best->vdisplay;
+@@ -238,6 +242,15 @@
+         out->hsync_end = best->hsync_end;
+         out->vsync_start = best->vsync_start;
+         out->vsync_end = best->vsync_end;
++    }
++    if (best_conn != NULL && best_conn->edid_blob_ptr != NULL &&
++        best_conn->edid_blob_ptr->data != NULL && best_conn->edid_blob_ptr->length >= 128) {
++        size_t elen = best_conn->edid_blob_ptr->length;
++        if (elen > sizeof(out->edid))
++            elen = sizeof(out->edid);
++        elen &= ~(size_t)127; /* whole 128-byte EDID blocks */
++        memcpy(out->edid, best_conn->edid_blob_ptr->data, elen);
++        out->edid_len = (uint32_t)elen;
+     }
+     mutex_unlock(&fb->client.modeset_mutex);
+     if (best == NULL) {
+diff --git a/gpu-port/xkpi/xnu/nmx_fb.cpp b/gpu-port/xkpi/xnu/nmx_fb.cpp
+--- a/gpu-port/xkpi/xnu/nmx_fb.cpp
++++ b/gpu-port/xkpi/xnu/nmx_fb.cpp
+@@ -51,6 +51,12 @@
+  * accelerator's nmxDisplayReady (xnu/nmx_kext.cpp) instead of at the publish.
+  */
+ #define NVRM_VRAM_ABI_VERSION 2u
++/* Encoded in NVRMVramRequest::flags for nvScanoutInfo / nmxScanoutBack (companion NMXAccel patch 0066) */
++#define NMX_SCANOUT_ROT_SHIFT 8u
++#define NMX_SCANOUT_ROT_MASK  (3u << NMX_SCANOUT_ROT_SHIFT)
++#define NMX_SCANOUT_ROT_90    (1u << NMX_SCANOUT_ROT_SHIFT)  /* 90 deg CW image (panel mounted 90 CCW) */
++#define NMX_SCANOUT_ROT_270   (2u << NMX_SCANOUT_ROT_SHIFT)  /* 270 deg CW / 90 CCW image (ONEXPLAYER X2 Left Rotation) */
++#define NMX_SCANOUT_ROT_180   (3u << NMX_SCANOUT_ROT_SHIFT)  /* 180 deg inverted */
+ struct NVRMVramRequest {
+     unsigned int version, flags;
+     unsigned long long size, actualSize, phys;
+@@ -236,6 +242,12 @@
+     NMXBacklightHandler *fBacklight = nullptr;  /* MeowXE3: the panel's brightness control (NMXBacklightHandler) */
+     volatile bool fStopping = false;
+     int fFlags = 0;
++    uint32_t fRotateDeg = 0;                /* Layer C: NVRAM meowxe3-rotate (0, 90, 180, 270; X2 = 270) */
++    uint32_t fLogWidth = 0;                 /* logical width presented to macOS (swapped when 90/270) */
++    uint32_t fLogHeight = 0;                /* logical height presented to macOS (swapped when 90/270) */
++    uint32_t fLogPitch = 0;                 /* logical XRGB8888 bytesPerRow */
++    uint32_t fRotFlags = 0;                 /* NMX_SCANOUT_ROT_* passed to NMXAccel */
++    uint64_t fFbTransform = 0;              /* Layer B: optional initial IOFBTransform (NVRAM meowxe3-fb-transform) */
+     IOService *fAccel = nullptr;            /* 0x200: the accelerator that armed this head (retained) */
+     volatile UInt32 fOpenedOnce = 0;
+     bool fFlipFailLogged = false;
+@@ -323,6 +335,27 @@
+         if (fFlags & kFbNoPower)
+             FBLOG("nullmoth-fbflags: no power driver for the framebuffer");
+         fInfo = info;
++        /* Layer C: driver-side virtual landscape rotation (NVRAM meowxe3-rotate = 270 | 90 | 180; ONEXPLAYER X2 = 270) */
++        int rot = nmx_xnu_nvram_int("meowxe3-rotate");
++        if (rot == 90 || rot == 180 || rot == 270)
++            fRotateDeg = (uint32_t)rot;
++        if (fRotateDeg == 90 || fRotateDeg == 270) {
++            fLogWidth = info.height;
++            fLogHeight = info.width;
++            fLogPitch = (fLogWidth * 4u + 63u) & ~63u;
++            fRotFlags = (fRotateDeg == 90) ? NMX_SCANOUT_ROT_90 : NMX_SCANOUT_ROT_270;
++            FBLOG("portrait->landscape rotation %u deg active: physical %ux%u (pitch %u) -> logical %ux%u (pitch %u)",
++                  fRotateDeg, info.width, info.height, info.pitch, fLogWidth, fLogHeight, fLogPitch);
++        } else {
++            fLogWidth = info.width;
++            fLogHeight = info.height;
++            fLogPitch = info.pitch;
++            fRotFlags = (fRotateDeg == 180) ? NMX_SCANOUT_ROT_180 : 0u;
++        }
++        /* Layer B: optional initial macOS WindowServer IOFBTransform (5=kIOFBRotate270 [X2], 3=kIOFBRotate90, 6=180) */
++        int xform = nmx_xnu_nvram_int("meowxe3-fb-transform");
++        if (fRotateDeg == 0 && (xform == 3 || xform == 5 || xform == 6))
++            fFbTransform = (uint64_t)(xform & 0x7);
+         if (info.pclk_khz && info.htotal && info.vtotal) {
+             uint64_t mhz = (uint64_t)info.pclk_khz * 1000000ull / ((uint64_t)info.htotal * info.vtotal);   /* milli-Hz */
+             if (mhz >= 20000 && mhz <= 500000) {
+@@ -349,15 +382,28 @@
+             setProperty("IOFBDependentIndex", 0ULL, 32);
+             setProperty("IOFBMemorySize", (unsigned long long)(1ull << 30), 64);
+             setProperty("built-in", kOSBooleanTrue);
+-            nmxVramReserve(((unsigned long long)fInfo.pitch * fInfo.height * 65 / 64 + PAGE_SIZE - 1) &
+-                           ~(unsigned long long)(PAGE_SIZE - 1));
++            unsigned long long physBytes = (unsigned long long)fInfo.pitch * fInfo.height;
++            unsigned long long logBytes = (unsigned long long)fLogPitch * fLogHeight;
++            unsigned long long slotBase = logBytes > physBytes ? logBytes : physBytes;
++            nmxVramReserve((slotBase * 65 / 64 + PAGE_SIZE - 1) & ~(unsigned long long)(PAGE_SIZE - 1));
+             /* NVRMTiming: the record NMXAGDC's link-configuration answers (AGDC K5) read, as NMXVGAFB and NVRMFB
+                publish it: magic, pixel clock (Hz), h active/sync start/sync end/total, the same four vertically,
+                refresh (mHz), sync polarities */
+             if (fInfo.pclk_khz && fInfo.htotal && fInfo.vtotal) {
+                 uint32_t mhz = (uint32_t)((uint64_t)fInfo.pclk_khz * 1000000ull / ((uint64_t)fInfo.htotal * fInfo.vtotal));
+-                UInt32 k5[13] = { 0x4b350001u, fInfo.pclk_khz * 1000u, fInfo.width, fInfo.hsync_start, fInfo.hsync_end,
+-                                  fInfo.htotal, fInfo.height, fInfo.vsync_start, fInfo.vsync_end, fInfo.vtotal, mhz, 1u, 1u };
++                bool swapped = (fRotateDeg == 90 || fRotateDeg == 270);
++                UInt32 k5[13] = {
++                    0x4b350001u, fInfo.pclk_khz * 1000u,
++                    swapped ? fInfo.height      : fInfo.width,
++                    swapped ? fInfo.vsync_start : fInfo.hsync_start,
++                    swapped ? fInfo.vsync_end   : fInfo.hsync_end,
++                    swapped ? fInfo.vtotal      : fInfo.htotal,
++                    swapped ? fInfo.width       : fInfo.height,
++                    swapped ? fInfo.hsync_start : fInfo.vsync_start,
++                    swapped ? fInfo.hsync_end   : fInfo.vsync_end,
++                    swapped ? fInfo.htotal      : fInfo.vtotal,
++                    mhz, 1u, 1u
++                };
+                 if (OSData *k5d = OSData::withBytes(k5, sizeof k5)) { setProperty("NVRMTiming", k5d); k5d->release(); }
+                 nmx_trace("publish: accel: NVRMTiming refresh (mHz)", (long)mhz);
+             }
+@@ -365,6 +411,20 @@
+             setProperty("IOFBDependentID", pci->getRegistryEntryID(), 64);
+             setProperty("IOFBDependentIndex", 0ULL, 32);
+         }
++        /* Layer B: advertise scaler rotation capability so macOS allows WindowServer rotation (IOFBTransform) */
++        {
++            IODisplayScalerInformation si;
++            bzero(&si, sizeof(si));
++            si.scalerFeatures = kIOScaleCanRotate;
++            uint32_t maxDim = fInfo.width > fInfo.height ? fInfo.width : fInfo.height;
++            si.maxHorizontalPixels = maxDim;
++            si.maxVerticalPixels = maxDim;
++            if (OSData *sd = OSData::withBytes(&si, sizeof(si))) { setProperty(kIOFBScalerInfoKey, sd); sd->release(); }
++            if (fFbTransform)
++                setProperty("IOFBTransform", fFbTransform, 64);
++        }
++        if (fInfo.edid_len >= 128)
++            FBLOG("captured panel EDID (%u bytes) for DDC/IODisplay", fInfo.edid_len);
+         /* MeowXE3: before IOFramebuffer::start - IOFramebuffer::open looks for a "backlight" service */
+         {
+             int level = -1;
+@@ -400,8 +460,9 @@
+             registerPowerDriver(this, (fFlags & kFbIOGraphicsPower) ? kFbPowerStates3 : kFbPowerStates,
+                                 (fFlags & kFbIOGraphicsPower) ? 3 : 2);
+         nmx_trace("publish: start: done", 0);
+-        FBLOG("framebuffer %ux%u at %u.%02u Hz", fInfo.width, fInfo.height, fRefresh16 >> 16,
+-              ((fRefresh16 & 0xFFFF) * 100) >> 16);
++        FBLOG("framebuffer %ux%u (physical %ux%u, rot %u deg) at %u.%02u Hz",
++              fLogWidth, fLogHeight, fInfo.width, fInfo.height, fRotateDeg,
++              fRefresh16 >> 16, ((fRefresh16 & 0xFFFF) * 100) >> 16);
+         return true;
+     }
+ 
+@@ -481,6 +542,7 @@
+             r->kva = (void *)(uintptr_t)kva; r->phys = 0;
+             r->actualSize = (unsigned long long)pitch * fInfo.height;
+             r->width = fInfo.width; r->height = fInfo.height; r->pitch = pitch;
++            r->flags = fRotFlags;
+             return kIOReturnSuccess;
+         }
+         if (fn->isEqualTo("nmxScanoutFlip")) {
+@@ -502,6 +564,7 @@
+             r->phys = fInfo.phys;
+             r->actualSize = (unsigned long long)fInfo.pitch * fInfo.height;
+             r->width = fInfo.width; r->height = fInfo.height; r->pitch = fInfo.pitch;
++            r->flags = fRotFlags;
+             return kIOReturnSuccess;
+         }
+         return IOFramebuffer::callPlatformFunction(fn, wait, p1, p2, p3, p4);
+@@ -519,8 +582,8 @@
+     IOReturn getInformationForDisplayMode(IODisplayModeID mode, IODisplayModeInformation *info) override {
+         if (mode != 1 || !info) return kIOReturnBadArgument;
+         bzero(info, sizeof(*info));
+-        info->nominalWidth = fInfo.width;
+-        info->nominalHeight = fInfo.height;
++        info->nominalWidth = fLogWidth;
++        info->nominalHeight = fLogHeight;
+         info->refreshRate = fRefresh16;
+         info->flags = kDisplayModeValidFlag | kDisplayModeSafeFlag | kDisplayModeDefaultFlag;
+         return kIOReturnSuccess;
+@@ -530,7 +593,7 @@
+                                  IOPixelInformation *pi) override {
+         if (mode != 1 || depth != 0 || aperture != kIOFBSystemAperture || !pi) return kIOReturnUnsupportedMode;
+         bzero(pi, sizeof(*pi));
+-        pi->bytesPerRow = fInfo.pitch;
++        pi->bytesPerRow = fLogPitch;
+         pi->bitsPerPixel = 32;
+         pi->pixelType = kIORGBDirectPixels;
+         pi->componentCount = 3;
+@@ -539,8 +602,8 @@
+         pi->componentMasks[1] = 0x0000FF00;
+         pi->componentMasks[2] = 0x000000FF;
+         strlcpy(pi->pixelFormat, IO32BitDirectPixels, sizeof(pi->pixelFormat));
+-        pi->activeWidth = fInfo.width;
+-        pi->activeHeight = fInfo.height;
++        pi->activeWidth = fLogWidth;
++        pi->activeHeight = fLogHeight;
+         return kIOReturnSuccess;
+     }
+     IOReturn getCurrentDisplayMode(IODisplayModeID *mode, IOIndex *depth) override {
+@@ -556,14 +619,28 @@
+         if (!t.pclk_khz || t.htotal <= t.width || t.vtotal <= t.height) return kIOReturnSuccess;
+         IODetailedTimingInformationV2 &d = info->detailedInfo.v2;
+         d.pixelClock = d.minPixelClock = d.maxPixelClock = (uint64_t)t.pclk_khz * 1000;
+-        d.horizontalActive = t.width;
+-        d.horizontalBlanking = t.htotal - t.width;
+-        d.horizontalSyncOffset = t.hsync_start > t.width ? t.hsync_start - t.width : 0;
+-        d.horizontalSyncPulseWidth = t.hsync_end > t.hsync_start ? t.hsync_end - t.hsync_start : 0;
+-        d.verticalActive = t.height;
+-        d.verticalBlanking = t.vtotal - t.height;
+-        d.verticalSyncOffset = t.vsync_start > t.height ? t.vsync_start - t.height : 0;
+-        d.verticalSyncPulseWidth = t.vsync_end > t.vsync_start ? t.vsync_end - t.vsync_start : 0;
++        if (fRotateDeg == 90 || fRotateDeg == 270) {
++            /* Layer C: present a pure native landscape timing so macOS never double-rotates */
++            d.horizontalActive = t.height;
++            d.horizontalBlanking = t.vtotal - t.height;
++            d.horizontalSyncOffset = t.vsync_start > t.height ? t.vsync_start - t.height : 0;
++            d.horizontalSyncPulseWidth = t.vsync_end > t.vsync_start ? t.vsync_end - t.vsync_start : 0;
++            d.verticalActive = t.width;
++            d.verticalBlanking = t.htotal - t.width;
++            d.verticalSyncOffset = t.hsync_start > t.width ? t.hsync_start - t.width : 0;
++            d.verticalSyncPulseWidth = t.hsync_end > t.hsync_start ? t.hsync_end - t.hsync_start : 0;
++        } else {
++            d.horizontalActive = t.width;
++            d.horizontalBlanking = t.htotal - t.width;
++            d.horizontalSyncOffset = t.hsync_start > t.width ? t.hsync_start - t.width : 0;
++            d.horizontalSyncPulseWidth = t.hsync_end > t.hsync_start ? t.hsync_end - t.hsync_start : 0;
++            d.verticalActive = t.height;
++            d.verticalBlanking = t.vtotal - t.height;
++            d.verticalSyncOffset = t.vsync_start > t.height ? t.vsync_start - t.height : 0;
++            d.verticalSyncPulseWidth = t.vsync_end > t.vsync_start ? t.vsync_end - t.vsync_start : 0;
++        }
++        d.horizontalSyncConfig = kIOSyncPositivePolarity;
++        d.verticalSyncConfig = kIOSyncPositivePolarity;
+         info->flags = kIODetailedTimingValid;
+         return kIOReturnSuccess;
+     }
+@@ -630,7 +707,23 @@
+         if (attribute == kIOWindowServerActiveAttribute) { if (value) *value = 1; return kIOReturnSuccess; }
+         return IOFramebuffer::getAttribute(attribute, value);
+     }
++    bool hasDDCConnect(IOIndex connectIndex) override {
++        return connectIndex == 0 && fInfo.edid_len >= 128;
++    }
++    IOReturn getDDCBlock(IOIndex connectIndex, UInt32 blockNumber, IOSelect blockType,
++                         IOOptionBits, UInt8 *data, IOByteCount *length) override {
++        if (connectIndex != 0 || blockType != kIODDCBlockTypeEDID || !data || !length)
++            return kIOReturnBadArgument;
++        if (blockNumber < 1 || fInfo.edid_len < blockNumber * 128u)
++            return kIOReturnUnsupported;
++        IOByteCount want = *length < 128 ? *length : 128;
++        memcpy(data, fInfo.edid + (blockNumber - 1u) * 128u, want);
++        *length = want;
++        return kIOReturnSuccess;
++    }
+     IOReturn getAttributeForConnection(IOIndex idx, IOSelect attr, uintptr_t *value) override {
++        if (idx == 0 && attr == kConnectionSupportsHLDDCSense)
++            return fInfo.edid_len >= 128 ? kIOReturnSuccess : kIOReturnUnsupported;
+         if (idx != 0 || !value) return kIOReturnBadArgument;
+         switch (attr) {
+         case kConnectionEnable: case kConnectionCheckEnable: *value = 1; return kIOReturnSuccess;

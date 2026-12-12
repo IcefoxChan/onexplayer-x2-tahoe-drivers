@@ -1,0 +1,68 @@
+Subject: [PATCH 0114] drm-kmod: extend Xe3 bring-up safe-display (PSR/FBC/DC off) to Panther Lake display 30.00
+
+MeowXE3 patch 0052 added NMX_WCL_SAFE_DISPLAY to disable PSR, FBC and DC5/DC6 by default on Wildcat Lake
+(display IP 30.02), leaving Panther Lake (display IP 30.00, e.g. Arc B370 8086:B081) with Linux 6.14 defaults
+(enable_psr=-1, enable_fbc=-1, enable_dc=-1).
+
+On the ONEXPLAYER X2 (1600x2560 @ 120Hz DRR eDP panel HSX0A23, Panther Lake display 30.00):
+- FBC allocates stolen-memory CFB space, competing with NMXGPU's 3x 15.625 MiB (46.875 MiB) stolen scanout ring;
+- PSR/PSR2 selective-fetch can stall MMIO page flips on 120Hz/60Hz DRR eDP panels;
+- DC5/DC6 power states depend on i915/xe3lpd_dmc.bin (which was omitted from MeowXE3-1.0.13.zip).
+
+This patch widens the bring-up guard to DISPLAY_VERx100(display) == 3000 || DISPLAY_VERx100(display) == 3002
+and adds a runtime NVRAM override (meowxe3-allow-psr-fbc-dc=1 re-enables Linux defaults without rebuilding).
+
+Applies to: freebsd/drm-kmod @ c16de0f9 + ericek 0001 + MeowXE3 drm-kmod patches (0052..0109).
+diff --git a/drivers/gpu/drm/i915/display/intel_display_device.c b/drivers/gpu/drm/i915/display/intel_display_device.c
+--- a/drivers/gpu/drm/i915/display/intel_display_device.c
++++ b/drivers/gpu/drm/i915/display/intel_display_device.c
+@@ -1710,23 +1710,35 @@
+ 		 DISPLAY_RUNTIME_INFO(display)->ip.rel,
+ 		 step != STEP_NONE ? intel_step_name(step) : "N/A");
+ 
++	/*
++	 * NullMoth / MeowXE3 Xe3 bring-up: keep PSR, FBC and DC5/DC6 off on BOTH Panther Lake
++	 * (display 30.00) and Wildcat Lake (display 30.02) unless explicitly turned back on via
++	 * NVRAM meowxe3-allow-psr-fbc-dc=1 (or build with -DNMX_WCL_SAFE_DISPLAY=0).
++	 * On PTL 1600x2560@120Hz eDP, keeping FBC off also preserves DSM stolen memory for
++	 * triple-buffered 15.625 MiB scanout slots.
++	 */
+ #ifndef NMX_WCL_SAFE_DISPLAY
+ #define NMX_WCL_SAFE_DISPLAY 1
+ #endif
+-	/*
+-	 * NullMoth Wildcat Lake bring-up: keep PSR, FBC and DC5/DC6 off on display 30.02 while the
+-	 * backport is new, unless they were set explicitly. Build with -DNMX_WCL_SAFE_DISPLAY=0 to drop.
+-	 */
+-	if (NMX_WCL_SAFE_DISPLAY && DISPLAY_VERx100(display) == 3002) {
+-		if (display->params.enable_psr < 0)
+-			display->params.enable_psr = 0;
+-		if (display->params.enable_fbc < 0)
+-			display->params.enable_fbc = 0;
+-		if (display->params.enable_dc < 0)
+-			display->params.enable_dc = 0;
+-		drm_info(display->drm, "WCL bring-up: PSR %d, FBC %d, DC %d\n",
+-			 display->params.enable_psr, display->params.enable_fbc,
+-			 display->params.enable_dc);
++	{
++		extern int nmx_xnu_nvram_int(const char *key);
++		int safe_disp = NMX_WCL_SAFE_DISPLAY;
++		if (nmx_xnu_nvram_int("meowxe3-allow-psr-fbc-dc") == 1)
++			safe_disp = 0;
++		if (safe_disp && (DISPLAY_VERx100(display) == 3000 ||
++				  DISPLAY_VERx100(display) == 3002)) {
++			if (display->params.enable_psr < 0)
++				display->params.enable_psr = 0;
++			if (display->params.enable_fbc < 0)
++				display->params.enable_fbc = 0;
++			if (display->params.enable_dc < 0)
++				display->params.enable_dc = 0;
++			drm_info(display->drm, "Xe3 %u.%02u bring-up: PSR %d, FBC %d, DC %d\n",
++				 DISPLAY_RUNTIME_INFO(display)->ip.ver,
++				 DISPLAY_RUNTIME_INFO(display)->ip.rel,
++				 display->params.enable_psr, display->params.enable_fbc,
++				 display->params.enable_dc);
++		}
+ 	}
+ 
+ 	return display;

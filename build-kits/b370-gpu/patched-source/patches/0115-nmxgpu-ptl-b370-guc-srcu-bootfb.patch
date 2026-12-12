@@ -1,0 +1,218 @@
+Subject: [PATCH 0115] NMXGPU: Panther Lake B370 (8086:B081) GuC/PC error propagation, sleepable SRCU, stolen-memory bootfb guard, and model name
+
+Addresses four concrete Panther Lake (8086:B081, ONEXPLAYER X2 1600x2560@120Hz) gaps verified in MeowXE3:
+
+1. Sleepable SRCU (override/src/linux_rcu.c & fork_linux_rcu.py):
+   In ericek 0040 / MeowXE3, srcu_read_lock() -> linux_rcu_read_lock(RCU_TYPE_SLEEPABLE) still called
+   sched_pin() -> nmx_critical_enter() -> ml_set_interrupts_enabled(FALSE), holding hardware interrupts
+   disabled across the entire drm_dev_enter() reader body (including sleeping GGTT TLB invalidation fence
+   waits in ggtt_node_remove() -- the exact path behind lems-hardware/lhl-srcu-patch). Since ericek 0040
+   already stores the epoch record CPU on the thread (td_rcu_cpu[type]) and guards each epoch record with
+   nmx_record_lock() inside critical_enter()/critical_exit(), RCU_TYPE_SLEEPABLE does NOT need sched_pin()
+   held across the reader body. Skipping sched_pin()/sched_unpin() for RCU_TYPE_SLEEPABLE keeps interrupts
+   enabled and THREAD_CAN_SLEEP() == true for all SRCU readers while retaining exact grace-period safety.
+
+2. GuC upload error propagation & GuC PC elapsed-time polling (fork_xe.py):
+   Backports Mubai's verified fixes (xe-0205 / xe-0206, Linux commits 21cf47d89fba and b0ac4ef074ac) onto
+   Linux 6.14 xe_guc.c and xe_guc_pc.c:
+   - guc_wait_ucode() returns error/ETIMEDOUT instead of void;
+   - __xe_guc_upload() returns ret instead of hardcoding 0 on failure;
+   - wait_for_pc_state() bounds waits by elapsed ktime_ms_delta() and uses xe_map_memset() for pc->bo.
+
+3. Stolen-memory bootfb capacity guard for 1600x2560 triple buffering (fork_xe.py):
+   At 1600x2560 XRGB8888, one scanout buffer is 15.625 MiB (6400 * 2560). Triple buffering in nmx_fb_open()
+   needs 46.875 MiB of XE_PL_STOLEN. If initial_plane_bo() keeps the BIOS GOP framebuffer (15.625 MiB)
+   pinned in a 64 MiB BIOS DSM (56-60 MiB usable after WOPCM), peak demand reaches 62.5 MiB and steals
+   slot #3 (or slot #0 on 32 MiB BIOS DSM). When plane_config->size * 4 > stolen->size, initial_plane_bo()
+   declines retention so intel_find_initial_plane_obj() cleanly disables Pipe A before xe_ggtt_initial_clear(),
+   freeing the full DSM for NMXGPU's scanout ring. Also logs usable stolen size for bring-up diagnostics.
+
+4. PCI device model identification (xnu/nmx_kext.cpp):
+   Publishes "Intel Arc B370" for 8086:B081 (and "Intel Arc B390" for B080/B082) in System Information.
+
+Applies to: nullmoth/nvidia-macos-driver @ c104f584 + ericek 0001..0050 + MeowXE3 0051..0113.
+(Also apply 0053-ericek-linux-idr-preload-deadlock.patch for the idr_preload deadlock fix.)
+diff --git a/gpu-port/xkpi/fork_linux_rcu.py b/gpu-port/xkpi/fork_linux_rcu.py
+--- a/gpu-port/xkpi/fork_linux_rcu.py
++++ b/gpu-port/xkpi/fork_linux_rcu.py
+@@ -53,6 +53,16 @@
+ #define	NMX_RCU_REPORTS_MAX	8
+ """)
+ 
++replace_once("""	/*
++	 * Pin thread to current CPU so that the unlock code gets the
++	 * same per-CPU epoch record:
++	 */
++	sched_pin();
++""", """	/* macOS port: SRCU readers sleep by design; td_rcu_cpu + nmx_record_lock track the record without IRQ-off pinning */
++	if (type != RCU_TYPE_SLEEPABLE)
++		sched_pin();
++""")
++
+ replace_once("""	record = &DPCPU_GET(linux_epoch_record[type]);
+ 
+ 	/*
+@@ -105,7 +115,8 @@
+ 		if (cpu1 == 0) {
+ 			printf("NullMoth xkpi: rcu_read_unlock(%u) with no record "
+ 			    "(tid %d)\\n", type, ts->task_thread->td_tid);
+-			sched_unpin();
++			if (type != RCU_TYPE_SLEEPABLE)
++				sched_unpin();
+ 			return;
+ 		}
+ 		record = &DPCPU_ID_GET(cpu1 - 1, linux_epoch_record[type]);
+@@ -136,6 +147,15 @@
+ 	critical_exit();
+ """)
+ 
++replace_once("""	critical_exit();
++
++	sched_unpin();
++}""", """	critical_exit();
++
++	if (type != RCU_TYPE_SLEEPABLE)
++		sched_unpin();
++}""")
++
+ replace_func("linux_synchronize_rcu_cb(ck_epoch_t *epoch __unused, ck_epoch_record_t *epoch_record, void *arg __unused)\n", r"""
+ /*
+  * macOS port: what a grace period waits on, printed once when the wait
+@@ -242,7 +262,8 @@
+ 		critical_exit();
+ 		ts->rcu_recurse[type] = 0;
+ 		td->td_rcu_cpu[type] = 0;
+-		sched_unpin();
++		if (type != RCU_TYPE_SLEEPABLE)
++			sched_unpin();
+ 	}
+ }
+ 
+diff --git a/gpu-port/xkpi/override/src/linux_rcu.c b/gpu-port/xkpi/override/src/linux_rcu.c
+--- a/gpu-port/xkpi/override/src/linux_rcu.c
++++ b/gpu-port/xkpi/override/src/linux_rcu.c
+@@ -216,11 +216,9 @@
+ 	if (++(ts->rcu_recurse[type]) != 1)
+ 		return;
+ 
+-	/*
+-	 * Pin thread to current CPU so that the unlock code gets the
+-	 * same per-CPU epoch record:
+-	 */
+-	sched_pin();
++	/* macOS port: SRCU readers sleep by design; td_rcu_cpu + nmx_record_lock track the record without IRQ-off pinning */
++	if (type != RCU_TYPE_SLEEPABLE)
++		sched_pin();
+ 
+ 	record = &DPCPU_GET(linux_epoch_record[type]);
+ 
+@@ -269,7 +267,8 @@
+ 		if (cpu1 == 0) {
+ 			printf("NullMoth xkpi: rcu_read_unlock(%u) with no record "
+ 			    "(tid %d)\n", type, ts->task_thread->td_tid);
+-			sched_unpin();
++			if (type != RCU_TYPE_SLEEPABLE)
++				sched_unpin();
+ 			return;
+ 		}
+ 		record = &DPCPU_ID_GET(cpu1 - 1, linux_epoch_record[type]);
+@@ -299,7 +298,8 @@
+ 	nmx_record_unlock(record);
+ 	critical_exit();
+ 
+-	sched_unpin();
++	if (type != RCU_TYPE_SLEEPABLE)
++		sched_unpin();
+ }
+ 
+ bool
+@@ -550,7 +550,8 @@
+ 		critical_exit();
+ 		ts->rcu_recurse[type] = 0;
+ 		td->td_rcu_cpu[type] = 0;
+-		sched_unpin();
++		if (type != RCU_TYPE_SLEEPABLE)
++			sched_unpin();
+ 	}
+ }
+ 
+diff --git a/gpu-port/xkpi/fork_xe.py b/gpu-port/xkpi/fork_xe.py
+--- a/gpu-port/xkpi/fork_xe.py
++++ b/gpu-port/xkpi/fork_xe.py
+@@ -258,6 +258,56 @@
+      "extern int nmx_fb_want_stolen;\t/* override/src/nmx_fb_bridge.c */\n\nint xe_bo_dumb_create(struct drm_file *file_priv,\n", 1),
+ ])
+ 
++# Panther Lake B370 (8086:B081) bring-up hardening:
++# 1. GuC upload error propagation (adapted from Mubai xe-0205): propagate RSA/DMA/auth failures instead of returning 0.
++edit("xe_guc.c", [
++    ("static void guc_wait_ucode(struct xe_guc *guc)\n",
++     "static int guc_wait_ucode(struct xe_guc *guc)\n", 1),
++    ("\t\t\t  before_freq, status, count);\n\t}\n}\n\nstatic int __xe_guc_upload(",
++     "\t\t\t  before_freq, status, count);\n\t}\n\treturn load_done == 1 ? 0 : (load_done < 0 ? load_done : -ETIMEDOUT);\n}\n\nstatic int __xe_guc_upload(", 1),
++    ("\t/* Wait for authentication */\n\tguc_wait_ucode(guc);\n\n\txe_uc_fw_change_status(&guc->fw, XE_UC_FIRMWARE_RUNNING);",
++     "\t/* Wait for authentication */\n\tret = guc_wait_ucode(guc);\n\tif (ret)\n\t\tgoto out;\n\n\txe_uc_fw_change_status(&guc->fw, XE_UC_FIRMWARE_RUNNING);", 1),
++    ("\txe_uc_fw_change_status(&guc->fw, XE_UC_FIRMWARE_LOAD_FAIL);\n\treturn 0\t/* FIXME: ret, don't want to stop load currently */;\n}",
++     "\txe_uc_fw_change_status(&guc->fw, XE_UC_FIRMWARE_LOAD_FAIL);\n\treturn ret;\n}", 1),
++])
++
++# 2. GuC PC elapsed-time timeout & mapping-aware memset (Linux 21cf47d89fba / b0ac4ef074ac, Mubai xe-0206).
++edit("xe_guc_pc.c", [
++    ("\tint timeout_us = 1000 * timeout_ms;\n\tint slept, wait = 10;\n\n\txe_device_assert_mem_access(pc_to_xe(pc));\n\n\tfor (slept = 0; slept < timeout_us;) {\n\t\tif (slpc_shared_data_read(pc, header.global_state) == state)\n\t\t\treturn 0;\n\n\t\tusleep_range(wait, wait << 1);\n\t\tslept += wait;\n\t\twait <<= 1;\n\t\tif (slept + wait > timeout_us)\n\t\t\twait = timeout_us - slept;\n\t}\n\n\treturn -ETIMEDOUT;",
++     "\tktime_t started = ktime_get();\n\n\txe_device_assert_mem_access(pc_to_xe(pc));\n\n\tfor (;;) {\n\t\tif (slpc_shared_data_read(pc, header.global_state) == state)\n\t\t\treturn 0;\n\t\tif (ktime_ms_delta(ktime_get(), started) >= timeout_ms)\n\t\t\treturn -ETIMEDOUT;\n\t\tusleep_range(10, 20);\n\t}", 1),
++    ("\tmemset(pc->bo->vmap.vaddr, 0, size);\n",
++     "\txe_map_memset(xe, &pc->bo->vmap, 0, 0, size);\n", 1),
++    ("\tif (wait_for_pc_state(pc, SLPC_GLOBAL_STATE_RUNNING,\n\t\t\t      SLPC_RESET_TIMEOUT_MS)) {",
++     "\tret = wait_for_pc_state(pc, SLPC_GLOBAL_STATE_RUNNING,\n\t\t\t      SLPC_RESET_TIMEOUT_MS);\n\tif (ret) {", 1),
++    ("\t\tif (wait_for_pc_state(pc, SLPC_GLOBAL_STATE_RUNNING,\n\t\t\t\t      SLPC_RESET_EXTENDED_TIMEOUT_MS)) {",
++     "\t\tret = wait_for_pc_state(pc, SLPC_GLOBAL_STATE_RUNNING,\n\t\t\t\t      SLPC_RESET_EXTENDED_TIMEOUT_MS);\n\t\tif (ret) {", 1),
++])
++
++# 3. High-resolution (1600x2560 = 15.625 MiB) stolen-memory bootfb guard:
++# On 64 MiB BIOS DSM (~56-60 MiB usable after WOPCM), keeping the 15.625 MiB BIOS GOP FB pinned in stolen memory
++# prevents nmx_fb_open() from allocating 3x 15.625 MiB scanout slots (62.5 MiB peak > usable DSM). Returning NULL
++# here lets intel_find_initial_plane_obj() cleanly disable Pipe A before xe_ggtt_initial_clear(), leaving full
++# stolen capacity for NMXGPU's triple-buffered scanout ring.
++edit("display/xe_plane_initial.c", [(
++    "\t\tif (IS_ENABLED(CONFIG_FRAMEBUFFER_CONSOLE) &&\n"
++    "\t\t    plane_config->size * 2 >> PAGE_SHIFT >= stolen->size)\n"
++    "\t\t\treturn NULL;\n",
++    "\t\t/* Reserve full DSM for NMXGPU triple-buffered scanout when GOP + 3x scanout would overflow stolen */\n"
++    "\t\tif ((u64)plane_config->size * 4 > stolen->size) {\n"
++    "\t\t\tdrm_info(&xe->drm, \"NullMoth: dropping %u KiB GOP stolen FB (DSM %llu KiB) to preserve triple-buffer room\\n\",\n"
++    "\t\t\t\t plane_config->size >> 10, (u64)stolen->size >> 10);\n"
++    "\t\t\treturn NULL;\n"
++    "\t\t}\n", 1),
++])
++
++# Log exact GGC/GMS and usable stolen size on integrated Xe2/Xe3 parts so 32M/64M/128M BIOS DVMT is visible in dmesg.
++edit("xe_ttm_stolen_mgr.c", [(
++    "\tdrm_dbg_kms(&xe->drm, \"Initialized stolen memory support with %llu bytes\\n\",\n"
++    "\t\t    stolen_size);\n",
++    "\tdrm_info(&xe->drm, \"Initialized stolen memory support with %llu MiB (%llu bytes, io_base 0x%llx)\\n\",\n"
++    "\t\t (u64)(stolen_size >> 20), (u64)stolen_size, (u64)mgr->io_base);\n", 1),
++])
++
+ print("xe fork applied")
+ 
+ # debug.nmxgpu_dump (override/xe/nmx_xe_debug.c): the probed device prints its GuC, queue and fence state on demand
+diff --git a/gpu-port/xkpi/xnu/nmx_kext.cpp b/gpu-port/xkpi/xnu/nmx_kext.cpp
+--- a/gpu-port/xkpi/xnu/nmx_kext.cpp
++++ b/gpu-port/xkpi/xnu/nmx_kext.cpp
+@@ -493,8 +493,14 @@
+      * name and "VRAM (Total): 7 MB" (Wildcat Lake). Only when this driver drives the GPU.
+      */
+     if (pci_->configRead16(kIOPCIConfigVendorID) == 0x8086 && pci_->getProperty("model") == nullptr) {
+-        static const char kModel[] = "Intel Graphics";
+-        if (OSData *m = OSData::withBytes(kModel, sizeof(kModel))) { pci_->setProperty("model", m); m->release(); }
++        uint16_t did = pci_->configRead16(kIOPCIConfigDeviceID);
++        const char *modelName = "Intel Graphics";
++        if (did == 0xB081) modelName = "Intel Arc B370";
++        else if (did == 0xB080 || did == 0xB082) modelName = "Intel Arc B390";
++        else if ((did & 0xFF00) == 0xB000) modelName = "Intel Arc Graphics (Panther Lake)";
++        if (OSData *m = OSData::withBytes(modelName, (unsigned)(strlen(modelName) + 1))) {
++            pci_->setProperty("model", m); m->release();
++        }
+     }
+     {
+         uint64_t mem = 0; size_t len = sizeof(mem);
