@@ -11,7 +11,7 @@ on:
       version:
         description: "Release version tag (bump on every rebuild so kmutil updates AuxKC)"
         required: true
-        default: "1.0.14-b370"
+        default: "1.0.14"
       meowxe3_ref:
         description: "cuadra8998/MeowXE3 branch or commit"
         required: true
@@ -177,7 +177,7 @@ jobs:
           set -euo pipefail
           ROOT="$NULLMOTH_BUILD_ROOT"
           MEOW="$ROOT/repos/MeowXE3"
-          V="${{ inputs.version || '1.0.14-b370' }}"
+          V="${{ inputs.version || '1.0.14' }}"
 
           curl -fsSL -L "$BASE_ZIP_URL" -o "$ROOT/MeowXE3-1.0.13.zip"
           mkdir -p "$ROOT/stage/base" "$ROOT/MeowXE3"
@@ -250,6 +250,6 @@ jobs:
       - name: Upload Patched B370 Release Artifact
         uses: actions/upload-artifact@v4
         with:
-          name: MeowXE3-${{ inputs.version || '1.0.14-b370' }}-ONEXPLAYER-X2-Tahoe
+          name: MeowXE3-${{ inputs.version || '1.0.14' }}-ONEXPLAYER-X2-Tahoe
           path: ${{ env.NULLMOTH_BUILD_ROOT }}/artifacts/*
           retention-days: 30

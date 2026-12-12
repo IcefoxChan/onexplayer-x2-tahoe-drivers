@@ -9,22 +9,22 @@ BT_ZIP="$BASE/compiled-artifacts/bt-pcie-e476/oxpx2-bt-pcie-e476-tahoe.zip"
 B370_SCRIPTS="$BASE/build-kits/b370-gpu/stage1-2-prebuilt"
 
 usage() {
-    cat <<EOF
+cat <<EOF
 ========================================================================
  ONEXPLAYER X2 (Panther Lake / Arc B370) — macOS 26.7.3 Bring-Up Helper
 ========================================================================
 Usage: sudo bash $0 <command>
 
   status        Check Touchpad, Audio, Wi-Fi 7 (E440), GPU, and disable S0ix sleep
-  wifi-logs     Collect full Wi-Fi 7 BE201 (8086:E440) diagnostics -> U:\logs\
+  wifi-logs     Collect full Wi-Fi 7 BE201 (8086:E440) diagnostics -> /Volumes/UNPLUGGED/logs
   gpu-install   Install patched MeowXE3-1.0.14-b370 (with 270 deg rotation + xe3lpd_dmc.bin) INACTIVE
   gpu-display   Arm safe ONE-SHOT B370 display-only test (reboot to test)
   gpu-rotate    Arm safe ONE-SHOT B370 full Metal + 270 deg upright landscape test (reboot to test)
-  gpu-logs      Collect B370 GPU / panic / dmesg logs -> U:\logs\
+  gpu-logs      Collect B370 GPU / panic / dmesg logs -> /Volumes/UNPLUGGED/logs
   bt-b1         Run safe runtime-only PCIe BT E476 Stage B1 (BAR0/MSI-X/ROM probe)
   bt-b2         Run safe runtime-only PCIe BT E476 Stage B2 (3-stage firmware + BD_ADDR)
   bt-b3         Run safe runtime-only PCIe BT E476 Stage B3 (VHCI daemon -> System Bluetooth)
-  collect-all   Collect ALL logs (Wi-Fi + GPU + BT + I2C + Audio + Panics) -> U:\logs\
+  collect-all   Collect ALL logs (Wi-Fi + GPU + BT + I2C + Audio + Panics) -> /Volumes/UNPLUGGED/logs
 EOF
 }
 
@@ -102,7 +102,7 @@ case "$cmd" in
     bash "$BASE/build-kits/wifi-be201-e440/test-wifi-e440.sh" || true
     bash "$B370_SCRIPTS/3-collect-logs.sh" "all-$TS" || true
     sync
-    echo ">>> DONE! All logs saved under $LOG_ROOT (visible in Windows at U:\logs\)"
+    echo ">>> DONE! All logs saved under $LOG_ROOT (visible in Windows at U:/logs)"
     ;;
 
   *)
