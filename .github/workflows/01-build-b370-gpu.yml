@@ -1,4 +1,4 @@
-name: Build Patched MeowXE3 (ONEXPLAYER X2 Arc B370 + 270° Landscape + HiDPI)
+name: Build Patched MeowXE3 (ONEXPLAYER X2 Arc B370 + 270° Landscape + HiDPI + signed GL/Vulkan bundles)
 
 on:
   push:
@@ -11,7 +11,7 @@ on:
       version:
         description: "Release version tag (bump on every rebuild so kmutil updates AuxKC)"
         required: true
-        default: "1.0.15"
+        default: "1.0.16"
       meowxe3_ref:
         description: "cuadra8998/MeowXE3 branch or commit"
         required: true
@@ -179,7 +179,7 @@ jobs:
           set -euo pipefail
           ROOT="$NULLMOTH_BUILD_ROOT"
           MEOW="$ROOT/repos/MeowXE3"
-          V="${{ inputs.version || '1.0.15' }}"
+          V="${{ inputs.version || '1.0.16' }}"
 
           curl -fsSL -L "$BASE_ZIP_URL" -o "$ROOT/MeowXE3-1.0.13.zip"
           mkdir -p "$ROOT/stage/base" "$ROOT/MeowXE3"
@@ -205,6 +205,41 @@ jobs:
           codesign -f -s - "$ROOT/MeowXE3/GPUBundles/NVMTLDriver.bundle" 2>&1 \
             | grep -v "replacing existing signature" || true
           codesign -v "$ROOT/MeowXE3/GPUBundles/NVMTLDriver.bundle"
+
+          # OpenGL in Apple platform apps (Photos, Preview, Quick Look...): the base MeowXE3 payload ships
+          # GPUBundles/nvmtl/vk-wsi/libvulkan_intel.dylib COMPLETELY UNSIGNED. It is the ANV ICD that Zink's Vulkan
+          # loader picks up through nvmtl/etc/vulkan/icd.d/meowxe3_intel_icd.json. Library-validated processes reject
+          # it (AMFI: "mapped file has no cdhash, completely unsigned? Code has to be at least ad-hoc signed"), Zink
+          # cannot create its screen, and NVKZinkGLDriver's GL bridge then crashes PAImaging's
+          # -[PAOpenGLDevice _openGLProperties] on the GL0.initialization queue (Photos SIGSEGV at launch).
+          # Ad-hoc sign every unsigned Mach-O in GPUBundles and fail the build if any Mach-O is left unsigned.
+          GB="$ROOT/MeowXE3/GPUBundles"
+          SIGNED_NOW=0
+          while IFS= read -r -d '' f; do
+            file -b "$f" | grep -q 'Mach-O' || continue
+            if ! codesign -v "$f" >/dev/null 2>&1; then
+              echo "ad-hoc signing unsigned Mach-O: ${f#$GB/}"
+              codesign -f -s - "$f"
+              SIGNED_NOW=$((SIGNED_NOW+1))
+            fi
+          done < <(find "$GB" -type f -print0)
+          echo "GPUBundles: ad-hoc signed $SIGNED_NOW previously unsigned Mach-O file(s)"
+          # Bundle seals cover their nested code: re-seal both GL/Metal bundles after any change inside them
+          codesign -f -s - "$GB/NVMTLDriver.bundle" 2>&1 | grep -v "replacing existing signature" || true
+          codesign -f -s - "$GB/NVKZinkGLDriver.bundle" 2>&1 | grep -v "replacing existing signature" || true
+          while IFS= read -r -d '' f; do
+            file -b "$f" | grep -q 'Mach-O' || continue
+            codesign -v "$f" || { echo "UNSIGNED Mach-O left in GPUBundles: ${f#$GB/}"; exit 1; }
+          done < <(find "$GB" -type f -print0)
+          codesign -v "$GB/NVMTLDriver.bundle" && codesign -v "$GB/NVKZinkGLDriver.bundle"
+          ICD="$GB/nvmtl/etc/vulkan/icd.d/meowxe3_intel_icd.json"
+          if [ -f "$ICD" ]; then
+            ICD_LIB=$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["ICD"]["library_path"])' "$ICD")
+            ICD_LOCAL="$GB/${ICD_LIB#/Library/GPUBundles/}"
+            [ -f "$ICD_LOCAL" ] || { echo "Vulkan ICD $ICD_LIB missing from payload"; exit 1; }
+            codesign -v "$ICD_LOCAL" || { echo "Vulkan ICD $ICD_LIB is not signed"; exit 1; }
+            echo "Zink Vulkan ICD $ICD_LIB is signed (library validation OK)"
+          fi
 
           # Add Panther Lake Display 30.00 DMC firmware (i915/xe3lpd_dmc.bin)
           mkdir -p "$ROOT/MeowXE3/firmware/i915"
@@ -252,6 +287,6 @@ jobs:
       - name: Upload Patched B370 Release Artifact
         uses: actions/upload-artifact@v4
         with:
-          name: MeowXE3-${{ inputs.version || '1.0.15' }}-ONEXPLAYER-X2-Tahoe
+          name: MeowXE3-${{ inputs.version || '1.0.16' }}-ONEXPLAYER-X2-Tahoe
           path: ${{ env.NULLMOTH_BUILD_ROOT }}/artifacts/*
           retention-days: 30
