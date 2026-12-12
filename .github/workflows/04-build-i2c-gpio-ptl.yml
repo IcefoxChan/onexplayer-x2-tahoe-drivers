@@ -85,8 +85,8 @@ jobs:
           for b in "$OUT/VoodooI2C.kext/Contents/MacOS/VoodooI2C" "$OUT/VoodooI2C.kext/Contents/PlugIns/VoodooGPIO.kext/Contents/MacOS/VoodooGPIO" "$OUT/VoodooI2CHID.kext/Contents/MacOS/VoodooI2CHID"; do
             file "$b"
           done
-          nm "$OUT/VoodooI2C.kext/Contents/PlugIns/VoodooGPIO.kext/Contents/MacOS/VoodooGPIO" | grep -i PantherLake | head -5
-          nm "$OUT/VoodooI2C.kext/Contents/MacOS/VoodooI2C" | grep -i PantherLake | head -5
+          nm "$OUT/VoodooI2C.kext/Contents/PlugIns/VoodooGPIO.kext/Contents/MacOS/VoodooGPIO" > "$RUNNER_TEMP/nm.txt"; grep -c -i PantherLake "$RUNNER_TEMP/nm.txt"; grep -m5 -i PantherLake "$RUNNER_TEMP/nm.txt"
+          nm "$OUT/VoodooI2C.kext/Contents/MacOS/VoodooI2C" > "$RUNNER_TEMP/nm.txt"; grep -c -i PantherLake "$RUNNER_TEMP/nm.txt"; grep -m5 -i PantherLake "$RUNNER_TEMP/nm.txt"
           grep -c -i "E478\|59000\|INTC10BC" "$OUT"/VoodooI2C.kext/Contents/Info.plist "$OUT"/VoodooI2C.kext/Contents/PlugIns/VoodooGPIO.kext/Contents/Info.plist || true
           cp "$PDIR"/*.dsl "$OUT/" || true
           cp "$PDIR"/*.aml "$OUT/" 2>/dev/null || true
