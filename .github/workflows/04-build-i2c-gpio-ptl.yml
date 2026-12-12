@@ -15,6 +15,7 @@ jobs:
     timeout-minutes: 60
     env:
       PROJECT_TYPE: KEXT
+      JOB_TYPE: BUILD
       VOODOOI2C_SHA: 1b660b65a9d82965c07df7be49c9ab468fb666b9
       VOODOOGPIO_SHA: fa247b01d4bd581638b7da556a82d6449052d578
       PDIR: ${{ github.workspace }}/patches/i2c-gpio-pantherlake
