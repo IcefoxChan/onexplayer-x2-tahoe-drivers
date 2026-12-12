@@ -53,7 +53,7 @@ index 4a5558c..b9e96e9 100644
          bzFamily ? 64 : 32);
      return dmaArena != nullptr;
 diff --git a/itlwm/hal_iwx/ItlIwx.cpp b/itlwm/hal_iwx/ItlIwx.cpp
-index cadf8b5..df80397 100644
+index cadf8b5..ee9c8b3 100644
 --- a/itlwm/hal_iwx/ItlIwx.cpp
 +++ b/itlwm/hal_iwx/ItlIwx.cpp
 @@ -1462,7 +1462,7 @@ iwx_ctxt_info_gen3_init(struct iwx_softc *sc, const struct iwx_fw_sects *fws)
@@ -172,7 +172,34 @@ index cadf8b5..df80397 100644
              sc->sc_pcitag->setProperty("AirportItlwm-FirmwareCandidateIndex", index, 32);
              return 0;
          }
-@@ -2193,6 +2224,13 @@ iwx_read_firmware_file(struct iwx_softc *sc)
+@@ -2174,6 +2205,26 @@ iwx_read_firmware_file(struct iwx_softc *sc)
+                 sc->n_cmd_versions = tlv_len / sizeof(struct iwx_fw_cmd_version);
+                 break;
+                 
++            case IWX_UCODE_TLV_UMAC_DEBUG_ADDRS:
++                if (tlv_len >= sizeof(uint32_t) &&
++                    sc->sc_device_family >= IWX_DEVICE_FAMILY_22000) {
++                    sc->sc_uc.uc_umac_error_event_table =
++                        le32toh(*(const uint32_t *)tlv_data) & ~0xC0000000U;
++                    sc->sc_pcitag->setProperty("AirportItlwm-TlvUmacErrAddr",
++                        (uint64_t)sc->sc_uc.uc_umac_error_event_table, 32);
++                }
++                break;
++
++            case IWX_UCODE_TLV_LMAC_DEBUG_ADDRS:
++                if (tlv_len >= sizeof(uint32_t) &&
++                    sc->sc_device_family >= IWX_DEVICE_FAMILY_22000) {
++                    sc->sc_uc.uc_lmac_error_event_table[0] =
++                        le32toh(*(const uint32_t *)tlv_data) & ~0xC0000000U;
++                    sc->sc_pcitag->setProperty("AirportItlwm-TlvLmacErrAddr",
++                        (uint64_t)sc->sc_uc.uc_lmac_error_event_table[0], 32);
++                }
++                break;
++
+             case IWX_UCODE_TLV_FW_RECOVERY_INFO:
+                 break;
+                 
+@@ -2193,6 +2244,13 @@ iwx_read_firmware_file(struct iwx_softc *sc)
                  
              case IWX_UCODE_PHY_INTEGRATION_VERSION:
                  break;
@@ -186,7 +213,7 @@ index cadf8b5..df80397 100644
              case IWX_UCODE_TLV_FW_NUM_STATIONS:
                  if (tlv_len != sizeof(uint32_t)) {
                      err = EINVAL;
-@@ -2476,6 +2514,17 @@ iwx_read_pnvm(struct iwx_softc *sc)
+@@ -2476,6 +2534,17 @@ iwx_read_pnvm(struct iwx_softc *sc)
      
      if (fw->pnvm_rawdata != NULL)
          iwx_pnvm_free(fw);
@@ -204,7 +231,7 @@ index cadf8b5..df80397 100644
      strlcpy(fwname_copy, sc->sc_fwname, sizeof(fwname_copy));
      find = strrchr(sc->sc_fwname, '-');
      if (!find)
-@@ -2505,6 +2554,8 @@ iwx_read_pnvm(struct iwx_softc *sc)
+@@ -2505,6 +2574,8 @@ iwx_read_pnvm(struct iwx_softc *sc)
      
      data = (uint8_t *)fw->pnvm_rawdata;
      len = fw->pnvm_rawsize;
@@ -213,7 +240,7 @@ index cadf8b5..df80397 100644
      
      while (len >= sizeof(*tlv)) {
          uint32_t tlv_len, tlv_type;
-@@ -3362,16 +3413,37 @@ iwx_enable_fwload_interrupt(struct iwx_softc *sc)
+@@ -3362,16 +3433,37 @@ iwx_enable_fwload_interrupt(struct iwx_softc *sc)
          sc->sc_intmask = IWX_CSR_INT_BIT_ALIVE | IWX_CSR_INT_BIT_FH_RX;
          IWX_WRITE(sc, IWX_CSR_INT_MASK, sc->sc_intmask);
      } else {
@@ -261,7 +288,7 @@ index cadf8b5..df80397 100644
      }
  }
  
-@@ -3686,6 +3758,8 @@ iwx_conf_msix_hw(struct iwx_softc *sc, int stopped)
+@@ -3686,6 +3778,8 @@ iwx_conf_msix_hw(struct iwx_softc *sc, int stopped)
                  vector | IWX_MSIX_NON_AUTO_CLEAR_CAUSE);
      IWX_WRITE_1(sc, IWX_CSR_MSIX_IVAR(IWX_MSIX_IVAR_CAUSE_REG_IML),
                  vector | IWX_MSIX_NON_AUTO_CLEAR_CAUSE);
@@ -270,7 +297,7 @@ index cadf8b5..df80397 100644
      IWX_WRITE_1(sc, IWX_CSR_MSIX_IVAR(IWX_MSIX_IVAR_CAUSE_REG_CT_KILL),
                  vector | IWX_MSIX_NON_AUTO_CLEAR_CAUSE);
      IWX_WRITE_1(sc, IWX_CSR_MSIX_IVAR(IWX_MSIX_IVAR_CAUSE_REG_RF_KILL),
-@@ -3718,6 +3792,7 @@ iwx_conf_msix_hw(struct iwx_softc *sc, int stopped)
+@@ -3718,6 +3812,7 @@ iwx_conf_msix_hw(struct iwx_softc *sc, int stopped)
                  IWX_MSIX_HW_INT_CAUSES_REG_ALIVE |
                  IWX_MSIX_HW_INT_CAUSES_REG_WAKEUP |
                  IWX_MSIX_HW_INT_CAUSES_REG_IML |
@@ -278,7 +305,7 @@ index cadf8b5..df80397 100644
                  IWX_MSIX_HW_INT_CAUSES_REG_CT_KILL |
                  IWX_MSIX_HW_INT_CAUSES_REG_RF_KILL |
                  IWX_MSIX_HW_INT_CAUSES_REG_PERIODIC |
-@@ -3731,6 +3806,9 @@ iwx_conf_msix_hw(struct iwx_softc *sc, int stopped)
+@@ -3731,6 +3826,9 @@ iwx_conf_msix_hw(struct iwx_softc *sc, int stopped)
      else
          IWX_CLRBITS(sc, IWX_CSR_MSIX_HW_INT_MASK_AD,
                      IWX_MSIX_HW_INT_CAUSES_REG_SW_ERR);
@@ -288,7 +315,7 @@ index cadf8b5..df80397 100644
  }
  
  int ItlIwx::
-@@ -3894,6 +3972,8 @@ iwx_stop_device(struct iwx_softc *sc)
+@@ -3894,6 +3992,8 @@ iwx_stop_device(struct iwx_softc *sc)
  void ItlIwx::
  iwx_nic_config(struct iwx_softc *sc)
  {
@@ -297,7 +324,7 @@ index cadf8b5..df80397 100644
      uint8_t radio_cfg_type, radio_cfg_step, radio_cfg_dash;
      uint32_t mask, val, reg_val = 0;
      
-@@ -4277,7 +4357,7 @@ queue_assigned:
+@@ -4277,7 +4377,7 @@ queue_assigned:
          err = -EIO;
          goto fail;
      }
@@ -306,7 +333,7 @@ index cadf8b5..df80397 100644
          XYLogE("queue index %d unsupported", fwqid);
          err = -EIO;
          goto fail;
-@@ -4337,6 +4417,14 @@ iwx_post_alive(struct iwx_softc *sc)
+@@ -4337,6 +4437,14 @@ iwx_post_alive(struct iwx_softc *sc)
       * the firmware is alive.
       */
      iwx_enable_interrupts(sc);
@@ -321,7 +348,7 @@ index cadf8b5..df80397 100644
  }
  
  /*
-@@ -4978,10 +5066,12 @@ iwx_setup_he_rates(struct iwx_softc *sc)
+@@ -4978,10 +5086,12 @@ iwx_setup_he_rates(struct iwx_softc *sc)
              IWX_MLD_LINK_CONFIG_CMD);
          uint8_t sta_version = iwx_lookup_cmd_ver(sc, IWX_MAC_CONF_GROUP,
              IWX_MLD_STA_CONFIG_CMD);
@@ -335,7 +362,7 @@ index cadf8b5..df80397 100644
                  sta_version == IWX_FW_CMD_VER_UNKNOWN);
      } else {
          version = iwx_lookup_cmd_ver(sc, IWX_DATA_PATH_GROUP,
-@@ -5028,9 +5118,13 @@ iwx_setup_he_rates(struct iwx_softc *sc)
+@@ -5028,9 +5138,13 @@ iwx_setup_he_rates(struct iwx_softc *sc)
      }
      ic->ic_flags |= IEEE80211_F_HEON;
      if (sc->sc_use_mld_api &&
@@ -350,7 +377,7 @@ index cadf8b5..df80397 100644
              IWX_MLD_STA_CONFIG_CMD) == 2 ||
           iwx_lookup_cmd_ver(sc, IWX_MAC_CONF_GROUP,
              IWX_MLD_STA_CONFIG_CMD) == 1 ||
-@@ -5061,6 +5155,10 @@ iwx_setup_he_rates(struct iwx_softc *sc)
+@@ -5061,6 +5175,10 @@ iwx_setup_he_rates(struct iwx_softc *sc)
              MIN(rx, 15U));
          memset(&ic->ic_eht_mcs_nss_supp, eht_mcs_nss,
              sizeof(ic->ic_eht_mcs_nss_supp));
@@ -361,7 +388,7 @@ index cadf8b5..df80397 100644
          if (reduced) {
              memset(&ic->ic_eht_mcs_nss_supp.bw._320, 0,
                  sizeof(ic->ic_eht_mcs_nss_supp.bw._320));
-@@ -5081,8 +5179,9 @@ iwx_setup_he_rates(struct iwx_softc *sc)
+@@ -5081,8 +5199,9 @@ iwx_setup_he_rates(struct iwx_softc *sc)
          uint8_t trans_fail_version = iwx_lookup_notif_ver(sc,
              IWX_MAC_CONF_GROUP, IWX_EMLSR_TRANS_FAIL_NOTIF);
          ic->ic_mld_emlsr_supported =
@@ -372,7 +399,7 @@ index cadf8b5..df80397 100644
                  link_cfg_version == IWX_FW_CMD_VER_UNKNOWN) &&
              queue_cfg_version == 3 && baid_cfg_version == 2 &&
              (mode_notif_version == 1 || mode_notif_version == 2) &&
-@@ -5724,9 +5823,13 @@ iwx_nvm_get(struct iwx_softc *sc)
+@@ -5724,9 +5843,13 @@ iwx_nvm_get(struct iwx_softc *sc)
       */
      struct iwx_nvm_get_info_rsp *rsp;
      struct iwx_nvm_get_info_rsp_v3 *rsp_v3;
@@ -387,7 +414,7 @@ index cadf8b5..df80397 100644
  
      
      hcmd.resp_pkt_len = sizeof(struct iwx_rx_packet) + resp_len;
-@@ -5737,6 +5840,8 @@ iwx_nvm_get(struct iwx_softc *sc)
+@@ -5737,6 +5860,8 @@ iwx_nvm_get(struct iwx_softc *sc)
      size_t actual_resp_len = iwx_rx_packet_payload_len(hcmd.resp_pkt);
      
      if (actual_resp_len != resp_len) {
@@ -396,7 +423,7 @@ index cadf8b5..df80397 100644
          err = EIO;
          goto out;
      }
-@@ -5783,7 +5888,13 @@ iwx_nvm_get(struct iwx_softc *sc)
+@@ -5783,7 +5908,13 @@ iwx_nvm_get(struct iwx_softc *sc)
          nvm->lar_enabled = 1;
      }
      
@@ -411,7 +438,7 @@ index cadf8b5..df80397 100644
          iwx_init_channel_map(sc, NULL,
                               rsp->regulatory.channel_profile, IWX_NUM_CHANNELS, "nvm");
      } else {
-@@ -5822,6 +5933,11 @@ iwx_load_firmware(struct iwx_softc *sc)
+@@ -5822,6 +5953,11 @@ iwx_load_firmware(struct iwx_softc *sc)
  
      sc->sc_uc.uc_intr = 0;
      sc->sc_uc.uc_ok = 0;
@@ -423,7 +450,7 @@ index cadf8b5..df80397 100644
      
      fws = &sc->sc_fw.fw_sects[IWX_UCODE_TYPE_REGULAR];
      sc->sc_pcitag->setProperty("AirportItlwm-StartupStage", "context-info");
-@@ -5840,20 +5956,71 @@ iwx_load_firmware(struct iwx_softc *sc)
+@@ -5840,20 +5976,133 @@ iwx_load_firmware(struct iwx_softc *sc)
          return err;
      if (!err && !sc->sc_uc.uc_ok)
          err = EIO;
@@ -480,6 +507,44 @@ index cadf8b5..df80397 100644
  #ifdef AIRPORT_VTD
          sc->sc_dmat->deferRecycling();
  #endif
++        if (sc->sc_uc.uc_umac_error_event_table) {
++            uint32_t utbl[12] = {};
++            if (iwx_read_mem(sc, sc->sc_uc.uc_umac_error_event_table, utbl, 12) == 0) {
++                sc->sc_pcitag->setProperty("AirportItlwm-UmacErrValid", (uint64_t)utbl[0], 32);
++                sc->sc_pcitag->setProperty("AirportItlwm-UmacErrId", (uint64_t)utbl[1], 32);
++                sc->sc_pcitag->setProperty("AirportItlwm-UmacErrBlink1", (uint64_t)utbl[2], 32);
++                sc->sc_pcitag->setProperty("AirportItlwm-UmacErrBlink2", (uint64_t)utbl[3], 32);
++                sc->sc_pcitag->setProperty("AirportItlwm-UmacErrIlink1", (uint64_t)utbl[4], 32);
++                sc->sc_pcitag->setProperty("AirportItlwm-UmacErrIlink2", (uint64_t)utbl[5], 32);
++                sc->sc_pcitag->setProperty("AirportItlwm-UmacErrData1", (uint64_t)utbl[6], 32);
++                sc->sc_pcitag->setProperty("AirportItlwm-UmacErrData2", (uint64_t)utbl[7], 32);
++                sc->sc_pcitag->setProperty("AirportItlwm-UmacErrData3", (uint64_t)utbl[8], 32);
++                if (!sc->sc_pcitag->getProperty("AirportItlwm-FirstUmacErrId")) {
++                    sc->sc_pcitag->setProperty("AirportItlwm-FirstUmacErrValid", (uint64_t)utbl[0], 32);
++                    sc->sc_pcitag->setProperty("AirportItlwm-FirstUmacErrId", (uint64_t)utbl[1], 32);
++                    sc->sc_pcitag->setProperty("AirportItlwm-FirstUmacErrData1", (uint64_t)utbl[6], 32);
++                    sc->sc_pcitag->setProperty("AirportItlwm-FirstUmacErrData2", (uint64_t)utbl[7], 32);
++                    sc->sc_pcitag->setProperty("AirportItlwm-FirstUmacErrData3", (uint64_t)utbl[8], 32);
++                }
++            }
++        }
++        if (sc->sc_uc.uc_lmac_error_event_table[0]) {
++            uint32_t ltbl[12] = {};
++            if (iwx_read_mem(sc, sc->sc_uc.uc_lmac_error_event_table[0], ltbl, 12) == 0) {
++                sc->sc_pcitag->setProperty("AirportItlwm-LmacErrValid", (uint64_t)ltbl[0], 32);
++                sc->sc_pcitag->setProperty("AirportItlwm-LmacErrId", (uint64_t)ltbl[1], 32);
++                sc->sc_pcitag->setProperty("AirportItlwm-LmacErrBlink2", (uint64_t)ltbl[4], 32);
++                sc->sc_pcitag->setProperty("AirportItlwm-LmacErrIlink1", (uint64_t)ltbl[5], 32);
++                sc->sc_pcitag->setProperty("AirportItlwm-LmacErrData1", (uint64_t)ltbl[7], 32);
++                sc->sc_pcitag->setProperty("AirportItlwm-LmacErrData2", (uint64_t)ltbl[8], 32);
++                sc->sc_pcitag->setProperty("AirportItlwm-LmacErrData3", (uint64_t)ltbl[9], 32);
++                if (!sc->sc_pcitag->getProperty("AirportItlwm-FirstLmacErrId")) {
++                    sc->sc_pcitag->setProperty("AirportItlwm-FirstLmacErrValid", (uint64_t)ltbl[0], 32);
++                    sc->sc_pcitag->setProperty("AirportItlwm-FirstLmacErrId", (uint64_t)ltbl[1], 32);
++                    sc->sc_pcitag->setProperty("AirportItlwm-FirstLmacErrData1", (uint64_t)ltbl[7], 32);
++                }
++            }
++        }
          if (iwx_nic_lock(sc)) {
 -            XYLog("SecBoot CPU1 Status: 0x%x, CPU2 Status: 0x%x\n",
 -                  iwx_read_umac_prph(sc, IWX_UMAG_SB_CPU_1_STATUS),
@@ -493,18 +558,42 @@ index cadf8b5..df80397 100644
 +            uint32_t cpu1 = iwx_read_umac_prph(sc, IWX_UMAG_SB_CPU_1_STATUS);
 +            uint32_t cpu2 = iwx_read_umac_prph(sc, IWX_UMAG_SB_CPU_2_STATUS);
 +            uint32_t umac_pc = iwx_read_umac_prph(sc, IWX_UREG_UMAC_CURRENT_PC);
-+            uint32_t lmac_pc = iwx_read_umac_prph(sc, IWX_UREG_LMAC1_CURRENT_PC);
-+            sc->sc_pcitag->setProperty("AirportItlwm-FailCpu1Sts", cpu1, 32);
-+            sc->sc_pcitag->setProperty("AirportItlwm-FailCpu2Sts", cpu2, 32);
-+            sc->sc_pcitag->setProperty("AirportItlwm-FailUmacPc", umac_pc, 32);
-+            sc->sc_pcitag->setProperty("AirportItlwm-FailLmacPc", lmac_pc, 32);
++            uint32_t umac_pc1 = iwx_read_umac_prph(sc, IWX_UREG_LMAC1_CURRENT_PC);
++            uint32_t lmac1_pc = iwx_read_umac_prph(sc, 0xa05c20);
++            uint32_t auth_key0 = iwx_read_umac_prph(sc, 0xa03088);
++            uint32_t fseq_err = iwx_read_prph(sc, 0xa340c8);
++            uint32_t fseq_top = iwx_read_prph(sc, 0xa34038);
++            uint32_t fseq_cnvio = iwx_read_prph(sc, 0xa3403c);
++            uint32_t fseq_wifi = iwx_read_prph(sc, 0xa34040);
++            uint32_t fseq_bt = iwx_read_prph(sc, 0xa34044);
++            uint32_t fseq_alive = iwx_read_prph(sc, 0xa340f0);
++            uint32_t fseq_cnvi = iwx_read_prph(sc, 0xa3408c);
++            uint32_t fseq_cnvr = iwx_read_prph(sc, 0xa34090);
++            uint32_t cnvr_aux = iwx_read_prph(sc, 0xa2b800);
++            sc->sc_pcitag->setProperty("AirportItlwm-FailCpu1Sts", (uint64_t)cpu1, 32);
++            sc->sc_pcitag->setProperty("AirportItlwm-FailCpu2Sts", (uint64_t)cpu2, 32);
++            sc->sc_pcitag->setProperty("AirportItlwm-FailUmacPc", (uint64_t)umac_pc, 32);
++            sc->sc_pcitag->setProperty("AirportItlwm-FailUmacPc1", (uint64_t)umac_pc1, 32);
++            sc->sc_pcitag->setProperty("AirportItlwm-FailLmac1Pc", (uint64_t)lmac1_pc, 32);
++            sc->sc_pcitag->setProperty("AirportItlwm-FailAuthKey0", (uint64_t)auth_key0, 32);
++            sc->sc_pcitag->setProperty("AirportItlwm-FailFseqErr", (uint64_t)fseq_err, 32);
++            sc->sc_pcitag->setProperty("AirportItlwm-FailFseqTop", (uint64_t)fseq_top, 32);
++            sc->sc_pcitag->setProperty("AirportItlwm-FailFseqCnvio", (uint64_t)fseq_cnvio, 32);
++            sc->sc_pcitag->setProperty("AirportItlwm-FailFseqWifi", (uint64_t)fseq_wifi, 32);
++            sc->sc_pcitag->setProperty("AirportItlwm-FailFseqBt", (uint64_t)fseq_bt, 32);
++            sc->sc_pcitag->setProperty("AirportItlwm-FailFseqAlive", (uint64_t)fseq_alive, 32);
++            sc->sc_pcitag->setProperty("AirportItlwm-FailFseqCnvi", (uint64_t)fseq_cnvi, 32);
++            sc->sc_pcitag->setProperty("AirportItlwm-FailFseqCnvr", (uint64_t)fseq_cnvr, 32);
++            sc->sc_pcitag->setProperty("AirportItlwm-FailCnvrAux", (uint64_t)cnvr_aux, 32);
++            if (!sc->sc_pcitag->getProperty("AirportItlwm-FirstFseqErr")) {
++                sc->sc_pcitag->setProperty("AirportItlwm-FirstFseqErr", (uint64_t)fseq_err, 32);
++            }
 +            XYLog("SecBoot CPU1 Status: 0x%x, CPU2 Status: 0x%x\n", cpu1, cpu2);
-+            XYLog("UMAC PC: 0x%x\n", umac_pc);
-+            XYLog("LMAC PC: 0x%x\n", lmac_pc);
++            XYLog("UMAC PC: 0x%x, LMAC1 PC: 0x%x, FSEQ_ERR: 0x%x\n", umac_pc, lmac1_pc, fseq_err);
              iwx_nic_unlock(sc);
          }
          iwx_ctxt_info_free_paging(sc);
-@@ -5878,7 +6045,9 @@ iwx_start_fw(struct iwx_softc *sc)
+@@ -5878,7 +6127,9 @@ iwx_start_fw(struct iwx_softc *sc)
      
      XYLog("%s\n", __FUNCTION__);
      int err;
@@ -515,7 +604,7 @@ index cadf8b5..df80397 100644
      err = iwx_prepare_card_hw(sc);
      if (err) {
          XYLog("%s: could not initialize hardware\n", DEVNAME(sc));
-@@ -5904,8 +6073,58 @@ iwx_start_fw(struct iwx_softc *sc)
+@@ -5904,8 +6155,59 @@ iwx_start_fw(struct iwx_softc *sc)
          XYLogE("%s: unable to init nic\n", DEVNAME(sc));
          return err;
      }
@@ -558,8 +647,9 @@ index cadf8b5..df80397 100644
      
 -    return iwx_load_firmware(sc);
 +    err = iwx_load_firmware(sc);
-+    if (err && sc->sc_device_family >= IWX_DEVICE_FAMILY_SC &&
-+        sc->sc_do_top_reset && !top_reset_done) {
++    if (err && sc->sc_device_family >= IWX_DEVICE_FAMILY_SC && !top_reset_done &&
++        (sc->sc_do_top_reset || (sc->sc_irq_hw_seen & IWX_MSIX_HW_INT_CAUSES_REG_SW_ERR_V2))) {
++        sc->sc_do_top_reset = 1;
 +        sc->sc_pcitag->setProperty("AirportItlwm-TopResetRetry", 1ULL, 32);
 +        iwx_stop_device(sc);
 +#ifdef AIRPORT_VTD
@@ -575,7 +665,7 @@ index cadf8b5..df80397 100644
  }
  
  int ItlIwx::
-@@ -8085,8 +8304,11 @@ iwx_rx_bmiss(struct iwx_softc *sc, struct iwx_rx_packet *pkt,
+@@ -8085,8 +8387,11 @@ iwx_rx_bmiss(struct iwx_softc *sc, struct iwx_rx_packet *pkt,
          (ic->ic_state != IEEE80211_S_RUN))
          return;
      
@@ -589,7 +679,7 @@ index cadf8b5..df80397 100644
          const uint32_t linkId = le32toh(mbn->id);
          // The standing AWDL link has its own firmware ID outside the STA slots.
          if (linkId >= IWX_NUM_PHY_CTX || !(sc->sc_mld_active_links & (1U << linkId)))
-@@ -8334,9 +8556,27 @@ iwx_phy_ctxt_cmd_v3(struct iwx_softc *sc, struct iwx_phy_ctxt *ctxt,
+@@ -8334,9 +8639,27 @@ iwx_phy_ctxt_cmd_v3(struct iwx_softc *sc, struct iwx_phy_ctxt *ctxt,
      cmd.rxchain_info |= htole32(idle_cnt << IWX_PHY_RX_CHAIN_CNT_POS);
      cmd.rxchain_info |= htole32(active_cnt <<
                                  IWX_PHY_RX_CHAIN_MIMO_CNT_POS);
@@ -619,7 +709,7 @@ index cadf8b5..df80397 100644
      int err = iwx_send_cmd_pdu(sc, IWX_PHY_CONTEXT_CMD, 0, sizeof(cmd), &cmd);
      if (err || action == IWX_FW_CTXT_ACTION_REMOVE ||
          iwx_lookup_cmd_ver(sc, IWX_DATA_PATH_GROUP, 0x08) != 2)
-@@ -8416,7 +8656,7 @@ iwx_phy_ctxt_cmd(struct iwx_softc *sc, struct iwx_phy_ctxt *ctxt,
+@@ -8416,7 +8739,7 @@ iwx_phy_ctxt_cmd(struct iwx_softc *sc, struct iwx_phy_ctxt *ctxt,
      struct ieee80211_channel *chan = ctxt->channel;
      
      uint8_t phy_ver = iwx_lookup_cmd_ver(sc, IWX_LONG_GROUP, IWX_PHY_CONTEXT_CMD);
@@ -628,7 +718,7 @@ index cadf8b5..df80397 100644
          return iwx_phy_ctxt_cmd_v3(sc, ctxt, chains_static,
                                     chains_dynamic, action, apply_time);
      
-@@ -9819,13 +10059,30 @@ iwx_power_mac_update_mode(struct iwx_softc *sc, struct iwx_node *in)
+@@ -9819,13 +10142,30 @@ iwx_power_mac_update_mode(struct iwx_softc *sc, struct iwx_node *in)
      int err;
      int ba_enable;
      struct iwx_mac_power_cmd cmd;
@@ -661,7 +751,7 @@ index cadf8b5..df80397 100644
      if (err != 0)
          return err;
      
-@@ -10562,7 +10819,8 @@ iwx_umac_scan(struct iwx_softc *sc, int bgscan)
+@@ -10562,7 +10902,8 @@ iwx_umac_scan(struct iwx_softc *sc, int bgscan)
          sc->sc_ic.ic_wcl_scan_restart = false;
      }
  #endif
@@ -671,7 +761,7 @@ index cadf8b5..df80397 100644
          bool start = !sc->sc_scan_active;
          if (start) {
              iwx_scan_state_reset(sc);
-@@ -10578,7 +10836,8 @@ iwx_umac_scan(struct iwx_softc *sc, int bgscan)
+@@ -10578,7 +10919,8 @@ iwx_umac_scan(struct iwx_softc *sc, int bgscan)
                  !sc->sc_ic.ic_wcl_scan_requested;
  #endif
          }
@@ -681,7 +771,7 @@ index cadf8b5..df80397 100644
          if (err || (start && !sc->sc_scan_batch_sent)) {
              iwx_scan_state_reset(sc);
              return err ? err : ENOENT;
-@@ -13621,6 +13880,68 @@ iwx_awdl_peer_retry_pending(struct iwx_softc *sc)
+@@ -13621,6 +13963,68 @@ iwx_awdl_peer_retry_pending(struct iwx_softc *sc)
      return pending;
  }
  
@@ -750,7 +840,7 @@ index cadf8b5..df80397 100644
  int ItlIwx::
  iwx_awdl_secondary_update(struct iwx_softc *sc, unsigned slot)
  {
-@@ -13632,17 +13953,12 @@ iwx_awdl_secondary_update(struct iwx_softc *sc, unsigned slot)
+@@ -13632,17 +14036,12 @@ iwx_awdl_secondary_update(struct iwx_softc *sc, unsigned slot)
      const int sta = IWX_AWDL_SECONDARY_STA_ID + slot;
      if (!peer.added) {
          struct iwx_mld_sta_cfg_cmd_v2 cmd = {};
@@ -769,7 +859,7 @@ index cadf8b5..df80397 100644
          if (err || generation != sc->sc_generation)
              return err ? err : ENXIO;
          peer.added = true;
-@@ -13904,12 +14220,6 @@ iwx_awdl_peer_task(void *arg)
+@@ -13904,12 +14303,6 @@ iwx_awdl_peer_task(void *arg)
  configure_peer:
      if (!sc->sc_awdl_peer_added || sc->sc_awdl_peer_sta_config_dirty) {
          struct iwx_mld_sta_cfg_cmd_v2 cmd = {};
@@ -782,7 +872,7 @@ index cadf8b5..df80397 100644
          cmd.sta_id = htole32(IWX_AWDL_PEER_STA_ID);
          cmd.station_type = htole32(IWX_STA_LINK);
          cmd.link_id = htole32(IWX_LISTENER_LINK_ID);
-@@ -13924,8 +14234,7 @@ configure_peer:
+@@ -13924,8 +14317,7 @@ configure_peer:
                      IEEE80211_VHTCAP_MAX_A_MPDU_LENGTH_EXPONENT_SHIFT : ampdu & IEEE80211_AMPDU_PARAM_LE);
          }
          sc->sc_awdl_peer_sta_config_dirty = false;
@@ -792,7 +882,7 @@ index cadf8b5..df80397 100644
          if (generation != sc->sc_generation)
              return;
          if (err) {
-@@ -14882,8 +15191,7 @@ iwx_mld_p2p_mac_cmd(struct iwx_softc *sc, uint32_t action, bool promisc,
+@@ -14882,8 +15274,7 @@ iwx_mld_p2p_mac_cmd(struct iwx_softc *sc, uint32_t action, bool promisc,
      cmd.id_and_color = htole32(IWX_P2P_MAC_ID);
      cmd.action = htole32(action);
      if (action == IWX_FW_CTXT_ACTION_REMOVE)
@@ -802,7 +892,7 @@ index cadf8b5..df80397 100644
      cmd.mac_type = htole32(IWX_FW_MAC_TYPE_P2P_DEVICE);
      if (extendedDiscoverability)
          cmd.p2p_dev.is_disc_extended = htole32(1);
-@@ -14892,9 +15200,7 @@ iwx_mld_p2p_mac_cmd(struct iwx_softc *sc, uint32_t action, bool promisc,
+@@ -14892,9 +15283,7 @@ iwx_mld_p2p_mac_cmd(struct iwx_softc *sc, uint32_t action, bool promisc,
          cmd.nic_not_ack_enabled = htole32(
              (ic->ic_he_cap_elem.mac_cap_info[2] & IEEE80211_HE_MAC_CAP2_ACK_EN) ? 0 : 1);
      cmd.filter_flags = htole32(filter);
@@ -813,7 +903,7 @@ index cadf8b5..df80397 100644
      if (!error)
          sc->sc_pcitag->setProperty("AWDLP2PExtended", extendedDiscoverability);
      return error;
-@@ -14917,8 +15223,7 @@ iwx_awdl_mld_go_filter(struct iwx_softc *sc, uint32_t action, bool promisc)
+@@ -14917,8 +15306,7 @@ iwx_awdl_mld_go_filter(struct iwx_softc *sc, uint32_t action, bool promisc)
      cmd.id_and_color = htole32(IWX_LISTENER_MAC_ID);
      cmd.action = htole32(action);
      if (action == IWX_FW_CTXT_ACTION_REMOVE)
@@ -823,7 +913,7 @@ index cadf8b5..df80397 100644
  
      uint32_t filter = IWX_MLD_MAC_CFG_FILTER_ACCEPT_CONTROL_AND_MGMT |
          IWX_MLD_MAC_CFG_FILTER_ACCEPT_GRP |
-@@ -14934,8 +15239,7 @@ iwx_awdl_mld_go_filter(struct iwx_softc *sc, uint32_t action, bool promisc)
+@@ -14934,8 +15322,7 @@ iwx_awdl_mld_go_filter(struct iwx_softc *sc, uint32_t action, bool promisc)
          cmd.local_mld_addr[0] ^= 0x02;
      }
      cmd.filter_flags = htole32(filter);
@@ -833,7 +923,7 @@ index cadf8b5..df80397 100644
      if (!error)
          sc->sc_pcitag->setProperty("AWDLGoPromisc", promisc);
      return error;
-@@ -15461,8 +15765,6 @@ iwx_mld_listener_setup(struct iwx_softc *sc, uint8_t chan)
+@@ -15461,8 +15848,6 @@ iwx_mld_listener_setup(struct iwx_softc *sc, uint8_t chan)
      const bool dedicatedGroup = go;
      const int mgmtSta = dedicatedGroup ? IWX_AWDL_BCAST_STA_ID : IWX_LISTENER_STA_ID;
      const int mgmtTid = dedicatedGroup ? IWX_MGMT_TID : IWX_MAX_TID_COUNT;
@@ -842,7 +932,7 @@ index cadf8b5..df80397 100644
      int generation = sc->sc_generation;
      /*
       * Every command here can sleep across a firmware restart. Commands sent after one went to the freshly
-@@ -15532,8 +15834,7 @@ iwx_mld_listener_setup(struct iwx_softc *sc, uint8_t chan)
+@@ -15532,8 +15917,7 @@ iwx_mld_listener_setup(struct iwx_softc *sc, uint8_t chan)
              /* iwl_mld_set_wifi_gen(): a sniffer MAC takes the hardware's capabilities. */
              cmd.he_support = htole16(1);
              cmd.eht_support = htole32(1);
@@ -852,7 +942,7 @@ index cadf8b5..df80397 100644
              if (err)
                  goto fail;
          }
-@@ -15667,8 +15968,7 @@ iwx_mld_listener_setup(struct iwx_softc *sc, uint8_t chan)
+@@ -15667,8 +16051,7 @@ iwx_mld_listener_setup(struct iwx_softc *sc, uint8_t chan)
          cmd.link_id = htole32(IWX_LISTENER_LINK_ID);
          cmd.station_type = htole32(IWX_STA_GENERAL_PURPOSE);
          cmd.mfp = htole32(1);
@@ -862,7 +952,7 @@ index cadf8b5..df80397 100644
          if (err)
              goto fail;
          sta_added = true;
-@@ -15689,8 +15989,7 @@ iwx_mld_listener_setup(struct iwx_softc *sc, uint8_t chan)
+@@ -15689,8 +16072,7 @@ iwx_mld_listener_setup(struct iwx_softc *sc, uint8_t chan)
          cmd.station_type = htole32(IWX_STA_MULTICAST);
          IEEE80211_ADDR_COPY(cmd.peer_mld_address, kMcastAddr);
          IEEE80211_ADDR_COPY(cmd.peer_link_address, kMcastAddr);
@@ -872,7 +962,7 @@ index cadf8b5..df80397 100644
          if (generation != sc->sc_generation)
              return ENXIO;
          if (err)
-@@ -15729,8 +16028,7 @@ iwx_mld_listener_setup(struct iwx_softc *sc, uint8_t chan)
+@@ -15729,8 +16111,7 @@ iwx_mld_listener_setup(struct iwx_softc *sc, uint8_t chan)
          cmd.mfp = htole32(1);
          memset(cmd.peer_mld_address, 0xff, sizeof(cmd.peer_mld_address));
          memset(cmd.peer_link_address, 0xff, sizeof(cmd.peer_link_address));
@@ -882,7 +972,7 @@ index cadf8b5..df80397 100644
          if (err)
              goto fail;
          bcast_added = true;
-@@ -15902,8 +16200,7 @@ fail:
+@@ -15902,8 +16283,7 @@ fail:
              struct iwx_mld_mac_config_cmd cmd = {};
              cmd.id_and_color = htole32(IWX_LISTENER_MAC_ID);
              cmd.action = htole32(IWX_FW_CTXT_ACTION_REMOVE);
@@ -892,7 +982,7 @@ index cadf8b5..df80397 100644
          }
          if (!cleanup && generation == sc->sc_generation && phy_added)
              cleanup = iwx_phy_ctxt_cmd(sc, &sc->sc_listener_phy, 1, 1,
-@@ -16062,8 +16359,7 @@ iwx_awdl_mld_standing_stop(struct iwx_softc *sc, bool restoreStation)
+@@ -16062,8 +16442,7 @@ iwx_awdl_mld_standing_stop(struct iwx_softc *sc, bool restoreStation)
          struct iwx_mld_mac_config_cmd mac = {};
          mac.id_and_color = htole32(IWX_LISTENER_MAC_ID);
          mac.action = htole32(IWX_FW_CTXT_ACTION_REMOVE);
@@ -902,7 +992,7 @@ index cadf8b5..df80397 100644
          if (generation != sc->sc_generation)
              return ENXIO;
          if (err)
-@@ -19789,7 +20085,7 @@ iwx_mcc_profile_needs_apply(uint32_t status, bool profileSynced)
+@@ -19789,7 +20168,7 @@ iwx_mcc_profile_needs_apply(uint32_t status, bool profileSynced)
  static int
  iwx_validate_mcc_profile(const struct iwx_mcc_response_view *view)
  {
@@ -911,7 +1001,7 @@ index cadf8b5..df80397 100644
          return EIO;
      bool hasValidChannel = false;
      for (uint32_t i = 0; i < view->n_channels; ++i)
-@@ -21546,6 +21842,7 @@ iwx_rx_pkt(struct iwx_softc *sc, struct iwx_rx_data *data, struct mbuf_list *ml)
+@@ -21546,6 +21925,7 @@ iwx_rx_pkt(struct iwx_softc *sc, struct iwx_rx_data *data, struct mbuf_list *ml)
                  break;
                  
              case IWX_MISSED_BEACONS_NOTIFICATION:
@@ -919,7 +1009,7 @@ index cadf8b5..df80397 100644
                  iwx_rx_bmiss(sc, pkt, data);
                  break;
                  
-@@ -21559,7 +21856,8 @@ iwx_rx_pkt(struct iwx_softc *sc, struct iwx_rx_data *data, struct mbuf_list *ml)
+@@ -21559,7 +21939,8 @@ iwx_rx_pkt(struct iwx_softc *sc, struct iwx_rx_data *data, struct mbuf_list *ml)
                  size_t alive_len = iwx_rx_packet_payload_len(pkt);
                  sc->sc_uc.uc_ok = 0;
                  if (alive_len != sizeof(*resp4) && alive_len != sizeof(*resp5) &&
@@ -929,7 +1019,7 @@ index cadf8b5..df80397 100644
                      XYLogE("Invalid ALIVE payload: version %u size %zu\n", alive_ver, alive_len);
                      sc->sc_uc.uc_intr = 1;
                      getMainCommandGate()->commandWakeup(&sc->sc_uc.uc_intr);
-@@ -21567,7 +21865,7 @@ iwx_rx_pkt(struct iwx_softc *sc, struct iwx_rx_data *data, struct mbuf_list *ml)
+@@ -21567,7 +21948,7 @@ iwx_rx_pkt(struct iwx_softc *sc, struct iwx_rx_data *data, struct mbuf_list *ml)
                  }
                  
                  DPRINTF(("%s: firmware alive, size=%d\n", __FUNCTION__, iwx_rx_packet_payload_len(pkt)));
@@ -938,7 +1028,7 @@ index cadf8b5..df80397 100644
                      SYNC_RESP_STRUCT(resp4, pkt, struct iwx_alive_resp_v4 *);
                      sc->sc_uc.uc_lmac_error_event_table[0] = le32toh(
                                                                       resp4->lmac_data[0].dbg_ptrs.error_event_table_ptr);
-@@ -21577,10 +21875,29 @@ iwx_rx_pkt(struct iwx_softc *sc, struct iwx_rx_data *data, struct mbuf_list *ml)
+@@ -21577,10 +21958,29 @@ iwx_rx_pkt(struct iwx_softc *sc, struct iwx_rx_data *data, struct mbuf_list *ml)
                                                             resp4->lmac_data[0].dbg_ptrs.log_event_table_ptr);
                      sc->sc_uc.uc_umac_error_event_table = le32toh(
                                                                    resp4->umac_data.dbg_ptrs.error_info_addr);
@@ -969,7 +1059,7 @@ index cadf8b5..df80397 100644
                  } else if (IWX_NOTIF_FITS(pkt, struct iwx_alive_resp_v5)) {
                      SYNC_RESP_STRUCT(resp5, pkt, struct iwx_alive_resp_v5 *);
                      sc->sc_uc.uc_lmac_error_event_table[0] = le32toh(
-@@ -21851,8 +22168,20 @@ iwx_rx_pkt(struct iwx_softc *sc, struct iwx_rx_data *data, struct mbuf_list *ml)
+@@ -21851,8 +22251,20 @@ iwx_rx_pkt(struct iwx_softc *sc, struct iwx_rx_data *data, struct mbuf_list *ml)
              case IWX_WIDE_ID(ItlFtm::LocationGroup, ItlFtm::RangeRequest):
              case IWX_WIDE_ID(ItlFtm::LocationGroup, ItlFtm::RangeAbort):
                  break;
@@ -991,7 +1081,7 @@ index cadf8b5..df80397 100644
                  
              case IWX_WIDE_ID(IWX_REGULATORY_AND_NVM_GROUP,
                               IWX_NVM_ACCESS_COMPLETE):
-@@ -22425,8 +22754,11 @@ iwx_intr_msix(OSObject *object, IOInterruptEventSource* sender, int count)
+@@ -22425,8 +22837,11 @@ iwx_intr_msix(OSObject *object, IOInterruptEventSource* sender, int count)
      int vector = 0;
      const int generation = sc->sc_generation;
      
@@ -1003,7 +1093,7 @@ index cadf8b5..df80397 100644
      IWX_WRITE(sc, IWX_CSR_MSIX_FH_INT_CAUSES_AD, inta_fh);
      IWX_WRITE(sc, IWX_CSR_MSIX_HW_INT_CAUSES_AD, inta_hw);
      inta_fh &= sc->sc_fh_mask;
-@@ -22444,12 +22776,48 @@ iwx_intr_msix(OSObject *object, IOInterruptEventSource* sender, int count)
+@@ -22444,12 +22859,48 @@ iwx_intr_msix(OSObject *object, IOInterruptEventSource* sender, int count)
          sc->sc_fw_chunk_done = 1;
          that->wakeupOn(&sc->sc_fw);
      }
@@ -1052,7 +1142,7 @@ index cadf8b5..df80397 100644
  #if 1 /* usually #ifdef IWX_DEBUG but always enabled for now */
          int i;
          
-@@ -22480,6 +22848,19 @@ iwx_intr_msix(OSObject *object, IOInterruptEventSource* sender, int count)
+@@ -22480,6 +22931,19 @@ iwx_intr_msix(OSObject *object, IOInterruptEventSource* sender, int count)
      }
      
      if (inta_hw & IWX_MSIX_HW_INT_CAUSES_REG_HW_ERR) {
@@ -1072,7 +1162,7 @@ index cadf8b5..df80397 100644
          XYLogE("%s: hardware error, stopping device \n", DEVNAME(sc));
          if ((sc->sc_flags & IWX_FLAG_SHUTDOWN) == 0) {
              sc->sc_flags |= IWX_FLAG_HW_ERR;
-@@ -22487,9 +22868,37 @@ iwx_intr_msix(OSObject *object, IOInterruptEventSource* sender, int count)
+@@ -22487,9 +22951,37 @@ iwx_intr_msix(OSObject *object, IOInterruptEventSource* sender, int count)
          }
          return 1;
      }
@@ -1110,7 +1200,7 @@ index cadf8b5..df80397 100644
          
          /* Firmware has now configured the RFH. */
          if (sc->sc_device_family >= IWX_DEVICE_FAMILY_BZ)
-@@ -22623,6 +23032,24 @@ const struct iwl_cfg iwl_be_bz_cfg = {
+@@ -22623,6 +23115,24 @@ const struct iwl_cfg iwl_be_bz_cfg = {
      .max_tx_agg_size = IEEE80211_MAX_AMPDU_BUF_HT,
      .num_rbds = IWL_NUM_RBDS_BZ_EHT,
  };
@@ -1135,7 +1225,7 @@ index cadf8b5..df80397 100644
  #endif
  
  const struct iwl_cfg_trans_params iwl_ax200_trans_cfg = {
-@@ -22784,6 +23211,12 @@ static const struct pci_matchid iwx_devices[] = {
+@@ -22784,6 +23294,12 @@ static const struct pci_matchid iwx_devices[] = {
      {IWL_PCI_DEVICE(0xa840, PCI_ANY_ID, iwl_bz_trans_cfg)},
      {IWL_PCI_DEVICE(0x7740, PCI_ANY_ID, iwl_bz_trans_cfg)},
      {IWL_PCI_DEVICE(0x4d40, PCI_ANY_ID, iwl_bz_trans_cfg)},
@@ -1148,7 +1238,7 @@ index cadf8b5..df80397 100644
  #endif
      /* Qu devices */
      {IWL_PCI_DEVICE(0x02F0, PCI_ANY_ID, iwl_qu_trans_cfg)},
-@@ -23854,6 +24287,7 @@ bool ItlIwx::
+@@ -23854,6 +24370,7 @@ bool ItlIwx::
  intrFilter(OSObject *object, IOFilterInterruptEventSource *src)
  {
      ItlIwx *that = (ItlIwx*)object;
@@ -1156,7 +1246,7 @@ index cadf8b5..df80397 100644
      if (!that->com.sc_msix)
          IWX_WRITE(&that->com, IWX_CSR_INT_MASK, 0);
      return true;
-@@ -23887,19 +24321,37 @@ iwx_attach(struct iwx_softc *sc, struct pci_attach_args *pa)
+@@ -23887,19 +24404,37 @@ iwx_attach(struct iwx_softc *sc, struct pci_attach_args *pa)
      reg = pci_conf_read(sc->sc_pct, sc->sc_pcitag, 0x40);
      pci_conf_write(sc->sc_pct, sc->sc_pcitag, 0x40, reg & ~0xff00);
  
@@ -1195,7 +1285,7 @@ index cadf8b5..df80397 100644
          XYLogE("%s: can't map mem space\n", DEVNAME(sc));
          return false;
      }
-@@ -23924,13 +24376,19 @@ iwx_attach(struct iwx_softc *sc, struct pci_attach_args *pa)
+@@ -23924,13 +24459,19 @@ iwx_attach(struct iwx_softc *sc, struct pci_attach_args *pa)
              PCI_COMMAND_STATUS_REG, reg);
      }
      
@@ -1216,7 +1306,7 @@ index cadf8b5..df80397 100644
          if (interruptType &
  #ifdef AIRPORT_WCL
              (sc->sc_msix ? kIOInterruptTypePCIMessagedX : kIOInterruptTypePCIMessaged)
-@@ -23942,8 +24400,15 @@ iwx_attach(struct iwx_softc *sc, struct pci_attach_args *pa)
+@@ -23942,8 +24483,15 @@ iwx_attach(struct iwx_softc *sc, struct pci_attach_args *pa)
              msiIntrIndex = index;
              break;
          }
@@ -1232,7 +1322,7 @@ index cadf8b5..df80397 100644
          XYLogE("%s: can't find MSI interrupt controller\n", DEVNAME(sc));
          return false;
      }
-@@ -23969,7 +24434,10 @@ iwx_attach(struct iwx_softc *sc, struct pci_attach_args *pa)
+@@ -23969,7 +24517,10 @@ iwx_attach(struct iwx_softc *sc, struct pci_attach_args *pa)
      IWX_WRITE(sc, IWX_CSR_INT, ~0);
      IWX_WRITE(sc, IWX_CSR_FH_INT_STATUS, ~0);
      
@@ -1243,7 +1333,7 @@ index cadf8b5..df80397 100644
  #ifdef AIRPORT_WCL
      if (sc->sc_msix)
          XYLogE("BE200 raw HW_REV=0x%x HW_RF_ID=0x%x\n",
-@@ -23991,6 +24459,7 @@ iwx_attach(struct iwx_softc *sc, struct pci_attach_args *pa)
+@@ -23991,6 +24542,7 @@ iwx_attach(struct iwx_softc *sc, struct pci_attach_args *pa)
      pci_match(PCI_VENDOR_INTEL, device, subsystem_vendor, subsystem_device, iwx_devices,
                nitems(iwx_devices), (void **)&com.sc_cfg_params);
      if (!com.sc_cfg_params) {
@@ -1251,7 +1341,7 @@ index cadf8b5..df80397 100644
          XYLogE("%s: Why??? unknown adapter type\n", DEVNAME(sc));
          return false;
      }
-@@ -23999,10 +24468,12 @@ iwx_attach(struct iwx_softc *sc, struct pci_attach_args *pa)
+@@ -23999,10 +24551,12 @@ iwx_attach(struct iwx_softc *sc, struct pci_attach_args *pa)
      sc->sc_be.family = IwxBE::pciFamily(device);
      if (sc->sc_be.family != IwxBE::None) {
          if (!IwxBE::macMatches(sc->sc_be.family, CSR_HW_REV_TYPE(sc->sc_hw_rev))) {
@@ -1265,7 +1355,7 @@ index cadf8b5..df80397 100644
      }
  #endif
      for (i = 0; i < ARRAY_SIZE(iwl_dev_info_table); i++) {
-@@ -24089,6 +24560,14 @@ iwx_attach(struct iwx_softc *sc, struct pci_attach_args *pa)
+@@ -24089,6 +24643,14 @@ iwx_attach(struct iwx_softc *sc, struct pci_attach_args *pa)
              return false;
          }
          sc->sc_be.max_api = gl_api;
@@ -1280,7 +1370,7 @@ index cadf8b5..df80397 100644
      }
      XYLogE("Found PCI dev %04x/%04x, rev=0x%x, rfid=0x%x fw: %s\n",
            device, subsystem_device,
-@@ -24109,38 +24588,51 @@ iwx_attach(struct iwx_softc *sc, struct pci_attach_args *pa)
+@@ -24109,38 +24671,51 @@ iwx_attach(struct iwx_softc *sc, struct pci_attach_args *pa)
          err = iwx_dma_contig_alloc(sc->sc_dmat, &sc->ctxt_info_dma,
                                     sizeof(struct iwx_context_info), 0);
      if (err) {

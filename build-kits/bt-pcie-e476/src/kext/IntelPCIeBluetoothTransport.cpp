@@ -930,14 +930,16 @@ void IntelPCIeBluetoothTransport::dispatchRxFrame(uint32_t pciePktType,
         uint8_t subEvt = data[2];
         if (fInBootloader) {
             if (subEvt == BTINTEL_HCI_VENDOR_EVT_BOOTUP) {
+                uint32_t liveStage = fBar0Base ? readReg32(BTINTEL_PCIE_CSR_BOOT_STAGE_REG) : fBootStageCache;
+                fBootStageCache = liveStage;
                 signalFlag(&fBootupReceived);
-                if (fBootStageCache & BTINTEL_PCIE_CSR_BOOT_STAGE_OPFW) {
+                if (liveStage & BTINTEL_PCIE_CSR_BOOT_STAGE_OPFW) {
                     /* Crucial Scorpius Peak PCIe handshake: write D0 immediately after OPFW bootup */
                     IOLockLock(fWaitLock);
                     fAliveCtxt = kAliveCtxtIntelHciReset2;
                     IOLockUnlock(fWaitLock);
                     writeReg32(BTINTEL_PCIE_CSR_IPC_SLEEP_CTL_REG, BTINTEL_PCIE_STATE_D0);
-                } else if (fBootStageCache & BTINTEL_PCIE_CSR_BOOT_STAGE_IML) {
+                } else if (liveStage & BTINTEL_PCIE_CSR_BOOT_STAGE_IML) {
                     /* IML has no D0 transition; signal completion immediately */
                     signalFlag(&fD0Ready);
                 }

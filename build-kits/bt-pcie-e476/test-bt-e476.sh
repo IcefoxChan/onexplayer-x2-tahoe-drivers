@@ -135,7 +135,15 @@ run_b2() {
     load_kext_runtime
 
     echo ">>> Running btintel-ctl bringup $FW_DIR ..."
-    "$CLI_BIN" bringup "$FW_DIR" | tee "$LOG_ROOT/${STAMP}-b2-cli.txt"
+    set +e
+    "$CLI_BIN" bringup "$FW_DIR" 2>&1 | tee "$LOG_ROOT/${STAMP}-b2-cli.txt"
+    b2_rc="${PIPESTATUS[0]}"
+    set -e
+    if [ "$b2_rc" -ne 0 ]; then
+        capture_diagnostics "b2-fail"
+        echo "[FAIL] Stage B2 exited with code $b2_rc (see $LOG_ROOT/${STAMP}-b2-cli.txt)"
+        exit "$b2_rc"
+    fi
 
     capture_diagnostics "b2-ok"
     echo "[PASS] Stage B2 completed! Proceed to: sudo $0 b3"
