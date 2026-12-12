@@ -86,7 +86,10 @@ jobs:
             file "$b"
           done
           nm "$OUT/VoodooI2C.kext/Contents/PlugIns/VoodooGPIO.kext/Contents/MacOS/VoodooGPIO" > "$RUNNER_TEMP/nm.txt"; grep -c -i PantherLake "$RUNNER_TEMP/nm.txt"; grep -m5 -i PantherLake "$RUNNER_TEMP/nm.txt"
-          nm "$OUT/VoodooI2C.kext/Contents/MacOS/VoodooI2C" > "$RUNNER_TEMP/nm.txt"; grep -c -i PantherLake "$RUNNER_TEMP/nm.txt"; grep -m5 -i PantherLake "$RUNNER_TEMP/nm.txt"
+          # VoodooI2C PTL support is an Info.plist PCI personality (no new class) -> assert it there
+          grep -q "VoodooI2CPCIPantherLakeController" "$OUT/VoodooI2C.kext/Contents/Info.plist"
+          grep -q "0xe4788086" "$OUT/VoodooI2C.kext/Contents/Info.plist"
+          grep -q "INTC10BC" "$OUT/VoodooI2C.kext/Contents/PlugIns/VoodooGPIO.kext/Contents/Info.plist" || echo "WARN: INTC10BC not found in VoodooGPIO Info.plist"
           grep -c -i "E478\|59000\|INTC10BC" "$OUT"/VoodooI2C.kext/Contents/Info.plist "$OUT"/VoodooI2C.kext/Contents/PlugIns/VoodooGPIO.kext/Contents/Info.plist || true
           cp "$PDIR"/*.dsl "$OUT/" || true
           cp "$PDIR"/*.aml "$OUT/" 2>/dev/null || true
