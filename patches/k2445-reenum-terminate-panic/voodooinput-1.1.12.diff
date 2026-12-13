@@ -1,0 +1,155 @@
+diff -ruN bh/vin/VoodooInput/VoodooInputSimulator/VoodooInputActuatorDevice.cpp src1112/vin/VoodooInput/VoodooInputSimulator/VoodooInputActuatorDevice.cpp
+--- bh/vin/VoodooInput/VoodooInputSimulator/VoodooInputActuatorDevice.cpp	2026-12-13 19:12:43.000000000 +0800
++++ src1112/vin/VoodooInput/VoodooInputSimulator/VoodooInputActuatorDevice.cpp	2026-12-13 22:38:36.723747611 +0800
+@@ -13,6 +13,18 @@
+ 
+ JOJ43_TERMINATE_IMPL(VoodooInputActuatorDevice)
+ 
++bool VoodooInputActuatorDevice::start(IOService* provider) {
++    if (!super::start(provider))
++        return false;
++    joj43SetStarted(true);   // JOJ-43: IOHIDDevice::start succeeded, eventSource exists
++    return true;
++}
++
++void VoodooInputActuatorDevice::stop(IOService* provider) {
++    joj43SetStarted(false);  // JOJ-43: before IOHIDDevice::stop
++    super::stop(provider);
++}
++
+ const unsigned char actuator_report_descriptor[] = {0x06, 0x00, 0xff, 0x09, 0x0d, 0xa1, 0x01, 0x06, 0x00, 0xff, 0x09, 0x0d, 0x15, 0x00, 0x26, 0xff, 0x00, 0x75, 0x08, 0x85, 0x3f, 0x96, 0x0f, 0x00, 0x81, 0x02, 0x09, 0x0d, 0x85, 0x53, 0x96, 0x3f, 0x00, 0x91, 0x02, 0xc0};
+ 
+ IOReturn VoodooInputActuatorDevice::setReport(IOMemoryDescriptor* report, IOHIDReportType reportType, IOOptionBits options) {
+diff -ruN bh/vin/VoodooInput/VoodooInputSimulator/VoodooInputJOJ43.h src1112/vin/VoodooInput/VoodooInputSimulator/VoodooInputJOJ43.h
+--- bh/vin/VoodooInput/VoodooInputSimulator/VoodooInputJOJ43.h	2026-12-13 21:15:44.000000000 +0800
++++ src1112/vin/VoodooInput/VoodooInputSimulator/VoodooInputJOJ43.h	2026-12-13 22:38:36.723579216 +0800
+@@ -1,10 +1,14 @@
+ /*
+- * JOJ-43 (ONEXPLAYER X2, macOS 26): IOHIDDevice::willTerminate/didTerminate take _reserved->eventSource->lock().
+- * A K2445 (USB 1a86:1305) re-enumeration / shutdown faulted there with _reserved == NULL (CR2 0x48,
+- * IOHIDDevice::didTerminate+0x1e: mov rax,[rdi+0xc8]; mov rdi,[rax+0x48]). MacKernelSDK's IOHIDDevice.h does not declare
+- * these two overrides (Apple added them later), so a plain super:: call binds to IOService; the real IOHIDFamily
+- * implementations are called by symbol, like VoodooI2CHID's dispatchEvent (JOJ-45/OC).
+- * Every call is logged with this / retain count / _reserved, and a NULL _reserved is skipped (logged) instead of faulting.
++ * JOJ-43 (ONEXPLAYER X2, macOS 26): IOHIDDevice::willTerminate/didTerminate take _reserved->eventSource->lock()
++ * unconditionally. A K2445 (USB 1a86:1305) re-enumeration / shutdown faulted there with _reserved == NULL (CR2 0x48),
++ * eventSource == NULL (CR2 0x30) and finally eventSource == 1 (CR2 0x31, 1.1.11): the nub's ExpansionData was not a
++ * started, live one when the terminate thread reached it.
++ *
++ * 1.1.12: every nub keeps its own atomic "started" state. It is set only after IOHIDDevice::start succeeded (eventSource
++ * exists from then on) and cleared before IOHIDDevice::stop. Apple's IOHIDDevice::willTerminate/didTerminate (called by
++ * symbol: MacKernelSDK's IOHIDDevice.h does not declare these overrides, so super:: would bind to IOService) run only
++ * while started and with _reserved/eventSource non-NULL, checked immediately before the call. Otherwise IOService's
++ * implementation runs. No IOLog in the terminate path (it widened the window and never reached the unified log).
+  */
+ #ifndef VoodooInputJOJ43_h
+ #define VoodooInputJOJ43_h
+@@ -17,40 +21,34 @@
+     __asm("__ZN11IOHIDDevice12didTerminateEP9IOServicejPb");
+ 
+ static_assert(sizeof(IOHIDDevice) == 0xd0, "IOHIDDevice layout changed: _reserved is no longer at 0xc8");
+-static inline void *joj43_reserved(const IOHIDDevice *d) { return *(void * const *)((const char *)d + 0xc8); }
+-/* ExpansionData::eventSource (offset 0x48): NULL when IOHIDDevice::start never got that far (start failed / still
+-   starting when the USB device went away). IOHIDDevice::willTerminate/didTerminate lock it unconditionally
+-   (1.1.9 panic: IOEventSource::closeGate+0x9, CR2 0x30, from IOHIDDevice::didTerminate+0x27). */
++static inline void *joj43_reserved(const IOHIDDevice *d) { return __atomic_load_n((void * const *)((const char *)d + 0xc8), __ATOMIC_ACQUIRE); }
++/* ExpansionData::eventSource (offset 0x48), written by IOHIDDevice::start, cleared by IOHIDDevice::free. */
+ static inline void *joj43_event_source(const IOHIDDevice *d) {
+     void *r = joj43_reserved(d);
+-    return r ? *(void * const *)((const char *)r + 0x48) : nullptr;
++    return r ? __atomic_load_n((void * const *)((const char *)r + 0x48), __ATOMIC_ACQUIRE) : nullptr;
+ }
+ 
+ #define JOJ43_TERMINATE_DECL \
+     bool willTerminate(IOService *provider, IOOptionBits options) override; \
+-    bool didTerminate(IOService *provider, IOOptionBits options, bool *defer) override;
++    bool didTerminate(IOService *provider, IOOptionBits options, bool *defer) override; \
++    bool start(IOService *provider) override; \
++    void stop(IOService *provider) override; \
++    void joj43SetStarted(bool v) { __atomic_store_n(&joj43Started, v, __ATOMIC_SEQ_CST); } \
++    bool joj43IsStarted() const { return __atomic_load_n(&joj43Started, __ATOMIC_SEQ_CST); } \
++private: \
++    bool joj43Started {false}; \
++public:
+ 
+ #define JOJ43_TERMINATE_IMPL(Cls) \
+ bool Cls::willTerminate(IOService *provider, IOOptionBits options) { \
+-    void *r = joj43_reserved(this); \
+-    void *es = joj43_event_source(this); \
+-    IOLog("VoodooInput JOJ-43: %s %p willTerminate(%s %p) retain %d _reserved %p eventSource %p\n", #Cls, this, \
+-          provider ? provider->getName() : "-", provider, getRetainCount(), r, es); \
+-    if (!r || !es) { \
+-        IOLog("VoodooInput JOJ-43: GUARD %s %p willTerminate with %s NULL: IOHIDDevice part skipped\n", #Cls, this, r ? "eventSource" : "_reserved"); \
+-        return IOService::willTerminate(provider, options); \
+-    } \
+-    return joj43_IOHIDDevice_willTerminate(this, provider, options); \
++    if (joj43IsStarted() && joj43_event_source(this)) \
++        return joj43_IOHIDDevice_willTerminate(this, provider, options); \
++    return IOService::willTerminate(provider, options); \
+ } \
+ bool Cls::didTerminate(IOService *provider, IOOptionBits options, bool *defer) { \
+-    void *r = joj43_reserved(this); \
+-    void *es = joj43_event_source(this); \
+-    IOLog("VoodooInput JOJ-43: %s %p didTerminate(%s %p) retain %d _reserved %p eventSource %p\n", #Cls, this, \
+-          provider ? provider->getName() : "-", provider, getRetainCount(), r, es); \
+-    if (!r || !es) { \
+-        IOLog("VoodooInput JOJ-43: GUARD %s %p didTerminate with %s NULL: IOHIDDevice part skipped\n", #Cls, this, r ? "eventSource" : "_reserved"); \
+-        return IOService::didTerminate(provider, options, defer); \
+-    } \
+-    return joj43_IOHIDDevice_didTerminate(this, provider, options, defer); \
++    if (joj43IsStarted() && joj43_event_source(this)) \
++        return joj43_IOHIDDevice_didTerminate(this, provider, options, defer); \
++    return IOService::didTerminate(provider, options, defer); \
+ }
+ #endif
++
+diff -ruN bh/vin/VoodooInput/VoodooInputSimulator/VoodooInputSimulatorDevice.cpp src1112/vin/VoodooInput/VoodooInputSimulator/VoodooInputSimulatorDevice.cpp
+--- bh/vin/VoodooInput/VoodooInputSimulator/VoodooInputSimulatorDevice.cpp	2026-12-13 19:12:43.000000000 +0800
++++ src1112/vin/VoodooInput/VoodooInputSimulator/VoodooInputSimulatorDevice.cpp	2026-12-13 22:38:36.723712184 +0800
+@@ -205,6 +205,7 @@
+ bool VoodooInputSimulatorDevice::start(IOService* provider) {
+     if (!super::start(provider))
+         return false;
++    joj43SetStarted(true);   // JOJ-43: IOHIDDevice::start succeeded, eventSource exists
+     ready_for_reports = false;
+ 
+     input_report_buffer = IOBufferMemoryDescriptor::inTaskWithOptions(kernel_task, 0,
+@@ -252,6 +253,7 @@
+ }
+ 
+ void VoodooInputSimulatorDevice::stop(IOService* provider) {
++    joj43SetStarted(false);  // JOJ-43: before IOHIDDevice::stop
+     releaseResources();
+     
+     PMstop();
+diff -ruN bh/vin/VoodooInput/VoodooInputSimulator/VoodooInputSimulatorDevice.hpp src1112/vin/VoodooInput/VoodooInputSimulator/VoodooInputSimulatorDevice.hpp
+--- bh/vin/VoodooInput/VoodooInputSimulator/VoodooInputSimulatorDevice.hpp	2026-12-13 19:12:43.000000000 +0800
++++ src1112/vin/VoodooInput/VoodooInputSimulator/VoodooInputSimulatorDevice.hpp	2026-12-13 22:38:36.723647444 +0800
+@@ -120,8 +120,6 @@
+ 
+     IOReturn setPowerState(unsigned long whichState, IOService* whatDevice) override;
+ 
+-    bool start(IOService* provider) override;
+-    void stop(IOService* provider) override;
+     void releaseResources();
+ 
+ private:
+diff -ruN bh/vin-Info.plist src1112/vin-Info.plist
+--- bh/vin-Info.plist	2026-12-13 21:56:51.000000000 +0800
++++ src1112/vin-Info.plist	2026-12-13 22:38:36.723771725 +0800
+@@ -17,13 +17,13 @@
+ 	<key>CFBundlePackageType</key>
+ 	<string>KEXT</string>
+ 	<key>CFBundleShortVersionString</key>
+-	<string>1.1.11</string>
++	<string>1.1.12</string>
+ 	<key>CFBundleSupportedPlatforms</key>
+ 	<array>
+ 		<string>MacOSX</string>
+ 	</array>
+ 	<key>CFBundleVersion</key>
+-	<string>1.1.11</string>
++	<string>1.1.12</string>
+ 	<key>DTCompiler</key>
+ 	<string>com.apple.compilers.llvm.clang.1_0</string>
+ 	<key>DTPlatformBuild</key>

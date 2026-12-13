@@ -1,0 +1,11 @@
+--- /tmp/meow-tracks/kmod-fix/src/hid-Info.plist	2026-12-13 17:53:56.342626038 +0800
++++ new/hid-Info.plist	2026-12-13 19:12:54.000000000 +0800
+@@ -353,7 +353,7 @@
+ 			<key>IOProviderClass</key>
+ 			<string>IOHIDInterface</string>
+ 			<key>TouchscreenCollectionEvents</key>
+-			<true/>
++			<false/>
+ 			<key>TouchscreenNativeMode</key>
+ 			<integer>3</integer>
+ 			<key>TouchscreenTransform</key>

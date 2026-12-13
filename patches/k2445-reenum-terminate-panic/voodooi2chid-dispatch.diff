@@ -1,0 +1,146 @@
+diff -ruN src/hid-orig/Sensors/VoodooI2CSensorHubEventDriver.cpp src/hid-joj45/Sensors/VoodooI2CSensorHubEventDriver.cpp
+--- src/hid-orig/Sensors/VoodooI2CSensorHubEventDriver.cpp	2026-12-13 07:28:30
++++ src/hid-joj45/Sensors/VoodooI2CSensorHubEventDriver.cpp	2026-12-13 07:28:30
+@@ -14,6 +14,8 @@
+ 
+ #define super IOHIDEventService
+ OSDefineMetaClassAndStructors(VoodooI2CSensorHubEventDriver, IOHIDEventService);
++JOJ43_DISPATCH_IMPL(VoodooI2CSensorHubEventDriver)
++
+ 
+ const char* VoodooI2CSensorHubEventDriver::getProductName() {
+     VoodooI2CHIDDevice* i2c_hid_device = OSDynamicCast(VoodooI2CHIDDevice, hid_device);
+diff -ruN src/hid-orig/Sensors/VoodooI2CSensorHubEventDriver.hpp src/hid-joj45/Sensors/VoodooI2CSensorHubEventDriver.hpp
+--- src/hid-orig/Sensors/VoodooI2CSensorHubEventDriver.hpp	2026-12-13 07:28:30
++++ src/hid-joj45/Sensors/VoodooI2CSensorHubEventDriver.hpp	2026-12-13 07:28:30
+@@ -9,6 +9,7 @@
+ #ifndef VoodooI2CSensorHubEventDriver_hpp
+ #define VoodooI2CSensorHubEventDriver_hpp
+ 
++#include "../VoodooI2CJOJ43Dispatch.h"
+ #include <IOKit/IOLib.h>
+ #include <IOKit/IOKitKeys.h>
+ #include <IOKit/IOService.h>
+@@ -35,6 +36,7 @@
+     IOReturn setReport(IOMemoryDescriptor* report, IOHIDReportType reportType, UInt32 reportID);
+     
+     bool willTerminate(IOService* provider, IOOptionBits options) override;
++    JOJ43_DISPATCH_DECL
+ 
+  protected:
+  private:
+diff -ruN src/hid-orig/VoodooI2CJOJ43Dispatch.h src/hid-joj45/VoodooI2CJOJ43Dispatch.h
+--- src/hid-orig/VoodooI2CJOJ43Dispatch.h	1969-12-31 16:00:00
++++ src/hid-joj45/VoodooI2CJOJ43Dispatch.h	2026-12-13 07:28:30
+@@ -0,0 +1,32 @@
++/*
++ * JOJ-43 root fix (ONEXPLAYER X2, macOS 26 Tahoe).
++ * IOHIDEventService does not override these IOService/IORegistryEntry virtuals, but IOHIDDevice does. Our
++ * event drivers inherited them, and at run time the inherited didTerminate slot of
++ * VoodooI2CPrecisionTouchpadHIDEventDriver dispatched into IOHIDDevice::didTerminate (caught by HIDTerminateFix:
++ * "did this=VoodooI2CPrecisionTouchpadHIDEventDriver provider=IOHIDInterface"). IOHIDDevice::didTerminate then read
++ * this+0xc8 (here digitiser.fingers, not IOHIDDevice::_reserved) and [that+0x48]: CR2 0x48 once fingers was released,
++ * 0x30/0x31 for whatever followed the OSArray, an unmapped address after it was freed.
++ * Defining the slots locally (like willTerminate, which never misdispatched) and calling the IOService /
++ * IORegistryEntry implementations by symbol keeps the IOHIDDevice code out of these objects.
++ */
++#ifndef VoodooI2CJOJ43Dispatch_h
++#define VoodooI2CJOJ43Dispatch_h
++#include <IOKit/IOService.h>
++extern "C" bool joj43_IOService_didTerminate(IOService *, IOService *, IOOptionBits, bool *) __asm("__ZN9IOService12didTerminateEPS_jPb");
++extern "C" bool joj43_IORegistryEntry_setProperty_sym(IORegistryEntry *, const OSSymbol *, OSObject *) __asm("__ZN15IORegistryEntry11setPropertyEPK8OSSymbolP8OSObject");
++extern "C" IOReturn joj43_IOService_configureReport(IOService *, IOReportChannelList *, IOReportConfigureAction, void *, void *) __asm("__ZN9IOService15configureReportEP19IOReportChannelListjPvS2_");
++extern "C" IOReturn joj43_IOService_updateReport(IOService *, IOReportChannelList *, IOReportUpdateAction, void *, void *) __asm("__ZN9IOService12updateReportEP19IOReportChannelListjPvS2_");
++
++#define JOJ43_DISPATCH_DECL \
++    bool didTerminate(IOService *provider, IOOptionBits options, bool *defer) override; \
++    using IOHIDEventService::setProperty; \
++    bool setProperty(const OSSymbol *aKey, OSObject *anObject) override; \
++    IOReturn configureReport(IOReportChannelList *channels, IOReportConfigureAction action, void *result, void *destination) override; \
++    IOReturn updateReport(IOReportChannelList *channels, IOReportUpdateAction action, void *result, void *destination) override;
++
++#define JOJ43_DISPATCH_IMPL(Cls) \
++bool Cls::didTerminate(IOService *provider, IOOptionBits options, bool *defer) { return joj43_IOService_didTerminate(this, provider, options, defer); } \
++bool Cls::setProperty(const OSSymbol *aKey, OSObject *anObject) { return joj43_IORegistryEntry_setProperty_sym(this, aKey, anObject); } \
++IOReturn Cls::configureReport(IOReportChannelList *channels, IOReportConfigureAction action, void *result, void *destination) { return joj43_IOService_configureReport(this, channels, action, result, destination); } \
++IOReturn Cls::updateReport(IOReportChannelList *channels, IOReportUpdateAction action, void *result, void *destination) { return joj43_IOService_updateReport(this, channels, action, result, destination); }
++#endif
+diff -ruN src/hid-orig/VoodooI2CMultitouchHIDEventDriver.cpp src/hid-joj45/VoodooI2CMultitouchHIDEventDriver.cpp
+--- src/hid-orig/VoodooI2CMultitouchHIDEventDriver.cpp	2026-12-13 07:28:30
++++ src/hid-joj45/VoodooI2CMultitouchHIDEventDriver.cpp	2026-12-13 07:28:30
+@@ -22,6 +22,8 @@
+ 
+ #define super IOHIDEventService
+ OSDefineMetaClassAndStructors(VoodooI2CMultitouchHIDEventDriver, IOHIDEventService);
++JOJ43_DISPATCH_IMPL(VoodooI2CMultitouchHIDEventDriver)
++
+ 
+ AbsoluteTime last_multi_touch_event = 0;
+ 
+diff -ruN src/hid-orig/VoodooI2CMultitouchHIDEventDriver.hpp src/hid-joj45/VoodooI2CMultitouchHIDEventDriver.hpp
+--- src/hid-orig/VoodooI2CMultitouchHIDEventDriver.hpp	2026-12-13 07:28:30
++++ src/hid-joj45/VoodooI2CMultitouchHIDEventDriver.hpp	2026-12-13 07:28:30
+@@ -14,6 +14,7 @@
+ 
+ #define _IOKIT_HID_IOHIDEVENTDRIVER_H
+ 
++#include "VoodooI2CJOJ43Dispatch.h"
+ #include <libkern/OSBase.h>
+ 
+ #include <IOKit/IOLib.h>
+@@ -115,6 +116,7 @@
+      */
+ 
+     bool willTerminate(IOService* provider, IOOptionBits options) override;
++    JOJ43_DISPATCH_DECL
+ 
+     /*Gets the latest value of an element by issuing a getReport request to the
+      * device. Necessary due to changes between 10.11 and 10.12.
+diff -ruN src/hid-orig/VoodooI2CPrecisionTouchpadHIDEventDriver.cpp src/hid-joj45/VoodooI2CPrecisionTouchpadHIDEventDriver.cpp
+--- src/hid-orig/VoodooI2CPrecisionTouchpadHIDEventDriver.cpp	2026-12-13 07:28:30
++++ src/hid-joj45/VoodooI2CPrecisionTouchpadHIDEventDriver.cpp	2026-12-13 07:57:10
+@@ -10,6 +10,7 @@
+ 
+ #define super VoodooI2CMultitouchHIDEventDriver
+ OSDefineMetaClassAndStructors(VoodooI2CPrecisionTouchpadHIDEventDriver, VoodooI2CMultitouchHIDEventDriver);
++JOJ43_DISPATCH_IMPL(VoodooI2CPrecisionTouchpadHIDEventDriver)
+ 
+ void VoodooI2CPrecisionTouchpadHIDEventDriver::enterPrecisionTouchpadMode() {
+     UInt8 inputMode[] = { INPUT_MODE_TOUCHPAD };
+diff -ruN src/hid-orig/VoodooI2CPrecisionTouchpadHIDEventDriver.hpp src/hid-joj45/VoodooI2CPrecisionTouchpadHIDEventDriver.hpp
+--- src/hid-orig/VoodooI2CPrecisionTouchpadHIDEventDriver.hpp	2026-12-13 07:28:30
++++ src/hid-joj45/VoodooI2CPrecisionTouchpadHIDEventDriver.hpp	2026-12-13 07:57:10
+@@ -52,6 +52,9 @@
+     /* @inherit */
+     IOReturn setPowerState(unsigned long whichState, IOService* whatDevice) override;
+ 
++    /* JOJ-43: own the IOHIDDevice-overridden IOService slots here too (subclass slot still misdispatched) */
++    JOJ43_DISPATCH_DECL
++
+  protected:
+     
+     /*
+diff -ruN src/hid-orig/VoodooI2CTouchscreenHIDEventDriver.cpp src/hid-joj45/VoodooI2CTouchscreenHIDEventDriver.cpp
+--- src/hid-orig/VoodooI2CTouchscreenHIDEventDriver.cpp	2026-12-13 07:28:30
++++ src/hid-joj45/VoodooI2CTouchscreenHIDEventDriver.cpp	2026-12-13 07:58:18
+@@ -31,6 +31,7 @@
+ }
+ 
+ OSDefineMetaClassAndStructors(VoodooI2CTouchscreenHIDEventDriver, VoodooI2CMultitouchHIDEventDriver);
++JOJ43_DISPATCH_IMPL(VoodooI2CTouchscreenHIDEventDriver)
+ 
+ // Override of VoodooI2CMultitouchHIDEventDriver
+ 
+diff -ruN src/hid-orig/VoodooI2CTouchscreenHIDEventDriver.hpp src/hid-joj45/VoodooI2CTouchscreenHIDEventDriver.hpp
+--- src/hid-orig/VoodooI2CTouchscreenHIDEventDriver.hpp	2026-12-13 07:28:30
++++ src/hid-joj45/VoodooI2CTouchscreenHIDEventDriver.hpp	2026-12-13 07:58:18
+@@ -72,6 +72,9 @@
+ 
+     /* JOJ-45: TouchscreenCollectionEvents can be flipped at runtime (hidutil property --set) */
+     IOReturn setProperties(OSObject* properties) override;
++
++    /* JOJ-43: own the IOHIDDevice-overridden IOService slots in every subclass */
++    JOJ43_DISPATCH_DECL
+     
+  protected:
+     /* The transducer is checked for stylus operation and pointer event dispatched.  x,y,z & pressure information is

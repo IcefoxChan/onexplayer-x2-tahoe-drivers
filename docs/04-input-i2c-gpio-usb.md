@@ -1,5 +1,7 @@
 > **Status update (2026-12-13):** The Novatek touchscreen (NVTK0603) and the magnetic keyboard/touchpad (K2445) are now in use on the device with the VoodooI2C/VoodooI2CHID stack described below (confirmed by the owner; this document remains the analysis, not a test log). Touchpad tap-to-click was enabled as a macOS user default.
 
+> **Update (2026-12-13):** The K2445 re-enumeration / shutdown panic in IOHIDDevice::didTerminate is fixed by VoodooInput 1.1.12 + the VoodooI2CHID dispatch fix + HIDTerminateFix 1.0.1; see [patches/k2445-reenum-terminate-panic/](../patches/k2445-reenum-terminate-panic/README.md). Load order: `Lilu.kext` -> `HIDTerminateFix.kext` -> ... -> `VoodooI2CHID.kext`.
+
 # Track 4 Report — Input, I2C/GPIO, USB & Peripherals (ONEXPLAYER X2 / macOS 26 Tahoe)
 
 **Role:** Track 4 Lead (Input, I2C/GPIO, USB & Peripherals)  

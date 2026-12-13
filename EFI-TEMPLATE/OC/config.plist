@@ -350,6 +350,24 @@
 				<key>Arch</key>
 				<string>x86_64</string>
 				<key>BundlePath</key>
+				<string>HIDTerminateFix.kext</string>
+				<key>Comment</key>
+				<string>HIDTerminateFix 1.0.1 (K2445 re-enumeration/shutdown panic guard, Lilu plugin)</string>
+				<key>Enabled</key>
+				<true/>
+				<key>ExecutablePath</key>
+				<string>Contents/MacOS/HIDTerminateFix</string>
+				<key>MaxKernel</key>
+				<string></string>
+				<key>MinKernel</key>
+				<string>15.0.0</string>
+				<key>PlistPath</key>
+				<string>Contents/Info.plist</string>
+			</dict>
+			<dict>
+				<key>Arch</key>
+				<string>x86_64</string>
+				<key>BundlePath</key>
 				<string>AppleALC.kext</string>
 				<key>Comment</key>
 				<string>AppleALC 1.9.8 | Realtek ALC245 via spoofed 8086:51CA (alcid=12)</string>

@@ -34,6 +34,7 @@ Open-source Hackintosh EFI template, Panther Lake ACPI patches, custom macOS 26 
 - **MeowXE3 unified build (2026-12-13, built and signed, not installed yet)**: one NVMTLDriver with the sandbox-storm fix and fc prune (first CA uber-shader compile about 5 s -> about 0.1 s), zero-copy video planes (3-4x per frame) and Safari WebGL Option A, plus Zink Phase 2; kernel 1.0.17 with S4 wake, external display hot-plug/mirror, HiDPI 0119, the logout-hang watchdog and the extended desktop (second head). Clean 16:10 display override. VoodooInput 1.1.8 fixes the shutdown/restart panic. Details: [patches/meowxe3-unified/](patches/meowxe3-unified/README.md).
 - **MeowXE3 1.0.18 unified (2026-12-13)**: the 1.0.17 unified build plus MOVNTI non-temporal scan-out copies (270 deg rotation 6.9-11.5 ms -> 1.75-2.5 ms per frame), opt-in GGTT direct scan-out, the 0121 GOP Apple-logo preserve, Intel hardware video decode through VideoToolbox (H.264/HEVC/AV1/VP9 via Mesa 26.3.0 Vulkan Video) and the X2 Clean Mic RNNoise denoiser. Details: [patches/meowxe3-1.0.18/](patches/meowxe3-1.0.18/README.md).
 - **Input**: Novatek touchscreen (NVTK0603), magnetic keyboard/touchpad (K2445) in use on the device.
+- **K2445 hot-plug / shutdown panic fixed (2026-12-13)**: re-enumerating the magnetic keyboard/touchpad or restarting panicked in IOHIDDevice::didTerminate (VoodooI2C touchpad driver misdispatched into IOHIDFamily code). Fix = VoodooInput 1.1.12 + VoodooI2CHID dispatch overrides + new Lilu plugin HIDTerminateFix 1.0.1 (load right after Lilu). Verified: K2445 re-enumeration x2 and unassisted restarts with 0 panics. Display sleep/wake not re-tested yet. Details: [patches/k2445-reenum-terminate-panic/](patches/k2445-reenum-terminate-panic/README.md).
 - **Boot**: OpenCanopy 1.0.8 picker (PickerMode External, GoldenGate). Windows boot repaired with PlatformInfo UpdateSMBIOSMode = Custom plus Kernel Quirks CustomSMBIOSGuid = true (EFI-TEMPLATE/OC/config.plist carries both settings; the template itself still uses the Builtin picker and does not ship OpenCanopy).
 - Still open: sleep (S0ix unsupported); Wi-Fi 7 BE201 is cloud-built and not covered by this status update.
 
@@ -57,6 +58,7 @@ Open-source Hackintosh EFI template, Panther Lake ACPI patches, custom macOS 26 
 │   ├── audio-alc245-e428/             # AppleALC Panther Lake 0xE428 + ALC245 Layout 14 patch
 │   ├── i2c-gpio-pantherlake/          # VoodooI2C (E450/E478-E47B) & VoodooGPIO (INTC10BC) patches
 │   ├── voodoo-input-shutdown-panic/   # VoodooInput 1.1.8: no manual child stop/detach (didTerminate panic)
+│   ├── k2445-reenum-terminate-panic/  # VoodooInput 1.1.12 + VoodooI2CHID dispatch fix + HIDTerminateFix 1.0.1 (K2445 hot-plug/shutdown panic)
 │   ├── meowxe3-unified/               # 2026-12-13 unified MeowXE3 userspace + kernel patches, 16:10 override, install/rollback
 │   └── meowxe3-1.0.18/                # 1.0.18: MOVNTI + GGTT direct scan-out, 0121 GOP logo, VideoToolbox HW decode, X2 Clean Mic
 ├── scripts/
