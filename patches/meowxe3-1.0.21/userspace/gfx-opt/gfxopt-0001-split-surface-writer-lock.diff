@@ -1,0 +1,47 @@
+--- a/plugin/NVMTLEventSync.m
++++ b/plugin/NVMTLEventSync.m
+@@ -42,12 +42,25 @@
+ // Queue keys and command-buffer references are weak. An abandoned recording is
+ // never registered; completion removes committed entries without retaining VRAM.
+ static NSMapTable *nvmtl_surface_writers;
++// MeowXE3 gfx-opt (2026-12-13): the pending-surface-write map has its own lock. It used to share the global
++// [NVMTLCommandBuffer class] lock, which the G-SUB worker also holds across vkQueueSubmit (an xe exec ioctl round trip);
++// WindowServer's main thread then blocked in renderCommandEncoderWithDescriptor -> nvmtl_surface_in_for_cb ->
++// pending_write until the submit returned (sample: ~42% of its lock waits). Every access to the map goes through this
++// lock and nothing inside it takes the class lock, so the order is always class lock -> map lock. NVMTL_WRITERS_LOCK=class
++// restores the old shared lock.
++static id nvmtl_surface_writers_lock(void) {
++    static id lock; static dispatch_once_t once;
++    dispatch_once(&once, ^{ const char *e = getenv("NVMTL_WRITERS_LOCK");
++        lock = (e && !strcmp(e, "class")) ? (id)[NVMTLCommandBuffer class] : [NSObject new];
++        nvlog("gfx-opt: surface-writer map lock %s", lock == (id)[NVMTLCommandBuffer class] ? "SHARED with the class lock (NVMTL_WRITERS_LOCK=class)" : "split from the class lock"); });
++    return lock;
++}
+ static NSString *nvmtl_surface_writer_key(NVMTLTexture *t) {
+     return [NSString stringWithFormat:@"%u:%lu", (unsigned)IOSurfaceGetID(t->_surf), (unsigned long)t->_plane];
+ }
+ static BOOL nvmtl_surface_pending_write(NVMTLCommandBuffer *cb, NVMTLTexture *t) {
+     if (!cb || !t || !t->_surf) return NO;
+-    @synchronized ([NVMTLCommandBuffer class]) {
++    @synchronized (nvmtl_surface_writers_lock()) {
+         NSString *key = nvmtl_surface_writer_key(t);
+         for (id queue in nvmtl_surface_writers.keyEnumerator) {
+             NSDictionary *writes = [nvmtl_surface_writers objectForKey:queue];
+@@ -63,7 +76,7 @@
+ static void nvmtl_surface_register_writes(NVMTLCommandBuffer *cb) {
+     // The same lock as pending_write and finish_writes, taken here too: the map is shared with the completion thread, and
+     // its one caller holding this (recursive) lock today must not be what keeps WindowServer's heap intact.
+-    @synchronized ([NVMTLCommandBuffer class]) {
++    @synchronized (nvmtl_surface_writers_lock()) {
+         if (!nvmtl_surface_writers) nvmtl_surface_writers = [NSMapTable weakToStrongObjectsMapTable];
+         NSMutableDictionary *writes = [nvmtl_surface_writers objectForKey:cb->_queue];
+         for (NVMTLSubmissionPart *part in cb->_parts) for (NVMTLTexture *t in part->surfaces) {
+@@ -76,7 +89,7 @@
+     }
+ }
+ static void nvmtl_surface_finish_writes(NVMTLCommandBuffer *cb) {
+-    @synchronized ([NVMTLCommandBuffer class]) {
++    @synchronized (nvmtl_surface_writers_lock()) {
+         NSMutableDictionary *writes = [nvmtl_surface_writers objectForKey:cb->_queue];
+         for (NSString *key in [writes.allKeys copy]) {
+             NVMTLPendingSurfaceWrite *write = writes[key];
