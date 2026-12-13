@@ -94,5 +94,5 @@ This project builds on extraordinary work from the open-source Hackintosh & Linu
 
 Original glue scripts, ACPI SSDTs, and PCIe Bluetooth transport code are provided for educational/research use; patches targeting upstream GPL/BSD/PolyForm projects remain under their respective upstream licenses. No Apple proprietary binaries are redistributed in this repository.
 
-## Audio: X2 Harman Speaker + AEC + RNNoise (2026-12-13)
-Working: virtual output **X2 Harman Speaker** (EQ/DRC/-1 dBFS limiter) -> Built-in Output, and **X2 Clean Mic** with SpeexDSP echo cancellation + RNNoise (~14-20 dB speaker echo rejection, 0 underruns). See patches/x2-unified-audio/README.md.
+## Audio: X2 Harman Speaker + AEC3 + DTLN-aec + RNNoise (v3, 2026-12-13)
+Working: **X2 Harman Speaker** is output-only and **X2 Clean Mic** input-only in Sound Settings (hidden single-direction twins in the same HAL plug-in carry the loopback). Playback EQ/DRC/-1 dBFS limiter with a drift-locked resampler (0 slips, 0 reanchors); capture WebRTC AEC3 -> DTLN-aec 128 (ONNX Runtime) -> RNNoise: speech-playback echo -24 -> -76 dBFS at 0.45 and -16 -> -63 dBFS at 0.70, idle floor -43 -> -74 dBFS, 0 underruns. See patches/x2-unified-audio/README.md.
