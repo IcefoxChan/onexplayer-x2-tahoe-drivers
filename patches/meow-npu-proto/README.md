@@ -120,3 +120,34 @@ log show --last 2m --predicate 'eventMessage CONTAINS "MeowNPU"'     # filtered 
 \`\`\`
 ## Rollback (no EFI change involved)
 \`sudo rm -rf /Library/Extensions/MeowNPU.kext && sudo kmutil load -p /Library/Extensions/MeowXE3.kext && sudo reboot\` rebuilds the AuxKC without it.
+
+
+---
+
+# M2 hardware test + v0.2.1 shutdown quiesce (2026-12-13)
+
+## Hardware result (X2, MeowNPU 0.2.0 loaded from AuxKC after a cold boot)
+- `meownpu-ctl boot vpu_50xx_v1.bin` (725,040 B): **OK in 167.6 ms** (2nd boot after sleep: 426 ms). err_stage 0.
+  fw = `Feb 19 2026*NPU50xx*build/ci/npu-fw-ci-ci_branch_UD202608_npu_release_26ww05-20260206_112046-32`.
+  BTRS VPU_STATUS 0x84 -> 0x87, PLL_FREQ 0x26 (ratio 38 = PN), MMU CR0ACK 0x1d, GERROR 0.
+- `ping 10`: 10/10 JSM QUERY_ENGINE_HB -> HB_DONE (0x2204), result 0, latency 74-334 us (steady ~75-100 us).
+  heartbeat = 0 (expected: no compute job has run yet). MSI works: irq_count 10 after 10 pings.
+- `sleep`: OK, VPU_STATUS 0x04, D0I3_CONTROL 0x04 (in D0i3), PLL 0. boot -> ping -> sleep cycle repeated OK. WindowServer unaffected.
+
+## Warm-reboot hang (first boot with 0.2.0 in the AuxKC)
+- `last`: many warm reboots succeeded earlier the same day (07:58->07:59, 08:00->08:01). The 10:25 shutdown -> hang -> cold boot 10:29 was the
+  **first** boot with MeowNPU in the AuxKC. The 10:26 shutdownStall spindump comes from the old session (8682 s uptime, MeowNPU not loaded) and
+  is the usual 1 s userspace stall seen on earlier reboots. No new .panic report was written.
+- So the shutdown side cannot be blamed for that hang (the old kernel never loaded MeowNPU). The suspect is 0.2.0's start() at boot:
+  it enabled PCI MEM decode and registered + enabled MSI on the NPU during early boot, then left CMD.MEM and MSI on for the whole session and
+  across the next reset (no systemWillShutdown/PM). One sample each (warm hang, cold OK) is not proof; it needs a warm-reboot test with 0.2.1.
+
+## v0.2.1 changes
+- start(): only maps BARs, reads fuses with MEM on, then **restores PCI CMD to the firmware value (0x0000)**. No MSI at boot.
+- MSI IOInterruptEventSource is attached in cmdBoot and detached in cmdSleep. cmdSleep also restores CMD (MEM+BME off).
+- cmdStatus turns MEM on just for its reads when the device is off.
+- systemWillShutdown() + PM (PMinit/joinPMtree/registerPowerDriver, 2 states): setPowerState(0)/shutdown/restart/stop -> quiesce =
+  NPU sleep (IP reset + WP off + D0i3) if booted, MSI disabled + removed, CMD restored.
+- Built UUID DAB631C3-C25F-3D92-B7DF-151A38ECD3F2, 0 warnings, nindirectsyms 0. AuxKC rebuilt with `kmutil load -z` keeping
+  MeowXE3 1.0.21, Accel 1.0.18, AGDC 1.0.15, IntelPCIeBT 0.2.0, HighPointIOP/RR + MeowNPU 0.2.1. Takes effect on next boot.
+

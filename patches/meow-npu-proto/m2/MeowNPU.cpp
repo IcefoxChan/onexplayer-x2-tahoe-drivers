@@ -168,6 +168,9 @@ public:
     IOReturn cmdPing(MeowNPUPing *out);
     IOReturn cmdSleep();
     void cmdStatus(MeowNPUStatus *st);
+    IOReturn quiesce();
+    void systemWillShutdown(IOOptionBits specifier) override;
+    IOReturn setPowerState(unsigned long state, IOService *dev) override;
     IOCommandGate *gate = nullptr;
 private:
     IOPCIDevice *pci = nullptr;
@@ -220,6 +223,10 @@ private:
     void freeAll();
     void interruptOccurred(IOInterruptEventSource *src, int count);
     void readFuses();
+    bool irqAttach();
+    void irqDetach();
+    void cmdRestore();
+    bool pmJoined = false;
 };
 OSDefineMetaClassAndStructors(MeowNPU, IOService)
 
@@ -646,21 +653,53 @@ bool MeowNPU::start(IOService *provider) {
     if (!mapV || !mapB) { LOGN("BAR map failed"); stop(provider); return false; }
     regv = (volatile u8 *)mapV->getVirtualAddress(); regb = (volatile u8 *)mapB->getVirtualAddress();
     readFuses();
-    LOGN("M2 attach: rev 0x%02x VPU_STATUS 0x%08x TILE_FUSE cfg 0x%x ratios min %u pn %u max %u. Idle until 'meownpu-ctl boot'.",
+    LOGN("M2.1 attach: rev 0x%02x VPU_STATUS 0x%08x TILE_FUSE cfg 0x%x ratios min %u pn %u max %u. Idle until 'meownpu-ctl boot'.",
          pci->configRead8(kIOPCIConfigRevisionID), rb(VPU_HW_BTRS_LNL_VPU_STATUS), tileFuse, minRatio, pnRatio, maxRatio);
     wl = getWorkLoop(); if (wl) wl->retain();
     gate = IOCommandGate::commandGate(this);
     if (!wl || !gate || wl->addEventSource(gate) != kIOReturnSuccess) { stop(provider); return false; }
-    int msiIndex = -1, t = 0;
-    for (int i = 0; pci->getInterruptType(i, &t) == kIOReturnSuccess; i++) if (t & kIOInterruptTypePCIMessaged) { msiIndex = i; break; }
-    if (msiIndex >= 0) {
-        irq = IOInterruptEventSource::interruptEventSource(this, OSMemberFunctionCast(IOInterruptEventAction, this, &MeowNPU::interruptOccurred), pci, msiIndex);
-        if (irq && wl->addEventSource(irq) == kIOReturnSuccess) irq->enable(); else OSSafeReleaseNULL(irq);
-    }
-    LOGN("MSI index %d %s", msiIndex, irq ? "registered" : "not registered (polling only)");
+    // v0.2.1: MSI is registered only in cmdBoot (userspace-triggered); at system boot we just read fuses,
+    // then put PCI CMD back to its firmware value so the device is untouched until 'meownpu-ctl boot'.
+    cmdRestore();
+    static IOPMPowerState pst[2] = {
+        { kIOPMPowerStateVersion1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0 },
+        { kIOPMPowerStateVersion1, kIOPMPowerOn, kIOPMPowerOn, kIOPMPowerOn, 0, 0, 0, 0, 0, 0, 0, 0 } };
+    PMinit(); provider->joinPMtree(this);
+    if (registerPowerDriver(this, pst, 2) == kIOReturnSuccess) pmJoined = true; else { PMstop(); }
+    LOGN("attach done: CMD restored to 0x%04x, PM %s, MSI deferred to boot", origCmd, pmJoined ? "joined" : "not joined");
     setProperty("MeowNPUState", "off");
     registerService();
     return true;
+}
+bool MeowNPU::irqAttach() {
+    if (irq) return true;
+    int msiIndex = -1, t = 0;
+    for (int i = 0; pci->getInterruptType(i, &t) == kIOReturnSuccess; i++) if (t & kIOInterruptTypePCIMessaged) { msiIndex = i; break; }
+    if (msiIndex < 0) return false;
+    irq = IOInterruptEventSource::interruptEventSource(this, OSMemberFunctionCast(IOInterruptEventAction, this, &MeowNPU::interruptOccurred), pci, msiIndex);
+    if (irq && wl->addEventSource(irq) == kIOReturnSuccess) irq->enable(); else OSSafeReleaseNULL(irq);
+    return irq != nullptr;
+}
+void MeowNPU::irqDetach() {
+    if (!irq) return;
+    irq->disable(); if (wl) wl->removeEventSource(irq); OSSafeReleaseNULL(irq);
+}
+void MeowNPU::cmdRestore() { if (pci) pci->configWrite16(kIOPCIConfigCommand, origCmd); }
+IOReturn MeowNPU::quiesce() { // shutdown / restart / PM off / stop: leave the device as firmware gave it
+    if (state != kMeowStateOff && state != kMeowStateFailed) cmdSleep();
+    irqDetach();
+    cmdRestore();
+    return kIOReturnSuccess;
+}
+static IOReturn gQuiesce(OSObject *o, void *, void *, void *, void *) { return ((MeowNPU *)o)->quiesce(); }
+void MeowNPU::systemWillShutdown(IOOptionBits spec) {
+    if (gate) gate->runAction(gQuiesce); else quiesce();
+    LOGN("systemWillShutdown(0x%x): quiesced, CMD 0x%04x", (unsigned)spec, pci ? pci->configRead16(kIOPCIConfigCommand) : 0);
+    IOService::systemWillShutdown(spec);
+}
+IOReturn MeowNPU::setPowerState(unsigned long ps, IOService *) {
+    if (ps == 0) { if (gate) gate->runAction(gQuiesce); else quiesce(); LOGN("setPowerState(0): quiesced"); }
+    return kIOPMAckImplied;
 }
 void MeowNPU::freeAll() {
     NpuBo *all[] = {&cdtab, &strtab, &cmdq, &evtq, &bp, &fwver, &fwmem, &logCrit, &logVerb, &shaveNN, &ipcTx, &ipcRx};
@@ -675,9 +714,11 @@ IOReturn MeowNPU::cmdSleep() {
     int r = powerDown();
     // pci bus master off before freeing DMA memory
     pci->setBusMasterEnable(false);
+    irqDetach();
     freeAll();
     state = kMeowStateOff; setProperty("MeowNPUState", "off");
     LOGN("sleep: power_down rc %d, VPU_STATUS 0x%08x D0I3 0x%x", r, rb(VPU_HW_BTRS_LNL_VPU_STATUS), rb(VPU_HW_BTRS_LNL_D0I3_CONTROL));
+    cmdRestore(); // MEM + BME off again (firmware value)
     return r ? kIOReturnIOError : kIOReturnSuccess;
 }
 IOReturn MeowNPU::cmdBoot(mach_vm_address_t uaddr, u64 len, task_t task) {
@@ -689,7 +730,9 @@ IOReturn MeowNPU::cmdBoot(mach_vm_address_t uaddr, u64 len, task_t task) {
     if (!f || umd->prepare() != kIOReturnSuccess) { if (f) IOFree(f, len); umd->release(); return kIOReturnNoMemory; }
     umd->readBytes(0, f, len); umd->complete(); umd->release();
     u64 t0 = nowNs(); int r; errStage = 0; errCode = 0;
+    pci->setMemoryEnable(true);
     readFuses();
+    if (!irqAttach()) LOGN("boot: MSI not registered (polling only)");
     pci->setBusMasterEnable(true);
     state = kMeowStatePowered;
     if ((r = powerUp())) { errCode = (u32)r; goto fail; }
@@ -732,6 +775,8 @@ IOReturn MeowNPU::cmdPing(MeowNPUPing *out) {
 }
 void MeowNPU::cmdStatus(MeowNPUStatus *s) {
     bzero(s, sizeof(*s));
+    bool tmpMem = !(pci->configRead16(kIOPCIConfigCommand) & kIOPCICommandMemorySpace);
+    if (tmpMem) pci->setMemoryEnable(true);
     s->state = state; s->last_err_stage = errStage; s->last_err = errCode;
     s->vpu_status = rb(VPU_HW_BTRS_LNL_VPU_STATUS); s->tile_fuse = rb(VPU_HW_BTRS_LNL_TILE_FUSE);
     s->fmin_fuse = rb(VPU_HW_BTRS_LNL_FMIN_FUSE); s->fmax_fuse = rb(VPU_HW_BTRS_LNL_FMAX_FUSE);
@@ -742,10 +787,12 @@ void MeowNPU::cmdStatus(MeowNPUStatus *s) {
     }
     s->irq_count = irqCount; s->boot_count = bootCount; s->last_boot_ns = lastBootNs; s->last_ping_ns = lastPingNs; s->last_heartbeat = lastHb;
     strlcpy(s->fw_version, fwVersion, sizeof(s->fw_version));
+    if (tmpMem) cmdRestore();
 }
 void MeowNPU::stop(IOService *provider) {
-    if (gate && state != kMeowStateOff && state != kMeowStateFailed) gate->runAction(OSMemberFunctionCast(IOCommandGate::Action, this, &MeowNPU::cmdSleep));
-    if (irq) { irq->disable(); if (wl) wl->removeEventSource(irq); OSSafeReleaseNULL(irq); }
+    if (gate) gate->runAction(gQuiesce); else if (pci) quiesce();
+    irqDetach();
+    if (pmJoined) { PMstop(); pmJoined = false; }
     if (gate) { if (wl) wl->removeEventSource(gate); OSSafeReleaseNULL(gate); }
     OSSafeReleaseNULL(wl);
     freeAll();
