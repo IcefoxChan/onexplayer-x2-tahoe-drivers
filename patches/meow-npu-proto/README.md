@@ -54,3 +54,69 @@ REGV (BAR0, IP block) was deliberately **not** read: the IP is clock- and power-
 2. Runtime: a VPUX ELF loader (relocations, shave/DMA tasks; this is what the npu UMD's vpux_elf does), command-list/JOB_QUEUE submit, and a user client. Another 2-4k lines.
 3. Expected saving: DTLN-aec today costs about 29-34% of one core while playing. AEC3+RNNoise idle is 12-16%. Moving DTLN to the NPU would take back about 15-20 points of one core during playback, roughly 1-2 W.
    But each DTLN frame is tiny (8 ms hop), so per-inference submit latency/IRQ cost matters. Mic-on-demand gating (no app using the mic means the pipeline sleeps) saves more, sooner, with zero kernel risk.
+
+
+---
+
+# Milestone 2: MeowNPU.kext 0.2.0 (staged, not yet loaded)
+
+Source: \`m2/\`. Build it with \`m2/build-meownpu-m2.sh\` on the Mac build host (192.168.50.244); the output goes to \`/tmp/meow-build-npu2/out\`.
+
+## Safety design: firmware boot only happens when userspace asks
+- At boot, \`start()\` only does a few things. It matches \`0xb03e8086\`, maps BAR0 and BAR4, and reads the BTRS fuses (read-only). It also registers the MSI and a command gate, then stays idle.
+  It does **not** power the NPU, enable bus master, allocate DMA memory, or touch the firmware.
+- So if any part of power-up, MMU setup or firmware boot is wrong, X2 still boots to the desktop exactly as before. Nothing happens until someone runs
+  \`sudo meownpu-ctl boot\` after login.
+- If a boot fails, the kext calls \`cmdSleep()\`. That does IP reset, workpoint disable and D0i3, clears bus master and frees all DMA memory. The service then stays in the \`failed\` state.
+- \`stop()\` (kextunload) powers the NPU down first, then frees memory and restores PCI CMD.
+- The user client requires an administrator, and every command is serialized through an IOCommandGate.
+
+## Bring-up sequence (ported from Linux drivers/accel/ivpu, LNL buttress + 40xx/50xx IP path)
+| stage | Linux function | what it does |
+|---|---|---|
+| 10 | ivpu_hw_btrs_d0i3_disable | D0I3_CONTROL.I3=0, poll INPROGRESS |
+| 11 | ivpu_hw_btrs_wp_drive(true) | WP_REQ_PAYLOAD0/1/2 (min/max/PN ratio, EPP 0x80, CDYN 0x80) + WP_REQ_CMD.SEND, then poll VPU_STATUS.READY |
+| 12 | host_ss_configure + idle_gen_disable | NOC QREQN/QACCEPTN/QDENY checks, AON_VPU_IDLE_GEN.EN=0 |
+| 13 | wait_for_clock_res_own_ack | VPU_STATUS.CLOCK_RESOURCE_OWN_ACK |
+| 14 | pwr_domain_enable | 50XX AON_PWR_ISLAND_EN_POST_DLY=0 / STATUS_DLY=3, trickle, then island EN, poll STATUS0.MSS_CPU, CPR_CLK_EN, ISO_EN0 clear, CPR_RST_EN |
+| 15 | host_ss_axi_enable + LNL port arbitration weights | TOP_SOCMMIO QREQN; weights 0xf711f711 / 0x0000f711 |
+| 16 | top_noc_enable | TOP_NOC CPU_CTRL + HOSTIF_L2CACHE |
+| 20-21 | ivpu_mmu_global/reserved ctx + ivpu_mmu_init/reset/enable | CDTAB (256x64 B), STRTAB (SID 0 and 3), CMDQ/EVTQ (16 entries), CR1, CR0 CMDQEN, CFGI_ALL+TLBI_NSNH_ALL+SYNC, EVTQEN, ATSCHK, IRQ_CTRL, SMMUEN, CD for SSID 0 and 1 (4-level 48-bit tables, PTE = AF\|USER\|NG\|valid) |
+| 30 | ivpu_fw_parse + fw_mem_init + fw_load + boot_params_setup | header v1 checks, boot params/version/runtime at their fixed VAs, RO section, crit 512K and verbose 1M logs, shave-NN, IPC TX/RX 16K each, cold-boot vpu_boot_params (OS scheduling) |
+| 40 | ivpu_hw_boot_fw | TCU snoop override, TBU MMUSSIDV, CPU_SS NOC TOP_MMIO, VERIFICATION_ADDRESS_LO = entry point + DONE |
+| 41 | ivpu_wait_for_ready | polls the IPC FIFO for channel 0x3ff with data_addr 0x424f4f54 ("BOOT"), timeout 1 s |
+| ping | ivpu_jsm_get_heartbeat | JSM QUERY_ENGINE_HB (0x1104) on ASYNC channel 0 -> expects HB_DONE (0x2204), measures latency |
+| sleep | ivpu_hw_power_down | IP reset, then workpoint disable (wait CDYN=0), then D0I3 enable, bus master off, free DMA |
+
+Not ported yet: warm boot (D0i3 save/restore, which would make waking faster), HWS priority bands, DCT, FW log reader, job submit (doorbell/JOB_QUEUE), user BO contexts.
+DMA buffers are \`IOBufferMemoryDescriptor::inTaskWithPhysicalMask\` with a 40-bit mask and write-combined, so no clflush is needed. Page tables are 4K contiguous pages.
+
+## Static verification (2026-12-13)
+- Compile: 0 errors, 0 compiler warnings (\`-Wall -Wextra\`). The only notes are 3 \`ld:\` notes: ld_classic deprecated, plus libkmodc++ being built for 26.5. Both also show up on the existing MeowXE3 builds.
+- Binary: UUID F69E862E-DB42-3FE0-A244-C2495ED253EC, 74,080 B, \`_kmod_info\` present, \`nindirectsyms 0\`, 354 undefined symbols.
+- On X2 (read-only checks): \`kmutil libraries -p MeowNPU.kext --undef-symbols\` resolves **all 354 symbols** against the BootKC.
+  They come from IOPCIFamily 2.9 (5), kpi.iokit 25.6.0 (284), kpi.libkern (61) and kpi.mach (4). \`kmutil print-diagnostics\`: "Dependencies: OK".
+  The only diagnostics are ownership (501:20, because it sits in the staging dir) and the ad-hoc signature, which is the same as the other AuxKC kexts. Installing it fixes ownership.
+
+## Staged on X2: ~/meowxe3-backups/meownpu-m2-20261213/
+MeowNPU.kext, meownpu-ctl, vpu_50xx_v1.bin (725,040 B, linux-firmware, build f693e2c0dc3, 2026-02-19), undef.txt
+
+## Install for the reboot window (adds MeowNPU to the AuxKC; it will not power anything at boot)
+\`\`\`
+cd ~/meowxe3-backups/meownpu-m2-20261213
+sudo cp -R MeowNPU.kext /Library/Extensions/ && sudo chown -R root:wheel /Library/Extensions/MeowNPU.kext && sudo chmod -R 755 /Library/Extensions/MeowNPU.kext
+sudo mkdir -p /usr/local/share/meownpu /usr/local/bin && sudo cp vpu_50xx_v1.bin /usr/local/share/meownpu/ && sudo cp meownpu-ctl /usr/local/bin/
+sudo kmutil load -p /Library/Extensions/MeowNPU.kext     # rebuilds AuxKC (keeps MeowXE3/AGDC/Accel/BT); approve if asked
+sudo reboot
+\`\`\`
+## Test after login
+\`\`\`
+sudo meownpu-ctl status                 # state=off, fuses
+sudo meownpu-ctl boot                   # power-up + MMU + fw boot; prints kr and ms
+sudo meownpu-ctl status                 # state=booted, fw version, MMU CR0ACK=0x0d (CMDQEN|EVTQEN|SMMUEN)+ATSCHK
+sudo meownpu-ctl ping 10                # JSM heartbeat + latency
+sudo meownpu-ctl sleep                  # D0i3 power-down
+log show --last 2m --predicate 'eventMessage CONTAINS "MeowNPU"'     # filtered only
+\`\`\`
+## Rollback (no EFI change involved)
+\`sudo rm -rf /Library/Extensions/MeowNPU.kext && sudo kmutil load -p /Library/Extensions/MeowXE3.kext && sudo reboot\` rebuilds the AuxKC without it.
