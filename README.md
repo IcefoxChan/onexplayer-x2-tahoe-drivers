@@ -93,3 +93,6 @@ This project builds on extraordinary work from the open-source Hackintosh & Linu
 ## License
 
 Original glue scripts, ACPI SSDTs, and PCIe Bluetooth transport code are provided for educational/research use; patches targeting upstream GPL/BSD/PolyForm projects remain under their respective upstream licenses. No Apple proprietary binaries are redistributed in this repository.
+
+## Audio: X2 Harman Speaker + AEC + RNNoise (2026-12-13)
+Working: virtual output **X2 Harman Speaker** (EQ/DRC/-1 dBFS limiter) -> Built-in Output, and **X2 Clean Mic** with SpeexDSP echo cancellation + RNNoise (~14-20 dB speaker echo rejection, 0 underruns). See patches/x2-unified-audio/README.md.
