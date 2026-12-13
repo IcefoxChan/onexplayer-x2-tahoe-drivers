@@ -1,0 +1,213 @@
+--- /dev/null	2026-12-12 13:51:24
++++ b/kexts/NVRM/accel/nmx_fastcopy.h	2026-12-12 13:47:52
+@@ -0,0 +1,210 @@
++/*
++ * MeowXE3 1.0.18 (scanout fast path, part 1): kernel-safe non-temporal frame copies for the CPU scan-out path.
++ *
++ * NMXAccel is built -mkernel (as every x86_64 kext): clang then emits no SSE/AVX code at all (soft-float, no implicit
++ * vector registers), and XNU gives kexts no kernel_fpu_begin()/end(): a kext that touched XMM/YMM would clobber the
++ * interrupted user thread's vector state, which XNU does not save around kernel code. So no AVX2/SSE4.1 here.
++ *
++ * MOVNTI is the one non-temporal store that works on general-purpose registers: it never touches the FPU/vector state,
++ * writes around the caches (no read-for-ownership of the destination line, no eviction of the source working set) and
++ * fills the CPU's write-combining buffers in whole 64-byte lines - the shape a WC scan-out buffer (stolen memory
++ * behind the GGTT aperture) wants. One SFENCE at the end orders the frame before the flip that follows.
++ *
++ * Shared by nvrm-accel.cpp and the userspace microbenchmark (bench/), so what is measured is what ships.
++ */
++#pragma once
++#include <stdint.h>
++
++static inline void nmxNtStore64(void *p, uint64_t v)
++{
++    __asm__ volatile("movnti %1, %0" : "=m"(*(volatile uint64_t *)p) : "r"(v));
++}
++static inline void nmxNtStore32(void *p, uint32_t v)
++{
++    __asm__ volatile("movnti %1, %0" : "=m"(*(volatile uint32_t *)p) : "r"(v));
++}
++static inline void nmxNtFence(void)
++{
++    __asm__ volatile("sfence" ::: "memory");
++}
++
++/* n pixels from s (cached, e.g. a stack tile) to d with non-temporal stores; d need only be 4-byte aligned */
++static inline void nmxNtRow(uint32_t *d, const uint32_t *s, unsigned n)
++{
++    unsigned i = 0;
++    if (n && ((uintptr_t)d & 7u)) { nmxNtStore32(d, s[0]); i = 1; }
++    for (; i + 8u <= n; i += 8u) {
++        nmxNtStore64(d + i,      (uint64_t)s[i]      | ((uint64_t)s[i + 1u] << 32));
++        nmxNtStore64(d + i + 2u, (uint64_t)s[i + 2u] | ((uint64_t)s[i + 3u] << 32));
++        nmxNtStore64(d + i + 4u, (uint64_t)s[i + 4u] | ((uint64_t)s[i + 5u] << 32));
++        nmxNtStore64(d + i + 6u, (uint64_t)s[i + 6u] | ((uint64_t)s[i + 7u] << 32));
++    }
++    for (; i + 2u <= n; i += 2u) nmxNtStore64(d + i, (uint64_t)s[i] | ((uint64_t)s[i + 1u] << 32));
++    if (i < n) nmxNtStore32(d + i, s[i]);
++}
++
++/* upright rows (1:1 frames: the extended-desktop head, an unrotated panel): 64-bit loads, non-temporal stores */
++static inline void nmxNtCopyRows(uint32_t *dst, unsigned dpr, const uint32_t *src, unsigned spr, unsigned W, unsigned H)
++{
++    for (unsigned y = 0; y < H; y++) {
++        uint32_t *d = dst + (uintptr_t)y * dpr;
++        const uint32_t *s = src + (uintptr_t)y * spr;
++        unsigned i = 0;
++        if (W && ((uintptr_t)d & 7u)) { nmxNtStore32(d, s[0]); i = 1; }
++        for (; i + 8u <= W; i += 8u) {
++            uint64_t a, b, c, e;
++            __builtin_memcpy(&a, s + i, 8); __builtin_memcpy(&b, s + i + 2u, 8);
++            __builtin_memcpy(&c, s + i + 4u, 8); __builtin_memcpy(&e, s + i + 6u, 8);
++            nmxNtStore64(d + i, a); nmxNtStore64(d + i + 2u, b); nmxNtStore64(d + i + 4u, c); nmxNtStore64(d + i + 6u, e);
++        }
++        for (; i + 2u <= W; i += 2u) { uint64_t a; __builtin_memcpy(&a, s + i, 8); nmxNtStore64(d + i, a); }
++        if (i < W) nmxNtStore32(d + i, s[i]);
++    }
++    nmxNtFence();
++}
++
++/*
++ * 270 deg (ONEXPLAYER X2 "Left Rotation"): dst (H x W, dpr) = src (W x H, spr) turned 90 deg CCW, i.e.
++ * dst[dy][dx] = src[dx][W-1-dy]. 16x16 tiles through a 1 KiB stack tile as before, but walked in bands of BX source
++ * rows: a band of BX = 16 rows (160 KiB at 2560 px; 16 was fastest of 16..256 on the X2, bench/) stay in L2 and its pages in the TLB while every
++ * destination row of the band is written, instead of sweeping all 1600 source rows (1600 pages) for each 16-row
++ * strip of the destination, as the old order did. Each destination row of a tile is one 64-byte non-temporal burst.
++ */
++template <unsigned BX>
++static void nmxCopyRotated270NT_T(uint32_t *dst, unsigned dpr, const uint32_t *src, unsigned spr, unsigned W, unsigned H)
++{
++    uint32_t tile[16][16];
++    for (unsigned xb = 0; xb < H; xb += BX) {
++        const unsigned xe = (H - xb < BX) ? H : xb + BX;
++        for (unsigned dy0 = 0; dy0 < W; dy0 += 16) {
++            const unsigned bh = (W - dy0 < 16) ? (W - dy0) : 16;
++            for (unsigned dx0 = xb; dx0 < xe; dx0 += 16) {
++                const unsigned bw = (xe - dx0 < 16) ? (xe - dx0) : 16;
++                for (unsigned tx = 0; tx < bw; tx++) {
++                    const uint32_t *srow = src + (uintptr_t)(dx0 + tx) * spr + ((W - 1u) - dy0);
++                    for (unsigned ty = 0; ty < bh; ty++) tile[ty][tx] = srow[-(intptr_t)ty];
++                }
++                for (unsigned ty = 0; ty < bh; ty++) nmxNtRow(dst + (uintptr_t)(dy0 + ty) * dpr + dx0, tile[ty], bw);
++            }
++        }
++    }
++    nmxNtFence();
++}
++/* 90 deg: dst[dy][dx] = src[H-1-dx][dy] */
++template <unsigned BX>
++static void nmxCopyRotated90NT_T(uint32_t *dst, unsigned dpr, const uint32_t *src, unsigned spr, unsigned W, unsigned H)
++{
++    uint32_t tile[16][16];
++    for (unsigned xb = 0; xb < H; xb += BX) {
++        const unsigned xe = (H - xb < BX) ? H : xb + BX;
++        for (unsigned dy0 = 0; dy0 < W; dy0 += 16) {
++            const unsigned bh = (W - dy0 < 16) ? (W - dy0) : 16;
++            for (unsigned dx0 = xb; dx0 < xe; dx0 += 16) {
++                const unsigned bw = (xe - dx0 < 16) ? (xe - dx0) : 16;
++                for (unsigned tx = 0; tx < bw; tx++) {
++                    const uint32_t *srow = src + (uintptr_t)((H - 1u) - (dx0 + tx)) * spr + dy0;
++                    for (unsigned ty = 0; ty < bh; ty++) tile[ty][tx] = srow[ty];
++                }
++                for (unsigned ty = 0; ty < bh; ty++) nmxNtRow(dst + (uintptr_t)(dy0 + ty) * dpr + dx0, tile[ty], bw);
++            }
++        }
++    }
++    nmxNtFence();
++}
++/* 180 deg: rows reversed and mirrored, 16 pixels at a time through a 64-byte stack row */
++static void nmxCopyRotated180NT(uint32_t *dst, unsigned dpr, const uint32_t *src, unsigned spr, unsigned W, unsigned H)
++{
++    uint32_t rowbuf[16];
++    for (unsigned y = 0; y < H; y++) {
++        const uint32_t *srow = src + (uintptr_t)(H - 1u - y) * spr;
++        uint32_t *drow = dst + (uintptr_t)y * dpr;
++        for (unsigned x0 = 0; x0 < W; x0 += 16) {
++            const unsigned bw = (W - x0 < 16) ? (W - x0) : 16;
++            for (unsigned i = 0; i < bw; i++) rowbuf[i] = srow[(W - 1u) - (x0 + i)];
++            nmxNtRow(drow + x0, rowbuf, bw);
++        }
++    }
++    nmxNtFence();
++}
++#define NMX_ROT_BAND 16u
++#define nmxCopyRotated270NT nmxCopyRotated270NT_T<NMX_ROT_BAND>
++#define nmxCopyRotated90NT  nmxCopyRotated90NT_T<NMX_ROT_BAND>
++
++
++/*
++ * HiDPI resampling (0068's nmxCopyScaledT, same taps and arithmetic, bit-identical output) with non-temporal stores and,
++ * for the rotated (SWAP) case, the band order of nmxCopyRotated270NT: a destination column band maps to a band of
++ * source rows, which stays cached while every destination row of the band is produced. Needs NmxScaleTap/NmxScaleAxis/
++ * nmxScaleAxis/nmxScaleTap/nmxLerp (nvrm-accel.cpp) declared before this point.
++ */
++#ifdef NMX_FASTCOPY_SCALED
++template <bool SWAP, bool BILINEAR>
++static void nmxCopyScaledNT_T(uint32_t *dst, unsigned dpr, unsigned DW, unsigned DH,
++                              const uint32_t *src, unsigned spr, unsigned SW, unsigned SH, unsigned rot)
++{
++    const unsigned LW = SWAP ? DH : DW, LH = SWAP ? DW : DH;
++    const NmxScaleAxis ax = nmxScaleAxis(LW, SW), ay = nmxScaleAxis(LH, SH);
++    const unsigned BAND = SWAP ? NMX_ROT_BAND : DW;
++    uint32_t tile[16][16];
++    NmxScaleTap colTap[16], rowTap[16];
++    for (unsigned xb = 0; xb < DW; xb += BAND) {
++        const unsigned xe = (DW - xb < BAND) ? DW : xb + BAND;
++        for (unsigned dy0 = 0; dy0 < DH; dy0 += 16) {
++            const unsigned bh = (DH - dy0 < 16) ? (DH - dy0) : 16;
++            for (unsigned ty = 0; ty < bh; ty++) {
++                const unsigned dy = dy0 + ty;
++                if (rot == 270u)      rowTap[ty] = nmxScaleTap((LW - 1u) - dy, ax, BILINEAR);
++                else if (rot == 90u)  rowTap[ty] = nmxScaleTap(dy, ax, BILINEAR);
++                else if (rot == 180u) rowTap[ty] = nmxScaleTap((LH - 1u) - dy, ay, BILINEAR);
++                else                  rowTap[ty] = nmxScaleTap(dy, ay, BILINEAR);
++            }
++            for (unsigned dx0 = xb; dx0 < xe; dx0 += 16) {
++                const unsigned bw = (xe - dx0 < 16) ? (xe - dx0) : 16;
++                for (unsigned tx = 0; tx < bw; tx++) {
++                    const unsigned dx = dx0 + tx;
++                    if (rot == 270u)      colTap[tx] = nmxScaleTap(dx, ay, BILINEAR);
++                    else if (rot == 90u)  colTap[tx] = nmxScaleTap((LH - 1u) - dx, ay, BILINEAR);
++                    else if (rot == 180u) colTap[tx] = nmxScaleTap((LW - 1u) - dx, ax, BILINEAR);
++                    else                  colTap[tx] = nmxScaleTap(dx, ax, BILINEAR);
++                }
++                for (unsigned ty = 0; ty < bh; ty++) {
++                    uint32_t *out = tile[ty];
++                    if (SWAP) {
++                        const NmxScaleTap xt = rowTap[ty];
++                        for (unsigned tx = 0; tx < bw; tx++) {
++                            const NmxScaleTap &yt = colTap[tx];
++                            const uint32_t *r0 = src + (uintptr_t)yt.i0 * spr;
++                            if (!BILINEAR) { out[tx] = r0[xt.i0]; continue; }
++                            const uint32_t *r1 = src + (uintptr_t)yt.i1 * spr;
++                            out[tx] = nmxLerp(nmxLerp(r0[xt.i0], r0[xt.i1], xt.f), nmxLerp(r1[xt.i0], r1[xt.i1], xt.f), yt.f);
++                        }
++                    } else {
++                        const NmxScaleTap yt = rowTap[ty];
++                        const uint32_t *r0 = src + (uintptr_t)yt.i0 * spr;
++                        const uint32_t *r1 = src + (uintptr_t)yt.i1 * spr;
++                        for (unsigned tx = 0; tx < bw; tx++) {
++                            const NmxScaleTap &xt = colTap[tx];
++                            if (!BILINEAR) { out[tx] = r0[xt.i0]; continue; }
++                            out[tx] = nmxLerp(nmxLerp(r0[xt.i0], r0[xt.i1], xt.f), nmxLerp(r1[xt.i0], r1[xt.i1], xt.f), yt.f);
++                        }
++                    }
++                }
++                for (unsigned ty = 0; ty < bh; ty++) nmxNtRow(dst + (uintptr_t)(dy0 + ty) * dpr + dx0, tile[ty], bw);
++            }
++        }
++    }
++    nmxNtFence();
++}
++static void nmxCopyScaledNT(uint32_t *dst, unsigned dpr, unsigned DW, unsigned DH,
++                            const uint32_t *src, unsigned spr, unsigned SW, unsigned SH, unsigned rot, int filter)
++{
++    if (rot == 90u || rot == 270u) {
++        if (filter) nmxCopyScaledNT_T<true, true>(dst, dpr, DW, DH, src, spr, SW, SH, rot);
++        else        nmxCopyScaledNT_T<true, false>(dst, dpr, DW, DH, src, spr, SW, SH, rot);
++    } else {
++        if (filter) nmxCopyScaledNT_T<false, true>(dst, dpr, DW, DH, src, spr, SW, SH, rot);
++        else        nmxCopyScaledNT_T<false, false>(dst, dpr, DW, DH, src, spr, SW, SH, rot);
++    }
++}
++#endif
++

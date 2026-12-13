@@ -1,0 +1,203 @@
+From 6ddbd711d659d9688ee2eaa6e170e77edb8a2c6a Mon Sep 17 00:00:00 2001
+From: IcefoxChan <icefoxchan@users.noreply.github.com>
+Date: Sun, 13 Dec 2026 05:39:42 +0800
+Subject: [PATCH] 0121: preserve the GOP Apple logo across 0115's stolen-FB
+ drop
+
+xe copies the 15.6 MiB boot framebuffer out of stolen memory just before 0115 drops it
+(initial_plane_bo), nmx_fb_open() puts it into scan-out slot 0 instead of memset 0 and frees the copy.
+Opt-out: boot-arg/NVRAM meowxe3-no-gop-preserve=1. Size/geometry/format-checked, falls back to black.
+---
+ gpu-port/xkpi/fork_xe.py                   |  13 +++
+ gpu-port/xkpi/override/src/nmx_fb_bridge.c | 115 ++++++++++++++++++++-
+ gpu-port/xkpi/xnu/nmx_kext.cpp             |  10 ++
+ 3 files changed, 136 insertions(+), 2 deletions(-)
+
+diff --git a/gpu-port/xkpi/fork_xe.py b/gpu-port/xkpi/fork_xe.py
+index 22c7ad8..2093eed 100644
+--- a/gpu-port/xkpi/fork_xe.py
++++ b/gpu-port/xkpi/fork_xe.py
+@@ -300,6 +300,19 @@ edit("display/xe_plane_initial.c", [(
+     "\t\t}\n", 1),
+ ])
+ 
++# 3b. MeowXE3 0121: keep the firmware logo across 0115's drop of the stolen boot framebuffer (see nmx_gop_stash in
++# override/src/nmx_fb_bridge.c): xe copies the pixels out just before it returns NULL.
++edit("xe_ttm_stolen_mgr.c", [(
++    "u64 xe_ttm_stolen_io_offset(struct xe_bo *bo, u32 offset)\n{\n",
++    '/* MeowXE3 0121: the CPU view (the write-combined mapping made at init) of [offset, offset + len) of stolen memory, or NULL */\nvoid __iomem *nmx_xe_stolen_cpu_map(struct xe_device *xe, u64 offset, u64 len)\n{\n\tstruct ttm_resource_manager *ttm_mgr = ttm_manager_type(&xe->ttm, XE_PL_STOLEN);\n\tstruct xe_ttm_stolen_mgr *mgr;\n\n\tif (!ttm_mgr)\n\t\treturn NULL;\n\tmgr = to_stolen_mgr(ttm_mgr);\n\tif (!mgr->mapping || !len || offset > ttm_mgr->size || len > ttm_mgr->size - offset)\n\t\treturn NULL;\n\treturn mgr->mapping + offset;\n}\n\n' + "u64 xe_ttm_stolen_io_offset(struct xe_bo *bo, u32 offset)\n{\n", 1),
++])
++edit("display/xe_plane_initial.c", [
++    ("static struct xe_bo *\ninitial_plane_bo(struct xe_device *xe,\n\t\t struct intel_initial_plane_config *plane_config)\n{\n",
++     '/*\n * MeowXE3 0121: 0115 gives the boot framebuffer\'s stolen range away, and the NMXGPU scan-out buffers start black, so the\n * firmware\'s logo was lost. Copy its pixels out before the drop (nmx_gop_stash keeps them, nmx_fb_open puts them into\n * scan-out slot 0 and frees the copy). Anything unusual (tiled, rotated, no CPU view, too big, no memory) keeps nothing.\n */\nextern void __iomem *nmx_xe_stolen_cpu_map(struct xe_device *xe, u64 offset, u64 len);    /* xe_ttm_stolen_mgr.c */\nextern void nmx_gop_stash(const void *src, u64 off, u32 size, u32 width, u32 height, u32 pitch, u32 fourcc);    /* nmx_fb_bridge.c */\n\nstatic void nmx_xe_gop_stash(struct xe_device *xe, struct intel_initial_plane_config *plane_config)\n{\n\tstruct xe_tile *tile0 = xe_device_get_root_tile(xe);\n\tstruct drm_framebuffer *fb;\n\tvoid __iomem *src;\n\tu64 len, pte = 0;\n\n\tif (!plane_config->fb || !plane_config->fb->base.format)\n\t\treturn;\n\tfb = &plane_config->fb->base;\n\tif (fb->modifier != DRM_FORMAT_MOD_LINEAR || plane_config->rotation != DRM_MODE_ROTATE_0) {\n\t\tdrm_info(&xe->drm, "NullMoth: GOP logo not kept (modifier 0x%llx, rotation 0x%x)\\n",\n\t\t\t\t (u64)fb->modifier, plane_config->rotation);\n\t\treturn;\n\t}\n\tlen = (u64)fb->pitches[0] * fb->height;\n\tif (!len || len > plane_config->size) {\n\t\tdrm_info(&xe->drm, "NullMoth: GOP logo not kept (%llu bytes of pixels, plane size %u)\\n", len, plane_config->size);\n\t\treturn;\n\t}\n\tsrc = nmx_xe_stolen_cpu_map(xe, plane_config->base, len);\n\tif (!src) {\n\t\tdrm_info(&xe->drm, "NullMoth: GOP logo not kept (no CPU view of stolen 0x%x + %llu)\\n", plane_config->base, len);\n\t\treturn;\n\t}\n\tif (tile0->mem.ggtt && tile0->mem.ggtt->gsm)\n\t\tpte = ioread64(tile0->mem.ggtt->gsm + plane_config->base / XE_PAGE_SIZE);\n\tdrm_info(&xe->drm, "NullMoth: GOP FB at stolen 0x%x, GGTT pte 0x%llx\\n", plane_config->base, pte);\n\tnmx_gop_stash((const void __force *)src, plane_config->base, (u32)len, fb->width, fb->height, fb->pitches[0],\n\t\t\t\t  fb->format->format);\n}\n\n' + "static struct xe_bo *\ninitial_plane_bo(struct xe_device *xe,\n\t\t struct intel_initial_plane_config *plane_config)\n{\n", 1),
++    ("\t\t\t\t plane_config->size >> 10, (u64)stolen->size >> 10);\n\t\t\treturn NULL;\n",
++     "\t\t\t\t plane_config->size >> 10, (u64)stolen->size >> 10);\n\t\t\tnmx_xe_gop_stash(xe, plane_config);\t/* 0121 */\n\t\t\treturn NULL;\n", 1),
++])
++
+ # Log exact GGC/GMS and usable stolen size on integrated Xe2/Xe3 parts so 32M/64M/128M BIOS DVMT is visible in dmesg.
+ edit("xe_ttm_stolen_mgr.c", [(
+     "\tdrm_dbg_kms(&xe->drm, \"Initialized stolen memory support with %llu bytes\\n\",\n"
+diff --git a/gpu-port/xkpi/override/src/nmx_fb_bridge.c b/gpu-port/xkpi/override/src/nmx_fb_bridge.c
+index 01040de..aa4b26e 100644
+--- a/gpu-port/xkpi/override/src/nmx_fb_bridge.c
++++ b/gpu-port/xkpi/override/src/nmx_fb_bridge.c
+@@ -596,7 +596,106 @@ int nmx_fb_skip_commit;
+ /* MeowXE3 0120: set by xnu/nmx_fb.cpp before nmx_fb_open when it will publish the extended-desktop head */
+ int nmx_fb_ext_head_want;
+ 
+-int nmx_fb_open(void *devp, struct nmx_fb_info *out)
++/*
++ * MeowXE3 0121: keep the firmware's logo. Patch 0115 gives the boot framebuffer's stolen range away (4 x 15.6 MiB does
++ * not fit in 56 MiB) and the scan-out buffers below start black, so the Apple logo used to go with it. xe copies the
++ * pixels out (nmx_gop_stash, from xe_plane_initial.c) just before it drops them; nmx_fb_open puts them into scan-out
++ * slot 0 before the first modeset commit shows it (nmx_gop_restore) and the copy is freed on every path out of
++ * nmx_fb_open (nmx_gop_release): nothing stays in RAM after the handoff. Only a copy of the same size, geometry and
++ * stride as the panel buffer is used, anything else is dropped and slot 0 starts black as before.
++ * Opt out: boot-arg meowxe3-no-gop-preserve=1 (or NVRAM meowxe3-no-gop-preserve=1).
++ * Ordering: xe probes (stash) strictly before nmx_fb_open (restore/release) on the attach thread; an entry is
++ * published by one release store of its buffer pointer and taken with an exchange, so no lock is needed.
++ */
++#define NMX_GOP_MAX 2                       /* one per pipe that had a framebuffer at handoff (panel + a monitor) */
++#define NMX_GOP_MAX_BYTES (32u << 20)       /* sanity cap per copy */
++static struct nmx_gop_ent {
++    void *buf;
++    uint32_t size, width, height, pitch;
++} nmx_gop[NMX_GOP_MAX];
++
++int nmx_xnu_bootarg_int(const char *key, int *val);   /* xnu/nmx_kext.cpp */
++
++static int nmx_gop_optout(void)
++{
++    int v = 0;
++    if (nmx_xnu_bootarg_int("meowxe3-no-gop-preserve", &v) && v == 1)
++        return 1;
++    return nmx_xnu_nvram_int("meowxe3-no-gop-preserve") == 1;
++}
++
++void nmx_gop_stash(const void *src, uint64_t off, uint32_t size, uint32_t width, uint32_t height, uint32_t pitch,
++                   uint32_t fourcc)
++{
++    void *buf;
++    const uint64_t *q;
++    int i, any = 0;
++
++    if (nmx_gop_optout()) {
++        printf("NullMoth: GOP logo not kept (meowxe3-no-gop-preserve)\n");
++        return;
++    }
++    if (src == NULL || size == 0 || size > NMX_GOP_MAX_BYTES || (uint64_t)pitch * height != size ||
++        (fourcc != DRM_FORMAT_XRGB8888 && fourcc != DRM_FORMAT_ARGB8888)) {
++        printf("NullMoth: GOP logo not kept (%u KiB, %ux%u, pitch %u, format 0x%x)\n", size >> 10, width, height,
++               pitch, fourcc);
++        return;
++    }
++    for (i = 0; i < NMX_GOP_MAX; i++)
++        if (__atomic_load_n(&nmx_gop[i].buf, __ATOMIC_ACQUIRE) == NULL)
++            break;
++    if (i == NMX_GOP_MAX)
++        return;
++    buf = vmalloc(size);                    /* scattered pages are fine: copied out here, copied back, freed */
++    if (buf == NULL) {
++        printf("NullMoth: GOP logo not kept (no memory for %u KiB)\n", size >> 10);
++        return;
++    }
++    memcpy(buf, src, size);
++    for (q = buf; q < (const uint64_t *)buf + size / 8 && !any; q++)
++        any = *q != 0;
++    if (!any) {
++        vfree(buf);
++        printf("NullMoth: the GOP framebuffer at 0x%llx is black, nothing to keep\n", (unsigned long long)off);
++        return;
++    }
++    nmx_gop[i].size = size;
++    nmx_gop[i].width = width;
++    nmx_gop[i].height = height;
++    nmx_gop[i].pitch = pitch;
++    __atomic_store_n(&nmx_gop[i].buf, buf, __ATOMIC_RELEASE);
++    printf("NullMoth: kept %u KiB of the GOP framebuffer at stolen 0x%llx (%ux%u, pitch %u) for the scan-out buffer\n",
++           size >> 10, (unsigned long long)off, width, height, pitch);
++}
++
++/* the copy of exactly this geometry goes into dst (the scan-out buffer, 'size' bytes); 1 when it did */
++static int nmx_gop_restore(char *dst, uint64_t size, uint32_t width, uint32_t height, uint32_t pitch)
++{
++    if (nmx_gop_optout())
++        return 0;
++    for (int i = 0; i < NMX_GOP_MAX; i++) {
++        struct nmx_gop_ent *g = &nmx_gop[i];
++        void *buf = __atomic_load_n(&g->buf, __ATOMIC_ACQUIRE);
++
++        if (buf == NULL || g->size != size || g->width != width || g->height != height || g->pitch != pitch)
++            continue;
++        memcpy(dst, buf, size);
++        printf("NullMoth: restored %zu KiB GOP logo into scanout slot 0\n", (size_t)(size >> 10));
++        return 1;
++    }
++    return 0;
++}
++
++static void nmx_gop_release(void)
++{
++    for (int i = 0; i < NMX_GOP_MAX; i++) {
++        void *buf = __atomic_exchange_n(&nmx_gop[i].buf, NULL, __ATOMIC_ACQ_REL);
++        if (buf != NULL)
++            vfree(buf);
++    }
++}
++
++static int nmx_fb_open_locked(void *devp, struct nmx_fb_info *out)
+ {
+     device_t dev = devp;
+     struct drm_device *drm = drm_of(dev);
+@@ -731,7 +830,10 @@ int nmx_fb_open(void *devp, struct nmx_fb_info *out)
+     out->size = round_page(size);
+     out->kva = (uint64_t)(uintptr_t)va;
+     nmx_trace("fb: clearing the buffer (phys)", (long)base);
+-    memset(__DECONST(char *, va), 0, size);       /* black until WindowServer draws */
++    /* 0121: the firmware's logo when xe kept it (this buffer is what the modeset commit below puts on the panel) */
++    if (!nmx_gop_restore(__DECONST(char *, va), size, out->width, out->height, out->pitch))
++        memset(__DECONST(char *, va), 0, size);   /* black until WindowServer draws */
++    nmx_gop_release();
+ 
+     /* NMXAccel's flip buffers: slot 0 is 'buffer'; up to two more (optional: without them frames are copied onto it) */
+     mutex_init(&fb->flip_lock);
+@@ -812,6 +914,15 @@ fail:
+     return err ? err : EIO;
+ }
+ 
++/* MeowXE3 0121: whatever way nmx_fb_open ends, the saved GOP pixels are not kept */
++int nmx_fb_open(void *devp, struct nmx_fb_info *out)
++{
++    int err = nmx_fb_open_locked(devp, out);
++
++    nmx_gop_release();
++    return err;
++}
++
+ /*
+  * The framebuffer is gone from macOS: blank the outputs. The client itself is freed by the DRM core when the driver
+  * detaches (bridge_unregister), which the kext does right after.
+diff --git a/gpu-port/xkpi/xnu/nmx_kext.cpp b/gpu-port/xkpi/xnu/nmx_kext.cpp
+index 8cc3122..ee8d826 100644
+--- a/gpu-port/xkpi/xnu/nmx_kext.cpp
++++ b/gpu-port/xkpi/xnu/nmx_kext.cpp
+@@ -400,6 +400,16 @@ extern "C" int nmx_xnu_nvram_int(const char *key)
+     return v;
+ }
+ 
++/* a boot-arg as a number: 1 and *val set when it is present (MeowXE3 0121) */
++extern "C" int nmx_xnu_bootarg_int(const char *key, int *val)
++{
++    int v = 0;
++    if (key == nullptr || val == nullptr || !PE_parse_boot_argn(key, &v, sizeof(v)))
++        return 0;
++    *val = v;
++    return 1;
++}
++
+ extern "C" void nmx_xnu_trace_breadcrumb(const char *step)
+ {
+     nmx_xnu_nvram_note("nullmoth-gpu-trace", step);
+-- 
+2.53.0
+

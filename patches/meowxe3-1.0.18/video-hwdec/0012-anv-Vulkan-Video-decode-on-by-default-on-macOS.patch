@@ -1,0 +1,33 @@
+From a31ac017d76ad6b951ce7fde56c7eb287145e7d0 Mon Sep 17 00:00:00 2001
+From: b <b@x>
+Date: Sat, 12 Dec 2026 13:35:26 -0800
+Subject: [PATCH] anv: Vulkan Video decode on by default on macOS
+ (ANV_NO_VIDEO=1 opts out)
+
+---
+ src/intel/vulkan/anv_instance.c | 9 +++++++++
+ 1 file changed, 9 insertions(+)
+
+diff --git a/src/intel/vulkan/anv_instance.c b/src/intel/vulkan/anv_instance.c
+index c623279..10be879 100644
+--- a/src/intel/vulkan/anv_instance.c
++++ b/src/intel/vulkan/anv_instance.c
+@@ -28,6 +28,15 @@ static void
+ process_anv_debug_variable_once(void)
+ {
+    anv_debug = parse_debug_string(os_get_option("ANV_DEBUG"), debug_control);
++#ifdef __APPLE__
++   /* MeowXE3: Vulkan Video decode (H.264/H.265/AV1/VP9) is on by default on
++    * macOS so the Metal plugin's VideoToolbox bridge can use the VCS engine.
++    * ANV_NO_VIDEO=1 turns it back off (upstream behaviour: ANV_DEBUG opt-in).
++    * Encode keeps upstream's gating (no VDEnc support for Xe2+ here).
++    */
++   if (!os_get_option("ANV_NO_VIDEO") || !atoi(os_get_option("ANV_NO_VIDEO")))
++      anv_debug |= ANV_DEBUG_VIDEO_DECODE;
++#endif
+ }
+ 
+ VkResult anv_EnumerateInstanceVersion(
+-- 
+2.50.1 (Apple Git-155)
+

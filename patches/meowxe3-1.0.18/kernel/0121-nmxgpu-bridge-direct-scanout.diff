@@ -1,0 +1,529 @@
+--- a/xkpi/override/src/nmx_fb_bridge.c	2026-12-12 13:44:58
++++ b/xkpi/override/src/nmx_fb_bridge.c	2026-12-12 13:45:28
+@@ -28,12 +28,20 @@
+ #include <drm/drm_file.h>
+ #include <drm/drm_gem.h>
+ #include <linux/idr.h>
++#include <drm/drm_drv.h>
++#include <linux/dma-buf.h>
++#include <linux/dma-mapping.h>
++#include <linux/scatterlist.h>
+ 
+ #include <sys/bus.h>
+ 
+ #include "nmx_xnu.h"
+ #include "nmx_port.h"
+ 
++/* drm_crtc_internal.h: what drm_client.c uses to make a client framebuffer (MeowXE3 1.0.18 direct scan-out) */
++int drm_mode_addfb2(struct drm_device *dev, void *data, struct drm_file *file_priv);
++int drm_mode_rmfb(struct drm_device *dev, u32 fb_id, struct drm_file *file_priv);
++
+ /* MeowXE3 0118: an external output with its own scan-out buffer (see struct nmx_fb) */
+ #define NMX_FB_MAX_EXT 3
+ struct nmx_fb_ext {
+@@ -56,6 +64,18 @@
+ /* the largest external mode given its own buffer (NMXAccel scales every frame into it on the CPU) */
+ #define NMX_EXT_MAX_PIXELS (2560u * 1600u)
+ 
++/* MeowXE3 1.0.18: a presented IOSurface made a framebuffer for direct scan-out (see nmx_fb_direct_flip) */
++#define NMX_DIRECT_MAX 6            /* WindowServer cycles three surfaces per display; two heads */
++#define NMX_DIRECT_IDLE 600         /* flips after which an entry not flipped since is dropped */
++struct nmx_direct_ent {
++    int used;
++    uint64_t cookie;                /* the surface's memory descriptor */
++    uint32_t sid, w, h, pitch;
++    uint32_t fb_id;                 /* on client.file, removed with drm_mode_rmfb */
++    struct drm_framebuffer *dfb;
++    uint64_t last;                  /* direct_tick of its last flip */
++};
++
+ struct nmx_fb {
+     struct drm_client_dev client;
+     struct drm_client_buffer *buffer;
+@@ -109,6 +129,17 @@
+     volatile uint32_t ext_head_gen;
+     void (*ext_head_notify)(void *ctx);
+     void *ext_head_ctx;
++    /*
++     * MeowXE3 1.0.18: direct scan-out. direct_lock serialises nmx_fb_direct_* (taken before hp_lock). direct_cur[h]
++     * (flip_lock) is the direct buffer head h's outputs show (0 = the panel, 1 = the extended-desktop head), NULL when
++     * they show their own buffer; an entry there is never removed. direct_off: a direct flip failed, copies only.
++     */
++    struct mutex direct_lock;
++    struct nmx_direct_ent dent[NMX_DIRECT_MAX];
++    struct drm_framebuffer *direct_cur[2];
++    uint64_t direct_tick;
++    int direct_off;
++    unsigned direct_made, direct_fail;
+ };
+ 
+ enum { SLOT_FREE, SLOT_WRITING, SLOT_QUEUED, SLOT_PENDING, SLOT_FRONT };
+@@ -157,6 +188,7 @@
+ }
+ 
+ static int slot_in_locked(struct nmx_fb *fb, int state);
++static void direct_point(struct nmx_fb *fb, int head, const struct drm_framebuffer *also, struct drm_framebuffer *to);
+ 
+ static int conn_is_internal(const struct drm_connector *c)
+ {
+@@ -515,6 +547,12 @@
+     for (int i = 0; i < nold; i++)
+         if (old[i].buf != NULL)
+             ext_free_one(&old[i]);
++    if (!err) {
++        /* 1.0.18: the outputs were re-planned onto their own buffers: no direct buffer is on them any more */
++        mutex_lock(&fb->flip_lock);
++        fb->direct_cur[0] = fb->direct_cur[1] = NULL;
++        mutex_unlock(&fb->flip_lock);
++    }
+     ext_head_sig_of(fb, &hs1);
+     if (fb->ext_head && memcmp(&hs0, &hs1, sizeof(hs0)) != 0) {
+         fb->ext_head_gen++;
+@@ -618,6 +656,7 @@
+         return ENOMEM;
+     mutex_init(&fb->hp_lock);
+     mutex_init(&fb->ext_lock);
++    mutex_init(&fb->direct_lock);       /* MeowXE3 1.0.18 */
+     {
+         int pol = nmx_xnu_nvram_int("meowxe3-ext"), rot = nmx_xnu_nvram_int("meowxe3-rotate");
+         if (pol != EXT_SHARED && pol != EXT_COPY && pol != EXT_OFF)
+@@ -894,7 +933,8 @@
+     struct drm_mode_set *ms;
+     mutex_lock(&fb->client.modeset_mutex);
+     drm_client_for_each_modeset(ms, &fb->client)
+-        if (ms->mode != NULL && fb_is_slot(fb, ms->fb))    /* 0118: not the outputs with a buffer of their own */
++        if (ms->mode != NULL && (fb_is_slot(fb, ms->fb) ||   /* 0118: not the outputs with a buffer of their own */
++                                 (fb->direct_cur[0] != NULL && ms->fb == fb->direct_cur[0])))  /* 1.0.18 */
+             ms->fb = b->fb;
+     mutex_unlock(&fb->client.modeset_mutex);
+ }
+@@ -941,6 +981,7 @@
+             fb->slot_state[fb->front] = SLOT_FREE;
+             fb->slot_state[q] = SLOT_FRONT;
+             fb->front = q;
++            fb->direct_cur[0] = NULL;       /* 1.0.18: a copied frame replaced a direct one on the panel */
+             fb->buffer = fb->slot[q];
+             fb->map = fb->slot_map[q];
+         }
+@@ -1205,6 +1246,420 @@
+ void nmx_fb_ext_head_end(void *dev)
+ {
+     struct nmx_fb *fb = fb_of(dev);
+-    if (fb != NULL)
++    if (fb == NULL)
++        return;
++    /*
++     * MeowXE3 1.0.18: the frame just copied went into ext[0]'s own buffer; if the head still shows a direct buffer
++     * (the previous frame was scanned out of its surface), put ext[0] back on the output so the copy is what shows
++     */
++    struct drm_framebuffer *cur;
++    mutex_lock(&fb->flip_lock);
++    cur = fb->direct_cur[1];
++    mutex_unlock(&fb->flip_lock);
++    if (cur != NULL && fb->next > 0 && fb->ext[0].buf != NULL && fb->dpms_on) {
++        direct_point(fb, 1, cur, fb->ext[0].buf->fb);
++        if (drm_client_modeset_commit(&fb->client) == 0) {
++            mutex_lock(&fb->flip_lock);
++            fb->direct_cur[1] = NULL;
++            mutex_unlock(&fb->flip_lock);
++        }
++    }
++    mutex_unlock(&fb->ext_lock);
++}
++
++/*
++ * ===== MeowXE3 1.0.18 (scan-out part 2): zero-copy direct scan-out of a presented IOSurface =====
++ *
++ * Every copied frame costs the CPU a full 16 MiB pass (7.9 ms of the 8.33 ms 120 Hz budget on the X2, 270 deg). When
++ * a frame needs no rotation or scaling - the extended-desktop head (upright, 1:1) or the panel with the rotation done
++ * by WindowServer (meowxe3-fb-transform=5, 1600x2560 upright) - the display engine can scan the IOSurface out of its
++ * own pages instead. The pages are scattered system RAM, so not stolen memory: they are mapped through the GGTT
++ * (about 4 GB here, not the 64 MiB of stolen memory), which is what xe does for any imported scan-out buffer:
++ *
++ *   IOSurface pages (NMXGPU's nmx_fb.cpp: prepared IOMemoryDescriptor -> physical runs)
++ *     -> a kernel dma-buf exported here (nmx_dma_buf.c), its sg_table dma-mapped per run (IOMMU-safe)
++ *     -> drm_driver.gem_prime_import (xe_gem_prime_import: a ttm_bo_type_sg xe_bo)
++ *     -> drm_mode_addfb2 on our client file (intel_fb_bo_framebuffer_init sets XE_BO_FLAG_SCANOUT)
++ *     -> the plane commit pins it (xe_fb_pin.c __xe_pin_fb_vma_ggtt: one GGTT PTE per 4 KiB page, PAT uncached)
++ *
++ * Display reads through an uncached PAT: the CPU caches are not snooped, so NMXAccel flushes the surface's lines
++ * (CLFLUSHOPT) before asking for the flip. Framebuffers are cached by (memory descriptor, surface id, geometry) in a
++ * small LRU (NMX_DIRECT_MAX); an entry on an output is never evicted, idle ones go after NMX_DIRECT_IDLE flips, and
++ * the last reference to the buffer gives the descriptor back to NMXGPU (release callback). Any failure of a direct
++ * flip commit (or one slower than kFlipMaxNs) puts the outputs back on their own buffers and turns direct scan-out
++ * off for this boot: the copy path takes every later frame, so this can never leave the panel dark.
++ */
++struct nmx_dbuf {
++    uint32_t nruns;
++    struct nmx_direct_run *runs;
++    void (*release)(void *ctx);
++    void *ctx;
++};
++
++static struct sg_table *dbuf_map(struct dma_buf_attachment *a, enum dma_data_direction dir)
++{
++    struct nmx_dbuf *d = a->dmabuf->priv;
++    struct sg_table *sgt = kzalloc(sizeof(*sgt), GFP_KERNEL);
++    struct scatterlist *sg;
++    unsigned int i;
++    if (sgt == NULL)
++        return ERR_PTR(-ENOMEM);
++    if (sg_alloc_table(sgt, d->nruns, GFP_KERNEL) != 0) {
++        kfree(sgt);
++        return ERR_PTR(-ENOMEM);
++    }
++    for_each_sg(sgt->sgl, sg, sgt->nents, i) {
++        dma_addr_t da = linux_dma_map_phys(a->dev, (vm_paddr_t)d->runs[i].phys, (size_t)d->runs[i].len);
++        if (da == 0) {
++            struct scatterlist *s2;
++            unsigned int j;
++            for_each_sg(sgt->sgl, s2, i, j)
++                linux_dma_unmap(a->dev, sg_dma_address(s2), sg_dma_len(s2));
++            sg_free_table(sgt);
++            kfree(sgt);
++            return ERR_PTR(-EFAULT);
++        }
++        sg->offset = 0;
++        sg->length = (unsigned int)d->runs[i].len;
++        sg_dma_address(sg) = da;
++        sg_dma_len(sg) = (unsigned int)d->runs[i].len;
++    }
++    return sgt;
++}
++
++static void dbuf_unmap(struct dma_buf_attachment *a, struct sg_table *sgt, enum dma_data_direction dir)
++{
++    struct scatterlist *sg;
++    unsigned int i;
++    if (sgt == NULL || IS_ERR(sgt))
++        return;
++    for_each_sg(sgt->sgl, sg, sgt->nents, i)
++        linux_dma_unmap(a->dev, sg_dma_address(sg), sg_dma_len(sg));
++    sg_free_table(sgt);
++    kfree(sgt);
++}
++
++/* the last reference to the buffer: the pages go back to NMXGPU (complete + release of the descriptor) */
++static void dbuf_release(struct dma_buf *buf)
++{
++    struct nmx_dbuf *d = buf->priv;
++    if (d == NULL)
++        return;
++    if (d->release != NULL)
++        d->release(d->ctx);
++    kfree(d->runs);
++    kfree(d);
++}
++
++static const struct dma_buf_ops nmx_dbuf_ops = {
++    .map_dma_buf = dbuf_map,
++    .unmap_dma_buf = dbuf_unmap,
++    .release = dbuf_release,
++};
++
++static void direct_forget(struct nmx_fb *fb, struct nmx_direct_ent *e)
++{
++    if (e->used && e->fb_id != 0)
++        drm_mode_rmfb(fb->client.dev, e->fb_id, fb->client.file);
++    memset(e, 0, sizeof(*e));
++}
++
++static int direct_on_output(struct nmx_fb *fb, const struct nmx_direct_ent *e)
++{
++    int on;
++    mutex_lock(&fb->flip_lock);
++    on = e->dfb != NULL && (fb->direct_cur[0] == e->dfb || fb->direct_cur[1] == e->dfb);
++    mutex_unlock(&fb->flip_lock);
++    return on;
++}
++
++static struct nmx_direct_ent *direct_find(struct nmx_fb *fb, const struct nmx_direct_req *r)
++{
++    for (int i = 0; i < NMX_DIRECT_MAX; i++) {
++        struct nmx_direct_ent *e = &fb->dent[i];
++        if (e->used && e->cookie == r->cookie && e->sid == r->surface_id && e->w == r->width && e->h == r->height &&
++            e->pitch == r->pitch)
++            return e;
++    }
++    return NULL;
++}
++
++/* a free entry, or the least recently flipped one that is on no output (NULL: all on outputs) */
++static struct nmx_direct_ent *direct_slot(struct nmx_fb *fb)
++{
++    struct nmx_direct_ent *lru = NULL;
++    for (int i = 0; i < NMX_DIRECT_MAX; i++) {
++        struct nmx_direct_ent *e = &fb->dent[i];
++        if (!e->used)
++            return e;
++        if (!direct_on_output(fb, e) && (lru == NULL || e->last < lru->last))
++            lru = e;
++    }
++    if (lru != NULL)
++        direct_forget(fb, lru);
++    return lru;
++}
++
++/* entries not flipped for NMX_DIRECT_IDLE flips (their surface was most likely destroyed) and on no output */
++static void direct_trim(struct nmx_fb *fb)
++{
++    for (int i = 0; i < NMX_DIRECT_MAX; i++) {
++        struct nmx_direct_ent *e = &fb->dent[i];
++        if (e->used && fb->direct_tick - e->last > NMX_DIRECT_IDLE && !direct_on_output(fb, e))
++            direct_forget(fb, e);
++    }
++}
++
++/* r's pages as a framebuffer in e. Owns r's release from here: called on failure, else when the buffer dies. */
++static int direct_make(struct nmx_fb *fb, struct nmx_direct_ent *e, const struct nmx_direct_req *r)
++{
++    struct drm_device *dev = fb->client.dev;
++    struct dma_buf_export_info info;
++    struct drm_mode_fb_cmd2 req;
++    struct drm_gem_object *obj;
++    struct drm_framebuffer *f;
++    struct dma_buf *buf;
++    u32 handle = 0;
++    int err;
++    struct nmx_dbuf *d = kzalloc(sizeof(*d), GFP_KERNEL);
++    if (d != NULL)
++        d->runs = kmalloc_array(r->nruns, sizeof(*d->runs), GFP_KERNEL);
++    if (d == NULL || d->runs == NULL || r->nruns == 0 || dev->driver->gem_prime_import == NULL) {
++        if (d != NULL)
++            kfree(d->runs);
++        kfree(d);
++        if (r->release != NULL)
++            r->release(r->release_ctx);
++        return d == NULL ? ENOMEM : ENOTSUP;
++    }
++    memcpy(d->runs, r->runs, sizeof(*d->runs) * r->nruns);
++    d->nruns = r->nruns;
++    d->release = r->release;
++    d->ctx = r->release_ctx;
++    memset(&info, 0, sizeof(info));
++    info.exp_name = "nmx-direct-scanout";
++    info.ops = &nmx_dbuf_ops;
++    info.size = (size_t)r->size;
++    info.priv = d;
++    buf = dma_buf_export(&info);
++    if (IS_ERR(buf)) {
++        if (d->release != NULL)
++            d->release(d->ctx);
++        kfree(d->runs);
++        kfree(d);
++        return (int)-PTR_ERR(buf);
++    }
++    /* from here the pages go back through dbuf_release */
++    obj = dev->driver->gem_prime_import(dev, buf);
++    dma_buf_put(buf);                   /* the import holds its own reference (xe_gem_prime_import: get_dma_buf) */
++    if (IS_ERR(obj))
++        return (int)-PTR_ERR(obj);
++    err = drm_gem_handle_create(fb->client.file, obj, &handle);
++    drm_gem_object_put(obj);
++    if (err)
++        return -err;
++    memset(&req, 0, sizeof(req));
++    req.width = r->width;
++    req.height = r->height;
++    req.pixel_format = DRM_FORMAT_XRGB8888;     /* IOSurface 'BGRA' in memory: B, G, R, A bytes = DRM XRGB8888 */
++    req.handles[0] = handle;
++    req.pitches[0] = r->pitch;
++    err = -drm_mode_addfb2(dev, &req, fb->client.file);
++    /* as drm_client_buffer_addfb: the framebuffer holds the object; no handle stays behind */
++    drm_gem_handle_delete(fb->client.file, handle);
++    if (err)
++        return err;
++    f = drm_framebuffer_lookup(dev, fb->client.file, req.fb_id);
++    if (f == NULL) {
++        drm_mode_rmfb(dev, req.fb_id, fb->client.file);
++        return ENOENT;
++    }
++    drm_framebuffer_put(f);             /* the file's list keeps it until drm_mode_rmfb (direct_forget) */
++    e->used = 1;
++    e->cookie = r->cookie;
++    e->sid = r->surface_id;
++    e->w = r->width;
++    e->h = r->height;
++    e->pitch = r->pitch;
++    e->fb_id = req.fb_id;
++    e->dfb = f;
++    e->last = fb->direct_tick;
++    fb->direct_made++;
++    if (fb->direct_made <= 8)
++        printf("NullMoth display: direct scan-out: surface 0x%x %ux%u pitch %u imported (%u runs, %llu KiB, fb %u)\n",
++               r->surface_id, r->width, r->height, r->pitch, r->nruns, (unsigned long long)(r->size >> 10), req.fb_id);
++    return 0;
++}
++
++/*
++ * Points what shows head's own buffers (head 0: the slot buffers, head 1: ext[0]) or 'also' at 'to'.
++ * client.modeset_mutex taken here.
++ */
++static void direct_point(struct nmx_fb *fb, int head, const struct drm_framebuffer *also, struct drm_framebuffer *to)
++{
++    struct drm_mode_set *ms;
++    mutex_lock(&fb->client.modeset_mutex);
++    drm_client_for_each_modeset(ms, &fb->client) {
++        if (ms->mode == NULL || ms->fb == NULL)
++            continue;
++        int mine = head == 0 ? fb_is_slot(fb, ms->fb)
++                             : (fb->next > 0 && fb->ext[0].buf != NULL && ms->fb == fb->ext[0].buf->fb);
++        if (mine || (also != NULL && ms->fb == also))
++            ms->fb = to;
++    }
++    mutex_unlock(&fb->client.modeset_mutex);
++}
++
++/* the outputs of head on 'to' (a direct buffer); hp_lock held, and for head 0 flips held, for head 1 ext_lock held */
++static int direct_commit(struct nmx_fb *fb, int head, struct drm_framebuffer *to)
++{
++    struct drm_framebuffer *prev, *home;
++    mutex_lock(&fb->flip_lock);
++    prev = fb->direct_cur[head];
++    mutex_unlock(&fb->flip_lock);
++    if (prev == to)
++        return 0;       /* the same surface again: it is on the output already, and the display reads its pages */
++    home = head == 0 ? fb->slot[fb->front]->fb : fb->ext[0].buf->fb;
++    direct_point(fb, head, prev, to);
++    uint64_t t0 = (uint64_t)ktime_get_ns();
++    int err = -drm_client_modeset_commit(&fb->client);
++    uint64_t dt = (uint64_t)ktime_get_ns() - t0;
++    if (err || dt > kFlipMaxNs) {
++        /* back on the output's own buffer for good: the copy path takes every frame from now on */
++        direct_point(fb, head, to, home);
++        if (prev != NULL)
++            direct_point(fb, head, prev, home);
++        int err2 = fb->dpms_on ? -drm_client_modeset_commit(&fb->client) : 0;
++        mutex_lock(&fb->flip_lock);
++        fb->direct_cur[head] = NULL;
++        mutex_unlock(&fb->flip_lock);
++        fb->direct_off = 1;
++        printf("NullMoth display: direct scan-out on head %d failed (%d, %llu ms; restore %d): off until restart, "
++               "frames are copied\n", head, err, (unsigned long long)(dt / 1000000), err2);
++        return err ? err : ETIMEDOUT;
++    }
++    mutex_lock(&fb->flip_lock);
++    fb->direct_cur[head] = to;
++    mutex_unlock(&fb->flip_lock);
++    return 0;
++}
++
++int nmx_fb_direct_flip(void *dev, int head, const struct nmx_direct_req *r)
++{
++    struct nmx_fb *fb = fb_of(dev);
++    int owns = r != NULL && r->runs != NULL;     /* r's pages are ours to give back until direct_make takes them */
++    int err = 0;
++    if (fb == NULL || r == NULL || head < 0 || head > 1 || !fb->mapped) {
++        err = ENODEV;
++        goto out_unlocked;
++    }
++    if (r->width == 0 || r->height == 0 || r->pitch < r->width * 4u || (r->pitch & 63u) != 0 ||
++        r->size < (uint64_t)r->pitch * r->height || (r->size & (uint64_t)(PAGE_SIZE - 1u)) != 0) {
++        err = EINVAL;
++        goto out_unlocked;
++    }
++    mutex_lock(&fb->direct_lock);
++    if (fb->direct_off) {
++        err = EPERM;
++        goto out;
++    }
++    /* the output's mode must be the surface's size: the plane is not scaled */
++    if (head == 0 ? (r->width != fb->info.width || r->height != fb->info.height)
++                  : (!fb->ext_head || fb->next <= 0 || r->width != fb->ext[0].width || r->height != fb->ext[0].height)) {
++        err = ERANGE;
++        goto out;
++    }
++    struct nmx_direct_ent *e = direct_find(fb, r);
++    if (e == NULL) {
++        if (!owns) {
++            err = ENOENT;           /* NMXGPU then describes the pages and asks again */
++            goto out;
++        }
++        e = direct_slot(fb);
++        if (e == NULL) {
++            err = EBUSY;
++            goto out;
++        }
++        owns = 0;
++        err = direct_make(fb, e, r);
++        if (err) {
++            memset(e, 0, sizeof(*e));
++            if (fb->direct_made < 8 && fb->direct_fail++ < 8)
++                printf("NullMoth display: direct scan-out: surface 0x%x %ux%u pitch %u not importable (%d): copied\n",
++                       r->surface_id, r->width, r->height, r->pitch, err);
++            goto out;
++        }
++    }
++    /* a hotplug or power change in progress: this frame is copied */
++    if (!mutex_trylock(&fb->hp_lock)) {
++        err = EBUSY;
++        goto out;
++    }
++    if (head == 0) {
++        if (!fb->flips_ok || !fb->dpms_on || fb->nslots < 1) {
++            err = ENODEV;
++        } else {
++            flips_hold(fb);
++            err = direct_commit(fb, 0, e->dfb);
++            flips_release(fb);
++        }
++    } else {
++        mutex_lock(&fb->ext_lock);
++        if (!fb->ext_head || fb->next <= 0 || !fb->ext[0].mapped || fb->ext[0].buf == NULL || !fb->dpms_on ||
++            r->width != fb->ext[0].width || r->height != fb->ext[0].height)
++            err = ENODEV;
++        else
++            err = direct_commit(fb, 1, e->dfb);
+         mutex_unlock(&fb->ext_lock);
++    }
++    mutex_unlock(&fb->hp_lock);
++    if (!err) {
++        e->last = ++fb->direct_tick;
++        direct_trim(fb);
++    }
++out:
++    mutex_unlock(&fb->direct_lock);
++out_unlocked:
++    if (owns && r->release != NULL)
++        r->release(r->release_ctx);
++    return err;
+ }
++
++/* head's outputs back on their own buffer (NMXAccel turned direct scan-out off); 0 when they are there already */
++int nmx_fb_direct_home(void *dev, int head)
++{
++    struct nmx_fb *fb = fb_of(dev);
++    struct drm_framebuffer *cur;
++    int err = 0;
++    if (fb == NULL || head < 0 || head > 1)
++        return ENODEV;
++    mutex_lock(&fb->direct_lock);
++    mutex_lock(&fb->hp_lock);
++    mutex_lock(&fb->flip_lock);
++    cur = fb->direct_cur[head];
++    mutex_unlock(&fb->flip_lock);
++    if (cur != NULL) {
++        if (head == 0) {
++            flips_hold(fb);
++            direct_point(fb, 0, cur, fb->slot[fb->front]->fb);
++            err = fb->dpms_on ? -drm_client_modeset_commit(&fb->client) : 0;
++            flips_release(fb);
++        } else {
++            mutex_lock(&fb->ext_lock);
++            if (fb->next > 0 && fb->ext[0].buf != NULL) {
++                direct_point(fb, 1, cur, fb->ext[0].buf->fb);
++                err = fb->dpms_on ? -drm_client_modeset_commit(&fb->client) : 0;
++            }
++            mutex_unlock(&fb->ext_lock);
++        }
++        if (!err) {
++            mutex_lock(&fb->flip_lock);
++            fb->direct_cur[head] = NULL;
++            mutex_unlock(&fb->flip_lock);
++        }
++    }
++    mutex_unlock(&fb->hp_lock);
++    mutex_unlock(&fb->direct_lock);
++    return err;
++}
++
