@@ -1,0 +1,217 @@
+--- a/plugin/nvmtl_vk.c
++++ b/plugin/nvmtl_vk.c
+@@ -155,6 +155,11 @@
+ void (*nvmtl_purge_report_hook)(const char *why);
+ static uint64_t g_budget_delta;
+ static int g_budget_stale;
++/* MeowXE3 gfx-opt 0004: submission sequence for the image-memory reuse pool. g_sub_seq is bumped under nvmtl_submit_mutex
++ * for every queue submit; g_done_seq is the highest sequence whose fence was seen signalled. One queue runs in order, so
++ * every submit at or below g_done_seq is finished with any memory it touched. */
++static _Atomic uint64_t g_sub_seq, g_done_seq;
++static void nvmtl_seq_done(uint64_t s) { uint64_t c = atomic_load(&g_done_seq); while (s > c && !atomic_compare_exchange_weak(&g_done_seq, &c, s)) {} }
+ static void nvmtl_vk_budget_charge(uint64_t bytes)
+ {
+     g_budget_delta += (bytes + 65535ull) & ~65535ull;
+@@ -1784,7 +1789,102 @@
+               (unsigned long long)(g_vram_bytes >> 20), (unsigned long long)(g_sys_bytes >> 20), (unsigned long long)g_spilled,
+               (unsigned long long)(nvmtl_vk_vram_bytes() >> 20), (unsigned long long)(bud >> 20), (unsigned long long)(used >> 20), m ? "measured" : "estimated",
+               nvmtl_tex_objs_live(), nvmtl_tex_objs_released()); }
++}
++
++/* MeowXE3 gfx-opt 0004: device-local image memory reuse pool.
++ * Every new texture cost a kernel BO allocation (anv_AllocateMemory -> xe GEM create: 1.4 ms for 3840x256, 5.5 ms for
++ * 2560x1600). Freed device-local colour/depth image memory is parked here, keyed by memory type, and handed to a later
++ * image of the same memory type whose requirement fits (size within +12.5%, at least the alignment it was allocated for).
++ * Safety: an entry is reusable only once every queue submit issued up to its release has signalled (g_done_seq >= seq),
++ * so memory the GPU may still touch is never handed out. Capped at NVMTL_MEM_POOL_MB (default 96 MB) per process and
++ * entries older than NVMTL_MEM_POOL_AGE_MS (default 2000 ms) are freed by a 1 s trim timer; a VRAM shortage empties it.
++ * NVMTL_MEM_POOL=0 turns it off. Reused memory holds the previous image's bytes (same process), as Metal allows. */
++typedef struct { VkDeviceMemory mem; uint64_t size, align, seq, t; uint32_t mt; } nvmtl_mpool_ent;
++#define NVMTL_MPOOL_MAX 256
++static nvmtl_mpool_ent g_mpool[NVMTL_MPOOL_MAX]; static unsigned g_mpool_n; static uint64_t g_mpool_bytes;
++static pthread_mutex_t g_mpool_mx = PTHREAD_MUTEX_INITIALIZER;
++static CFMutableDictionaryRef g_mpool_meta;   /* VkDeviceMemory -> (mt << 58 | log2 align << 52 | size) for our image allocations */
++static _Atomic uint64_t g_mpool_hit, g_mpool_miss, g_mpool_put, g_mpool_evict, g_mpool_busy;
++static int g_mpool_timer;
++static uint64_t nvmtl_mpool_cap(void) { static uint64_t v = ~0ull; if (v == ~0ull) { const char *e = getenv("NVMTL_MEM_POOL_MB"); long m = e ? atol(e) : 96; if (m < 0) m = 0; if (m > 1024) m = 1024; v = (uint64_t)m << 20; } return v; }
++static uint64_t nvmtl_mpool_age_ns(void) { static uint64_t v; if (!v) { const char *e = getenv("NVMTL_MEM_POOL_AGE_MS"); long m = e ? atol(e) : 2000; if (m < 50) m = 50; v = (uint64_t)m * 1000000ull; } return v; }
++static int nvmtl_mpool_on(void) { static int v = -1; if (v < 0) { const char *e = getenv("NVMTL_MEM_POOL"); v = !(e && e[0] == '0') && nvmtl_mpool_cap() > 0;
++    nvlog("gfx-opt: image memory reuse pool %s (cap %llu MB, age %llu ms; NVMTL_MEM_POOL=%s)", v ? "ON" : "off", (unsigned long long)(nvmtl_mpool_cap() >> 20), (unsigned long long)(nvmtl_mpool_age_ns() / 1000000ull), e ? e : "unset"); } return v; }
++static void nvmtl_mpool_census(const char *why) {
++    static _Atomic uint64_t n; const uint64_t k = atomic_fetch_add(&n, 1) + 1;
++    if (k & (k - 1)) return;
++    nvlog("gfx-opt: image memory pool (%s): %llu reused, %llu fresh, %llu parked, %llu freed, %llu still GPU-busy at lookup; holding %u blocks %llu MB",
++          why, (unsigned long long)g_mpool_hit, (unsigned long long)g_mpool_miss, (unsigned long long)g_mpool_put, (unsigned long long)g_mpool_evict,
++          (unsigned long long)g_mpool_busy, g_mpool_n, (unsigned long long)(g_mpool_bytes >> 20)); }
++static void nvmtl_mpool_drop_locked(unsigned i, VkDeviceMemory *out) {   /* caller frees *out after unlocking */
++    *out = g_mpool[i].mem; g_mpool_bytes -= g_mpool[i].size; g_mpool[i] = g_mpool[--g_mpool_n]; atomic_fetch_add(&g_mpool_evict, 1); }
++static void nvmtl_mpool_free_list(VkDeviceMemory *v, unsigned n) { for (unsigned i = 0; i < n; i++) pvkFreeMemory(g_dev, v[i], NULL); if (n) g_budget_stale = 1; }
++static void nvmtl_mpool_trim(int all) {
++    VkDeviceMemory freeing[NVMTL_MPOOL_MAX]; unsigned nf = 0; const uint64_t now = clock_gettime_nsec_np(CLOCK_MONOTONIC_RAW), age = nvmtl_mpool_age_ns();
++    pthread_mutex_lock(&g_mpool_mx);
++    for (unsigned i = 0; i < g_mpool_n;) { if (all || now - g_mpool[i].t > age) nvmtl_mpool_drop_locked(i, &freeing[nf++]); else i++; }
++    const int more = g_mpool_n > 0; if (!more) g_mpool_timer = 0;
++    pthread_mutex_unlock(&g_mpool_mx);
++    nvmtl_mpool_free_list(freeing, nf);
++    if (more) dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 1000000000ll), dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{ nvmtl_mpool_trim(0); });
+ }
++static void nvmtl_mpool_note(VkDeviceMemory m, uint32_t mt, uint64_t size, uint64_t align) {
++    if (!m || !nvmtl_mpool_on()) return;
++    unsigned la = 0; while (la < 40 && (1ull << (la + 1)) <= align) la++;
++    pthread_mutex_lock(&g_mpool_mx);
++    if (!g_mpool_meta) g_mpool_meta = CFDictionaryCreateMutable(NULL, 0, NULL, NULL);
++    CFDictionarySetValue(g_mpool_meta, (const void *)m, (const void *)(uintptr_t)(((uint64_t)mt << 58) | ((uint64_t)la << 52) | (size & ((1ull << 52) - 1))));
++    pthread_mutex_unlock(&g_mpool_mx);
++}
++static VkDeviceMemory nvmtl_mpool_take(uint32_t mt, uint64_t need, uint64_t align, uint64_t *got, uint64_t *galign) {
++    if (!nvmtl_mpool_on() || need < 16384) return VK_NULL_HANDLE;
++    const uint64_t done = atomic_load(&g_done_seq), slack = need / 8 > 65536 ? need / 8 : 65536;
++    int best = -1, busy = 0;
++    pthread_mutex_lock(&g_mpool_mx);
++    for (unsigned i = 0; i < g_mpool_n; i++) {
++        const nvmtl_mpool_ent *e = &g_mpool[i];
++        if (e->mt != mt || e->size < need || e->size > need + slack || e->align < align) continue;
++        if (e->seq > done) { busy = 1; continue; }
++        if (best < 0 || e->size < g_mpool[best].size) best = (int)i;
++    }
++    VkDeviceMemory m = VK_NULL_HANDLE;
++    if (best >= 0) { m = g_mpool[best].mem; *got = g_mpool[best].size; *galign = g_mpool[best].align; g_mpool_bytes -= g_mpool[best].size; g_mpool[best] = g_mpool[--g_mpool_n]; }
++    pthread_mutex_unlock(&g_mpool_mx);
++    if (m) atomic_fetch_add(&g_mpool_hit, 1); else { atomic_fetch_add(&g_mpool_miss, 1); if (busy) atomic_fetch_add(&g_mpool_busy, 1); }
++    nvmtl_mpool_census(m ? "reuse" : "fresh");
++    return m;
++}
++/* 1 = parked (the caller must not free it), 0 = not ours / pool off / too big: the caller frees as before. */
++static int nvmtl_mpool_put(VkDeviceMemory m) {
++    if (!m || !g_mpool_meta || !nvmtl_mpool_on() || g_state != 1) return 0;
++    VkDeviceMemory freeing[NVMTL_MPOOL_MAX + 1]; unsigned nf = 0; int parked = 0, arm = 0;
++    pthread_mutex_lock(&g_mpool_mx);
++    const void *v = NULL;
++    if (CFDictionaryGetValueIfPresent(g_mpool_meta, (const void *)m, &v)) {
++        CFDictionaryRemoveValue(g_mpool_meta, (const void *)m);
++        const uint64_t packed = (uint64_t)(uintptr_t)v, size = packed & ((1ull << 52) - 1), cap = nvmtl_mpool_cap();
++        if (size >= 16384 && size <= cap / 2) {
++            while ((g_mpool_bytes + size > cap || g_mpool_n >= NVMTL_MPOOL_MAX) && g_mpool_n) {   /* evict the oldest */
++                unsigned o = 0; for (unsigned i = 1; i < g_mpool_n; i++) if (g_mpool[i].t < g_mpool[o].t) o = i;
++                nvmtl_mpool_drop_locked(o, &freeing[nf++]);
++            }
++            nvmtl_mpool_ent *e = &g_mpool[g_mpool_n++];
++            e->mem = m; e->size = size; e->align = 1ull << ((packed >> 52) & 63); e->mt = (uint32_t)(packed >> 58);
++            e->seq = atomic_load(&g_sub_seq); e->t = clock_gettime_nsec_np(CLOCK_MONOTONIC_RAW);
++            g_mpool_bytes += size; parked = 1;
++            if (!g_mpool_timer) { g_mpool_timer = 1; arm = 1; }
++        }
++    }
++    pthread_mutex_unlock(&g_mpool_mx);
++    nvmtl_mpool_free_list(freeing, nf);
++    if (parked) { atomic_fetch_add(&g_mpool_put, 1); nvmtl_mpool_census("park"); }
++    if (arm) dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 1000000000ll), dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{ nvmtl_mpool_trim(0); });
++    return parked;
++}
++static void nvmtl_mpool_forget(VkDeviceMemory m) {
++    if (!m || !g_mpool_meta) return;
++    pthread_mutex_lock(&g_mpool_mx); CFDictionaryRemoveValue(g_mpool_meta, (const void *)m); pthread_mutex_unlock(&g_mpool_mx);
++}
+ static VkResult nvmtl_vk_alloc_image_mem(const VkMemoryRequirements *mr, VkDeviceMemory *mem, uint32_t *sysmem, const char *what)
+ {
+     *sysmem = 0;
+@@ -1792,9 +1892,14 @@
+     if (mt < 0) { nvlog("vk: no device-local memory type for the %s image", what); return VK_ERROR_OUT_OF_DEVICE_MEMORY; }
+     VkMemoryAllocateInfo mai = { VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO, NULL, mr->size, (uint32_t)mt };
+     uint64_t bud = 0, used = 0, freev = 0; int measured = 0;
++    { uint64_t got = 0, galign = 0;
++      if ((*mem = nvmtl_mpool_take((uint32_t)mt, mr->size, mr->alignment, &got, &galign))) { nvmtl_mpool_note(*mem, (uint32_t)mt, got, galign); return VK_SUCCESS; } }
+     int gate = nvmtl_vk_vram_wall(mr->size, &freev, &bud, &used, &measured);
+     VkResult r = VK_ERROR_OUT_OF_DEVICE_MEMORY;
+-    if (!gate) r = pvkAllocateMemory(g_dev, &mai, NULL, mem);
++    if (gate || !nvmtl_mpool_on()) {} else if (g_mpool_n) nvmtl_mpool_trim(0);
++    if (!gate) { r = pvkAllocateMemory(g_dev, &mai, NULL, mem);
++        if (r == VK_ERROR_OUT_OF_DEVICE_MEMORY && g_mpool_n) { nvmtl_mpool_trim(1); r = pvkAllocateMemory(g_dev, &mai, NULL, mem); }
++        if (r == VK_SUCCESS) nvmtl_mpool_note(*mem, (uint32_t)mt, mr->size, mr->alignment); }
+     else nvlog("vk: soft VRAM gate: %llu MB free on the card, this %s image wants %llu MB + %llu MB headroom -> SYSTEM MEMORY (heapUsage %llu of budget %llu MB, %s)",
+                (unsigned long long)(freev >> 20), what, (unsigned long long)(mr->size >> 20),
+                (unsigned long long)(NVMTL_VRAM_HEADROOM >> 20), (unsigned long long)(used >> 20),
+@@ -1846,6 +1951,7 @@
+     if (image->view) pvkDestroyImageView(g_dev, (VkImageView)image->view, NULL);
+     if (image->img) pvkDestroyImage(g_dev, (VkImage)image->img, NULL);
+     if (image->mem && !image->placed) {
++        nvmtl_mpool_forget((VkDeviceMemory)image->mem);
+         pvkFreeMemory(g_dev, (VkDeviceMemory)image->mem, NULL);
+ 
+         if (!image->sysmem) g_budget_stale = 1;
+@@ -5450,7 +5556,7 @@
+     for (unsigned i = 0; i < p->nhold; i++) if (p->hold[i] && nvmtl_pre_release_hook) nvmtl_pre_release_hook(p->hold[i]);
+     p->nhold = 0;
+ }
+-struct nvmtl_inflight { nvk_cmdbuf *c; VkFence fence; nvmtl_prologue pre; uint64_t pt[8]; };
++struct nvmtl_inflight { nvk_cmdbuf *c; VkFence fence; nvmtl_prologue pre; uint64_t pt[8]; uint64_t seq; };
+ nvmtl_inflight *nvmtl_vk_inflight_new(void) { return calloc(1, sizeof(nvmtl_inflight)); }
+ void nvmtl_vk_inflight_free(nvmtl_inflight *f) { free(f); }
+ long nvmtl_vk_gpu_wait_budget_ms(void) { return nvmtl_gpu_wait_budget_ms(); }
+@@ -5459,6 +5565,7 @@
+     if (!f || !f->fence || g_state != 1) return -1;
+     const uint64_t w0 = clock_gettime_nsec_np(CLOCK_MONOTONIC_RAW);
+     const VkResult wr = pvkWaitForFences(g_dev, 1, &f->fence, VK_TRUE, ns);
++    if (wr == VK_SUCCESS) nvmtl_seq_done(f->seq);
+     atomic_fetch_add(&g_submit_wait_ns, clock_gettime_nsec_np(CLOCK_MONOTONIC_RAW) - w0);
+     return wr == VK_SUCCESS ? 1 : wr == VK_TIMEOUT ? 0 : -1;
+ }
+@@ -5556,6 +5663,7 @@
+     const uint64_t sE = nvmtl_perf_now();
+     if (pt[0]) { pt[1] = pt[0] + (sA - pt[0]) + (sD - sC); pt[2] = pt[1] + (sB - sA) + (sE - sD); pt[3] = pt[2] + (sC - sB); }
+     result = g_state == 1 ? pvkQueueSubmit(g_queue, 1, &si, fence) : VK_ERROR_DEVICE_LOST;
++    if (result == VK_SUCCESS) f->seq = atomic_fetch_add(&g_sub_seq, 1) + 1;
+     pthread_mutex_unlock(&nvmtl_submit_mutex);
+     pt[4] = nvmtl_perf_now();
+     g_cmd_submitted++;
+@@ -5593,6 +5701,7 @@
+         nvlog("vk: fence wait -> %d after %ld ms (budget %ld ms); disabling backend without retiring in-flight resources", wr, waited_ms, budget_ms);
+         return -2;
+     }
++    nvmtl_seq_done(f->seq);
+     if (c->wseq && c->wseq != NVMTL_WSEQ_BLIND) {
+         // The fence has already signalled, so the GPU is finished with this command buffer; the witness only certifies
+         // its pool and address pages for reuse. A missing one used to switch the backend off for the whole process, and
+@@ -5704,7 +5813,7 @@
+     g_img_gone++;
+     if (i->view) pvkDestroyImageView(g_dev, (VkImageView)i->view, NULL);
+     pvkDestroyImage(g_dev, (VkImage)i->img, NULL);
+-    if (!i->placed && i->mem) { pvkFreeMemory(g_dev, (VkDeviceMemory)i->mem, NULL); g_alloc_bytes -= i->alloc; if (i->sysmem) { g_sys_bytes -= i->alloc; g_sys_align -= (i->alloc + 65535ull) & ~65535ull; } else { g_vram_bytes -= i->alloc; g_img_align -= (i->alloc + 65535ull) & ~65535ull; }    }
++    if (!i->placed && i->mem) { if (i->sysmem || !nvmtl_mpool_put((VkDeviceMemory)i->mem)) { nvmtl_mpool_forget((VkDeviceMemory)i->mem); pvkFreeMemory(g_dev, (VkDeviceMemory)i->mem, NULL); } g_alloc_bytes -= i->alloc; if (i->sysmem) { g_sys_bytes -= i->alloc; g_sys_align -= (i->alloc + 65535ull) & ~65535ull; } else { g_vram_bytes -= i->alloc; g_img_align -= (i->alloc + 65535ull) & ~65535ull; }    }
+     memset(i, 0, sizeof *i);
+ }
+ 
+@@ -5736,6 +5845,7 @@
+     if (mt < 0) { pvkDestroyImage(g_dev, img, NULL); return -1; }
+     VkMemoryAllocateInfo mai = { VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO, NULL, mr.size, (uint32_t)mt };
+     if (pvkAllocateMemory(g_dev, &mai, NULL, &mem) != VK_SUCCESS) { pvkDestroyImage(g_dev, img, NULL); if (!to_sysmem) g_res1_refused++; return to_sysmem ? -1 : 1; }
++    nvmtl_mpool_forget(mem);
+     if (pvkBindImageMemory(g_dev, img, mem, 0) != VK_SUCCESS) { pvkFreeMemory(g_dev, mem, NULL); pvkDestroyImage(g_dev, img, NULL); return -1; }
+     VkComponentMapping swz = a8 ? (VkComponentMapping){ VK_COMPONENT_SWIZZLE_ZERO, VK_COMPONENT_SWIZZLE_ZERO, VK_COMPONENT_SWIZZLE_ZERO, VK_COMPONENT_SWIZZLE_R }
+                                 : (VkComponentMapping){ 0, 0, 0, 0 };
+@@ -5746,7 +5856,7 @@
+     if (pvkCreateImageView(g_dev, &vci, NULL, &view) != VK_SUCCESS) { pvkFreeMemory(g_dev, mem, NULL); pvkDestroyImage(g_dev, img, NULL); return -1; }
+     if (i->view) pvkDestroyImageView(g_dev, (VkImageView)i->view, NULL);
+     pvkDestroyImage(g_dev, (VkImage)i->img, NULL);
+-    if (i->mem) { pvkFreeMemory(g_dev, (VkDeviceMemory)i->mem, NULL); g_alloc_bytes -= i->alloc; if (i->sysmem) { g_sys_bytes -= i->alloc; g_sys_align -= (i->alloc + 65535ull) & ~65535ull; } else { g_vram_bytes -= i->alloc; g_img_align -= (i->alloc + 65535ull) & ~65535ull; }    }
++    if (i->mem) { nvmtl_mpool_forget((VkDeviceMemory)i->mem); pvkFreeMemory(g_dev, (VkDeviceMemory)i->mem, NULL); g_alloc_bytes -= i->alloc; if (i->sysmem) { g_sys_bytes -= i->alloc; g_sys_align -= (i->alloc + 65535ull) & ~65535ull; } else { g_vram_bytes -= i->alloc; g_img_align -= (i->alloc + 65535ull) & ~65535ull; }    }
+     uint64_t aligned = (mr.size + 65535ull) & ~65535ull;
+     g_alloc_bytes += mr.size;
+     if (to_sysmem) { g_sys_bytes += mr.size; g_sys_align += aligned; g_res1_off++; g_res1_off_b += i->alloc; }
+@@ -5770,7 +5880,7 @@
+     if (g_state != 1 || !o || !o->img) return;
+     if (o->view) pvkDestroyImageView(g_dev, (VkImageView)o->view, NULL);
+     pvkDestroyImage(g_dev, (VkImage)o->img, NULL);
+-    if (o->mem) { pvkFreeMemory(g_dev, (VkDeviceMemory)o->mem, NULL); g_alloc_bytes -= o->alloc; if (o->sysmem) { g_sys_bytes -= o->alloc; g_sys_align -= (o->alloc + 65535ull) & ~65535ull; } else { g_vram_bytes -= o->alloc; g_img_align -= (o->alloc + 65535ull) & ~65535ull; }    }
++    if (o->mem) { nvmtl_mpool_forget((VkDeviceMemory)o->mem); pvkFreeMemory(g_dev, (VkDeviceMemory)o->mem, NULL); g_alloc_bytes -= o->alloc; if (o->sysmem) { g_sys_bytes -= o->alloc; g_sys_align -= (o->alloc + 65535ull) & ~65535ull; } else { g_vram_bytes -= o->alloc; g_img_align -= (o->alloc + 65535ull) & ~65535ull; }    }
+     memset(o, 0, sizeof *o);
+ }
+ static __thread nvk_cmdbuf t_mig_cb; static __thread nvk_cmdbuf *t_mig_batch; static __thread unsigned t_mig_n;
+@@ -5814,6 +5924,7 @@
+     if (mt < 0) { pvkDestroyImage(g_dev, img, NULL); return -1; }
+     VkMemoryAllocateInfo mai = { VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO, NULL, mr.size, (uint32_t)mt };
+     if (pvkAllocateMemory(g_dev, &mai, NULL, &mem) != VK_SUCCESS) { pvkDestroyImage(g_dev, img, NULL); return to_sysmem ? -1 : 1; }
++    nvmtl_mpool_forget(mem);
+     if (pvkBindImageMemory(g_dev, img, mem, 0) != VK_SUCCESS) goto fail;
+     { VkComponentMapping swz = a8 ? (VkComponentMapping){ VK_COMPONENT_SWIZZLE_ZERO, VK_COMPONENT_SWIZZLE_ZERO, VK_COMPONENT_SWIZZLE_ZERO, VK_COMPONENT_SWIZZLE_R }
+                                   : (VkComponentMapping){ 0, 0, 0, 0 };
