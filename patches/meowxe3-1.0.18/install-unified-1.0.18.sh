@@ -8,18 +8,22 @@
 #              nvmtl/zink/libnvk_zink.dylib (Zink P2)
 #   display  : cleaned 16:10 DisplayProductID-a23
 #   fc-prune : touch /Library/GPUBundles/nvmtl/fc-prune
+# AuxKC: kmutil load -p MeowXE3 -p MeowXE3Accel -p MeowXE3AGDC (-p IntelPCIeBluetoothTransport), then wait until
+#        kmutil inspect shows the new UUIDs (kmutil install/create --update-all need a KDK on 25G342).
+# --wait SEC: how long to wait for the AuxKC (default 180). A new ad-hoc kext build must be approved by a person in
+#   System Settings > Privacy & Security ("Allow") before kernelmanagerd rebuilds the AuxKC; use e.g. --wait 1200 for that.
 # Default (no options) = check only.  sudo ./install-unified-1.0.18.sh --all --yes [--backup DIR]
 # A failing kmutil step restores the backup automatically (and rebuilds the AuxKC again) and exits 1.
 set -uo pipefail
 HERE=$(cd "$(dirname "$0")" && pwd)
-DO_US=0; DO_DISP=0; DO_K=0; DO_FC=0; YES=0; BK=""
+DO_US=0; DO_DISP=0; DO_K=0; DO_FC=0; YES=0; BK=""; WAIT=180
 while [ $# -gt 0 ]; do case "$1" in
   --userspace) DO_US=1;; --display) DO_DISP=1;; --kernel) DO_K=1;; --fc-prune) DO_FC=1;;
   --all) DO_US=1; DO_DISP=1; DO_K=1; DO_FC=1;; --yes) YES=1;; --check) ;;
-  --backup) shift; BK=$1;; *) echo "unknown option $1"; exit 2;; esac; shift; done
+  --backup) shift; BK=$1;; --wait) shift; WAIT=$1;; *) echo "unknown option $1"; exit 2;; esac; shift; done
 [ "$(id -u)" = 0 ] || { echo "run with sudo"; exit 1; }
 die() { echo "FATAL: $*"; exit 1; }
-LE=/Library/Extensions; GB=/Library/GPUBundles
+LE=/Library/Extensions; GB=/Library/GPUBundles; KL=/private/var/tmp/meowxe3-kmutil-1.0.18.log; BT="/Library/Application Support/IntelPCIeBT/kext/IntelPCIeBluetoothTransport.kext"
 OVR=/Library/Displays/Contents/Resources/Overrides/DisplayVendorID-2278/DisplayProductID-a23
 WORK=/private/var/tmp/meowxe3-unified-1.0.18
 
@@ -45,18 +49,38 @@ echo "signatures + plists OK"
 echo "== 3. full backup of the live files"
 [ -n "$BK" ] || BK="$HERE/backup-live-$(date +%Y%m%d-%H%M%S)"
 mkdir -p "$BK" || die "backup dir"
+if [ -f "$BK/live.tgz" ]; then echo "keeping the existing backup $BK/live.tgz"; ( cd "$BK" && shasum -a 256 -c SHA256SUMS ) || die "existing backup corrupt"; else
 LIST=( Library/Extensions/MeowXE3.kext Library/Extensions/MeowXE3Accel.kext Library/GPUBundles )
 [ -e "$OVR" ] && LIST+=( Library/Displays/Contents/Resources/Overrides/DisplayVendorID-2278/DisplayProductID-a23 )
 COPYFILE_DISABLE=1 tar czf "$BK/live.tgz" -C / "${LIST[@]}" || die "backup tar"
 tar tzf "$BK/live.tgz" > "$BK/live.list" || die "backup unreadable"
 for k in MeowXE3 MeowXE3Accel; do echo "$k $(/usr/libexec/PlistBuddy -c 'Print :CFBundleVersion' $LE/$k.kext/Contents/Info.plist)"; done > "$BK/live-versions.txt"
 kextstat 2>/dev/null | grep -i meowxe3 >> "$BK/live-versions.txt"
-( cd "$BK" && shasum -a 256 live.tgz > SHA256SUMS )
+( cd "$BK" && shasum -a 256 live.tgz > SHA256SUMS ); fi
 echo "$BK" > /var/db/meowxe3-last-backup; echo "backup: $BK/live.tgz ($(du -h "$BK/live.tgz" | cut -f1), $(wc -l < "$BK/live.list") entries)"
 
+kuuid() { dwarfdump --uuid "$1" | awk '{print $2}'; }
+aux_inspect() { kmutil inspect -B /System/Library/KernelCollections/BootKernelExtensions.kc -S /System/Library/KernelCollections/SystemKernelExtensions.kc -A /Library/KernelCollections/AuxiliaryKernelExtensions.kc --show-kext-uuids 2>/dev/null; }
+aux_load() { # log
+  local args=( -p "$LE/MeowXE3.kext" -p "$LE/MeowXE3Accel.kext" -p "$LE/MeowXE3AGDC.kext" )
+  [ -d "$BT" ] && args+=( -p "$BT" )
+  kmutil load "${args[@]}" > "$1" 2>&1; local rc=$?; echo "kmutil load rc=$rc"; cat "$1"; return 0; }
+aux_wait() { # want-gpu-uuid want-accel-uuid : AuxKC must hold exactly these + AGDC + HighPoint + BT
+  local i INS G A
+  for i in $(seq 1 $((WAIT/2))); do
+    INS=$(aux_inspect)
+    G=$(printf '%s\n' "$INS" | awk '$1 == "com.meowxe3.MeowXE3" {gsub(/[()]/, "", $NF); print $NF}')
+    A=$(printf '%s\n' "$INS" | awk '$1 == "com.meowxe3.MeowXE3.Accel" {gsub(/[()]/, "", $NF); print $NF}')
+    if [ "$G" = "$1" ] && [ "$A" = "$2" ] && printf '%s\n' "$INS" | grep -q '^com.meowxe3.MeowXE3.AGDC'; then
+      echo "AuxKC holds MeowXE3 $G + Accel $A + AGDC (after $((i*2)) s):"; printf '%s\n' "$INS" | grep -vE '/System/Library/|^$|Extension Information|No variant' ; return 0; fi
+    sleep 2
+  done
+  echo "AuxKC did not settle: MeowXE3 '$G' (want $1), Accel '$A' (want $2)"; return 1; }
 restore() {
-  echo "!! restoring the backup"; rm -rf "$LE/MeowXE3.kext" "$LE/MeowXE3Accel.kext" "$GB"
-  tar xzf "$BK/live.tgz" -C / && kmutil install --update-all; echo "!! restored (rc=$?)"; }
+  echo "!! restoring the backup"; rm -rf "$LE/MeowXE3.kext" "$LE/MeowXE3Accel.kext" "$GB/NVMTLDriver.bundle" "$GB/nvmtl/fc-prune" "$GB/nvmtl/libintelxeav1dec.dylib" "$GB/nvmtl/libavcodec.63.dylib" "$GB/nvmtl/libavutil.61.dylib"
+  tar --no-xattrs -xzf "$BK/live.tgz" -C / 2>/dev/null || tar xzf "$BK/live.tgz" -C /
+  for k in MeowXE3 MeowXE3Accel; do codesign --verify --strict "$LE/$k.kext" && echo "!! restored $k $(/usr/libexec/PlistBuddy -c 'Print :CFBundleVersion' $LE/$k.kext/Contents/Info.plist)"; done
+  if [ "${RESTORE_AUX:-0}" = 1 ]; then aux_load "$KL.restore"; aux_wait "$(kuuid $LE/MeowXE3.kext/Contents/MacOS/MeowXE3)" "$(kuuid $LE/MeowXE3Accel.kext/Contents/MacOS/MeowXE3Accel)"; fi; }
 
 if [ $DO_US = 1 ]; then
   echo "== userspace"
@@ -85,11 +109,12 @@ if [ $DO_K = 1 ]; then
     echo "$k $(/usr/libexec/PlistBuddy -c 'Print :CFBundleVersion' "$LE/$k.kext/Contents/Info.plist")"
   done
   KL=/private/var/tmp/meowxe3-kmutil-1.0.18.log
-  kmutil install --update-all > "$KL" 2>&1; KRC=$?
-  cat "$KL"
-  NERR=$(grep -ciE 'error|fail|invalid|rejected|unable' "$KL")
-  echo "kmutil rc=$KRC, error lines=$NERR"
-  if [ $KRC != 0 ] || [ "$NERR" != 0 ]; then restore; die "kmutil failed - 1.0.15 restored, DO NOT REBOOT"; fi
+  # the AuxKC is rebuilt by kernelmanagerd from kmutil load (kmutil create/install need a KDK on this build); the PCIe BT
+  # transport is passed from its permanent copy so the rebuilt AuxKC keeps it (its old /private/tmp source is gone)
+  BT="/Library/Application Support/IntelPCIeBT/kext/IntelPCIeBluetoothTransport.kext"
+  RESTORE_AUX=1
+  if aux_load "$KL" && aux_wait "$(kuuid $LE/MeowXE3.kext/Contents/MacOS/MeowXE3)" "$(kuuid $LE/MeowXE3Accel.kext/Contents/MacOS/MeowXE3Accel)"; then :; else
+    restore; die "AuxKC did not take 1.0.18 - 1.0.15 restored, DO NOT REBOOT"; fi
   echo "KMUTIL_OK: AuxKC rebuilt with 1.0.18 (reboot to activate)"
 fi
 echo "INSTALL_OK. rollback: sudo $HERE/rollback-unified-1.0.18.sh --yes [backup dir]"

@@ -8,8 +8,10 @@ BK=${2:-$(cat /var/db/meowxe3-last-backup 2>/dev/null)}
 [ -f "$BK/live.tgz" ] || { echo "no backup at '$BK'"; exit 1; }
 ( cd "$BK" && shasum -a 256 -c SHA256SUMS ) || { echo "backup checksum mismatch"; exit 1; }
 LE=/Library/Extensions; GB=/Library/GPUBundles
-rm -rf "$LE/MeowXE3.kext" "$LE/MeowXE3Accel.kext" "$GB"
-tar xzf "$BK/live.tgz" -C / || { echo "extract failed"; exit 1; }
+rm -rf "$LE/MeowXE3.kext" "$LE/MeowXE3Accel.kext" "$GB/NVMTLDriver.bundle" "$GB/nvmtl/fc-prune" "$GB/nvmtl/libintelxeav1dec.dylib" "$GB/nvmtl/libavcodec.63.dylib" "$GB/nvmtl/libavutil.61.dylib"
+tar --no-xattrs -xzf "$BK/live.tgz" -C / 2>/dev/null || tar xzf "$BK/live.tgz" -C / || { echo "extract failed"; exit 1; }
 for k in MeowXE3 MeowXE3Accel; do codesign --verify --strict "$LE/$k.kext" && echo "$k $(/usr/libexec/PlistBuddy -c 'Print :CFBundleVersion' $LE/$k.kext/Contents/Info.plist)"; done
-kmutil install --update-all; echo "kmutil rc=$?  - reboot to go back to the saved version"
+BT="/Library/Application Support/IntelPCIeBT/kext/IntelPCIeBluetoothTransport.kext"
+ARGS=( -p $LE/MeowXE3.kext -p $LE/MeowXE3Accel.kext -p $LE/MeowXE3AGDC.kext ); [ -d "$BT" ] && ARGS+=( -p "$BT" )
+kmutil load "${ARGS[@]}"; echo "kmutil load rc=$? - wait until kmutil inspect -A /Library/KernelCollections/AuxiliaryKernelExtensions.kc shows the restored UUIDs, then reboot"
 
