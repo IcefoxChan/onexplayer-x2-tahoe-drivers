@@ -18,3 +18,13 @@ The image memory reuse pool (0004) is off in WindowServer unless NVMTL_MEM_POOL=
 before the pool WindowServer only ever got fresh, kernel-zeroed memory. Suspected link to the "cursor remnants" report (software cursor:
 IOFBCursorInfo is empty, no hardware cursor plane). Takes effect in WindowServer at the next login. Apps keep the pool.
 Rollback: `~/sbtest/deploy42.sh ~/meowxe3-backups/gfx-opt-20261213/staged/NVMTLDriver` (0004 only) or `.../live/NVMTLDriver` (pre-gfx-opt).
+
+## 2026-12-13 13:44-13:51 ET results on X2 (1.0.22 live in AuxKC)
+- pb loops, NVMTL_MEM_POOL=0 (kernel path only), p50/p95 ms: 2560x1600 4.61/8.34 (1.0.21: 4.89/8.83), 1920x1200 3.07/5.11 (2.64/5.45),
+  3840x256 1.33/2.40 (1.48/2.75). Kernel-side gain only 0-15%. Pool on: 2560x1600 0.022/0.044, 1920x1200 0.022/0.045, 3840x256 0.021/0.053.
+- spindump of xe_gem_create: ttm_pool_alloc -> vm_page_alloc_noobj; ~40% of it is lck_spin_lock spinning on nmx_page.c pg_lock
+  (contended slow path), the rest the NT zero loop. Next fix: batch page alloc/free under one lock hold, find the other lock holder.
+- UNSTABLE: X2 rebooted unexpectedly twice (logs stop ~10:46:30 and ~10:50:25 PST, SMC cause 5, no .panic written), each right after a
+  GPU alloc benchmark on 1.0.22 (pb big + spindump; pb stress). The NPU worker was also active both times, so not yet attributed.
+- Rollback started: /Library/Extensions/MeowXE3.kext is 1.0.21 again (bad copy in ~/meowxe3-backups/bad-1.0.22), but kmutil load
+  refuses (rc 27, needs System Settings approval again), so the AuxKC still holds 1.0.22 until the user approves and kmutil load reruns.
