@@ -1,0 +1,15 @@
+--- a/plugin/nvmtl_vk.c
++++ b/plugin/nvmtl_vk.c
+@@ -1808,7 +1808,11 @@
+ static int g_mpool_timer;
+ static uint64_t nvmtl_mpool_cap(void) { static uint64_t v = ~0ull; if (v == ~0ull) { const char *e = getenv("NVMTL_MEM_POOL_MB"); long m = e ? atol(e) : 96; if (m < 0) m = 0; if (m > 1024) m = 1024; v = (uint64_t)m << 20; } return v; }
+ static uint64_t nvmtl_mpool_age_ns(void) { static uint64_t v; if (!v) { const char *e = getenv("NVMTL_MEM_POOL_AGE_MS"); long m = e ? atol(e) : 2000; if (m < 50) m = 50; v = (uint64_t)m * 1000000ull; } return v; }
+-static int nvmtl_mpool_on(void) { static int v = -1; if (v < 0) { const char *e = getenv("NVMTL_MEM_POOL"); v = !(e && e[0] == '0') && nvmtl_mpool_cap() > 0;
++/* gfx-opt 0005: WindowServer is left out unless NVMTL_MEM_POOL=1. Its fresh image memory always came from the kernel
++ * zeroed (__GFP_ZERO) and its compositor surfaces evidently rely on that (partial redraws over a texture it never
++ * cleared): with reused memory holding a previous image, stale cursor / window pixels could be shown. Apps keep the pool. */
++static int nvmtl_mpool_on(void) { static int v = -1; if (v < 0) { const char *e = getenv("NVMTL_MEM_POOL"); const char *me = getprogname();
++    v = !(e && e[0] == '0') && nvmtl_mpool_cap() > 0 && (!(me && !strcmp(me, "WindowServer")) || (e && e[0] == '1'));
+     nvlog("gfx-opt: image memory reuse pool %s (cap %llu MB, age %llu ms; NVMTL_MEM_POOL=%s)", v ? "ON" : "off", (unsigned long long)(nvmtl_mpool_cap() >> 20), (unsigned long long)(nvmtl_mpool_age_ns() / 1000000ull), e ? e : "unset"); } return v; }
+ static void nvmtl_mpool_census(const char *why) {
+     static _Atomic uint64_t n; const uint64_t k = atomic_fetch_add(&n, 1) + 1;

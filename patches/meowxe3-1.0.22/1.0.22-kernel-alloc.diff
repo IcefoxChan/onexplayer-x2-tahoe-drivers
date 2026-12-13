@@ -1,0 +1,152 @@
+--- a/xkpi/bsdcompat/src/nmx_page.c
++++ b/xkpi/bsdcompat/src/nmx_page.c
+@@ -26,6 +26,7 @@
+ #include <vm/vm_extern.h>
+ #include <machine/cpufunc.h>
+ #include "nmx_xnu.h"
++int nmx_xnu_nvram_int(const char *key);   /* xnu/nmx_kext.cpp */
+ 
+ MALLOC_DEFINE(M_NMXPAGE, "nmxpage", "page records");
+ 
+@@ -203,20 +204,62 @@
+     }
+ }
+ 
++/*
++ * 1.0.22 (gfx-opt kernel alloc): pages are zeroed with non-temporal stores (movnti + sfence). A non-temporal store
++ * writes the line to memory and leaves no copy of it in the CPU caches (a line that was cached is written back and
++ * invalidated first), so a page zeroed this way and not written through the cached view since is already coherent
++ * for a write-combined / uncached mapping: NMX_PG_NTCLEAN records that, and pmap_page_set_memattr skips the
++ * clflush walk of the page (64 clflush + mfence per 4 KB) for it. The bit is one-shot: cleared at the first
++ * attribute change, at the next allocation, and never set for pages handed out without zeroing.
++ */
++#define NMX_PG_NTCLEAN 0x4000
++static inline void nmx_nt_zero_page(void *va)
++{
++    uint64_t *p = (uint64_t *)va, *e = p + PAGE_SIZE / sizeof(uint64_t);
++    const uint64_t z = 0;
++    for (; p < e; p += 4) {
++        __asm__ __volatile__("movnti %1, %0" : "=m"(p[0]) : "r"(z));
++        __asm__ __volatile__("movnti %1, %0" : "=m"(p[1]) : "r"(z));
++        __asm__ __volatile__("movnti %1, %0" : "=m"(p[2]) : "r"(z));
++        __asm__ __volatile__("movnti %1, %0" : "=m"(p[3]) : "r"(z));
++    }
++}
++static inline void nmx_nt_fence(void) { __asm__ __volatile__("sfence" ::: "memory"); }
++
+ static void page_prepare(struct vm_page *m, int req)
+ {
+     m->ref_count = 1;               /* every page starts wired once; LinuxKPI always asks for wired pages */
+     m->flags = 0;
+     m->md.pat_mode = VM_MEMATTR_WRITE_BACK;
+-    if (req & VM_ALLOC_ZERO)
+-        bzero(m->nmx_kva, PAGE_SIZE);
++    if ((req & VM_ALLOC_ZERO) && m->nmx_kva) {
++        nmx_nt_zero_page(m->nmx_kva);
++        m->flags = NMX_PG_NTCLEAN;
++    }
+ }
+ 
++/* LinuxKPI's TTM pool: largest page order it asks alloc_pages for (drm-kmod ttm_pool.c). Every order > 0 request
++ * was a physically contiguous run of its own (a contiguous IOBufferMemoryDescriptor, 1.4 ms for 1 MB .. 5.5 ms for
++ * 16 MB), never recycled. 0 = every TTM page comes from the 2 MB chunk pool and its free list, which recycles freed
++ * pages without going back to xnu. NVRAM meowxe3-ttm-contig=1 restores the old contiguous orders. */
++unsigned int nmx_ttm_max_order(unsigned int dflt)
++{
++    static int v = -1;
++    if (v < 0) {
++        int c = nmx_xnu_nvram_int("meowxe3-ttm-contig");
++        v = c == 1 ? (int)dflt : 0;
++        printf("MeowXE3: TTM page order cap %d (%s)\n", v, c == 1 ? "NVRAM meowxe3-ttm-contig=1: contiguous runs" : "chunk pool; meowxe3-ttm-contig=1 restores contiguous runs");
++    }
++    return (unsigned int)v;
++}
++
+ vm_page_t vm_page_alloc_noobj(int req)
+ {
+     struct vm_page *m = single_alloc();
+-    if (m)
++    if (m) {
+         page_prepare(m, req);
++        if (req & VM_ALLOC_ZERO)
++            nmx_nt_fence();
++    }
+     return m;
+ }
+ 
+@@ -237,6 +280,8 @@
+         page_prepare(&bk->pages[i], req);
+         bk->pages[i].md.pat_mode = memattr;
+     }
++    if (req & VM_ALLOC_ZERO)
++        nmx_nt_fence();
+     return &bk->pages[0];
+ }
+ 
+@@ -244,6 +289,7 @@
+ void vm_page_free(vm_page_t m)
+ {
+     struct backing *bk = m->nmx_alloc;
++    m->flags &= ~NMX_PG_NTCLEAN;
+     if (bk == NULL || bk->kind == BK_FICTITIOUS)
+         return;
+     lck_spin_lock(pg_lock);
+@@ -703,15 +749,24 @@
+  * firmware boot never answered, its firmware and log buffers being exactly such pages.
+  */
+ void pmap_invalidate_cache_range(vm_offset_t sva, vm_offset_t eva);
++static uint64_t nmx_flush_skipped, nmx_flush_done;
+ void pmap_page_set_memattr(vm_page_t m, vm_memattr_t ma)
+ {
+-    if (ma != VM_MEMATTR_WRITE_BACK && m->md.pat_mode != ma && m->nmx_kva)
+-        pmap_invalidate_cache_range((vm_offset_t)m->nmx_kva, (vm_offset_t)m->nmx_kva + PAGE_SIZE);
++    if (ma != VM_MEMATTR_WRITE_BACK && m->md.pat_mode != ma && m->nmx_kva) {
++        if (m->flags & NMX_PG_NTCLEAN)      /* zeroed with non-temporal stores, untouched since: no cached lines */
++            nmx_flush_skipped++;
++        else {
++            pmap_invalidate_cache_range((vm_offset_t)m->nmx_kva, (vm_offset_t)m->nmx_kva + PAGE_SIZE);
++            nmx_flush_done++;
++        }
++    }
++    m->flags &= ~NMX_PG_NTCLEAN;
+     m->md.pat_mode = ma;
+ }
+ 
+ void pmap_page_set_memattr_noflush(vm_page_t m, vm_memattr_t ma)
+ {
++    m->flags &= ~NMX_PG_NTCLEAN;
+     m->md.pat_mode = ma;
+ }
+ 
+@@ -759,6 +814,12 @@
+ struct vm_page *nmx_kva_to_page(const void *va);
+ void nmx_clear_page(void *va)
+ {
++    /* 1.0.22: non-temporal zero leaves no cached line behind, so a non-write-back page needs no clflush walk */
++    if (((uintptr_t)va & PAGE_MASK) == 0) {
++        nmx_nt_zero_page(va);
++        nmx_nt_fence();
++        return;
++    }
+     bzero(va, PAGE_SIZE);
+     vm_page_t m = nmx_kva_to_page(va);
+     if (m != NULL && m->md.pat_mode != VM_MEMATTR_WRITE_BACK)
+--- a/kpi/drm-kmod/drivers/gpu/drm/ttm/ttm_pool.c
++++ b/kpi/drm-kmod/drivers/gpu/drm/ttm/ttm_pool.c
+@@ -49,6 +49,7 @@
+ #endif
+ 
+ #include "ttm_module.h"
++unsigned int nmx_ttm_max_order(unsigned int dflt);   /* MeowXE3 1.0.22: xkpi/bsdcompat/src/nmx_page.c */
+ 
+ /**
+  * struct ttm_pool_dma - Helper object for coherent DMA mappings
+@@ -527,7 +528,7 @@
+ 	else
+ 		gfp_flags |= GFP_HIGHUSER;
+ 
+-	for (order = min_t(unsigned int, MAX_PAGE_ORDER, __fls(num_pages));
++	for (order = min_t(unsigned int, nmx_ttm_max_order(MAX_PAGE_ORDER), __fls(num_pages));
+ 	     num_pages;
+ 	     order = min_t(unsigned int, order, __fls(num_pages))) {
+ 		struct ttm_pool_type *pt;
