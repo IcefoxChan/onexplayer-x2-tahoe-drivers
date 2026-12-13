@@ -1,0 +1,189 @@
+--- a/plugin/NVMTLEventSync.m
++++ b/plugin/NVMTLEventSync.m
+@@ -39,15 +39,30 @@
+ }
+ @end
+ @implementation NVMTLPendingSurfaceWrite @end
++@interface NVMTLDeferredAhead : NSObject { @public NVMTLCommandBuffer *cb; NVMTLSubmissionPart *part; nvmtl_inflight *f; } @end
++@implementation NVMTLDeferredAhead @end
+ // Queue keys and command-buffer references are weak. An abandoned recording is
+ // never registered; completion removes committed entries without retaining VRAM.
+ static NSMapTable *nvmtl_surface_writers;
++// MeowXE3 gfx-opt (2026-12-13): the pending-surface-write map has its own lock. It used to share the global
++// [NVMTLCommandBuffer class] lock, which the G-SUB worker also holds across vkQueueSubmit (an xe exec ioctl round trip);
++// WindowServer's main thread then blocked in renderCommandEncoderWithDescriptor -> nvmtl_surface_in_for_cb ->
++// pending_write until the submit returned (sample: ~42% of its lock waits). Every access to the map goes through this
++// lock and nothing inside it takes the class lock, so the order is always class lock -> map lock. NVMTL_WRITERS_LOCK=class
++// restores the old shared lock.
++static id nvmtl_surface_writers_lock(void) {
++    static id lock; static dispatch_once_t once;
++    dispatch_once(&once, ^{ const char *e = getenv("NVMTL_WRITERS_LOCK");
++        lock = (e && !strcmp(e, "class")) ? (id)[NVMTLCommandBuffer class] : [NSObject new];
++        nvlog("gfx-opt: surface-writer map lock %s", lock == (id)[NVMTLCommandBuffer class] ? "SHARED with the class lock (NVMTL_WRITERS_LOCK=class)" : "split from the class lock"); });
++    return lock;
++}
+ static NSString *nvmtl_surface_writer_key(NVMTLTexture *t) {
+     return [NSString stringWithFormat:@"%u:%lu", (unsigned)IOSurfaceGetID(t->_surf), (unsigned long)t->_plane];
+ }
+ static BOOL nvmtl_surface_pending_write(NVMTLCommandBuffer *cb, NVMTLTexture *t) {
+     if (!cb || !t || !t->_surf) return NO;
+-    @synchronized ([NVMTLCommandBuffer class]) {
++    @synchronized (nvmtl_surface_writers_lock()) {
+         NSString *key = nvmtl_surface_writer_key(t);
+         for (id queue in nvmtl_surface_writers.keyEnumerator) {
+             NSDictionary *writes = [nvmtl_surface_writers objectForKey:queue];
+@@ -63,7 +78,7 @@
+ static void nvmtl_surface_register_writes(NVMTLCommandBuffer *cb) {
+     // The same lock as pending_write and finish_writes, taken here too: the map is shared with the completion thread, and
+     // its one caller holding this (recursive) lock today must not be what keeps WindowServer's heap intact.
+-    @synchronized ([NVMTLCommandBuffer class]) {
++    @synchronized (nvmtl_surface_writers_lock()) {
+         if (!nvmtl_surface_writers) nvmtl_surface_writers = [NSMapTable weakToStrongObjectsMapTable];
+         NSMutableDictionary *writes = [nvmtl_surface_writers objectForKey:cb->_queue];
+         for (NVMTLSubmissionPart *part in cb->_parts) for (NVMTLTexture *t in part->surfaces) {
+@@ -76,7 +91,7 @@
+     }
+ }
+ static void nvmtl_surface_finish_writes(NVMTLCommandBuffer *cb) {
+-    @synchronized ([NVMTLCommandBuffer class]) {
++    @synchronized (nvmtl_surface_writers_lock()) {
+         NSMutableDictionary *writes = [nvmtl_surface_writers objectForKey:cb->_queue];
+         for (NSString *key in [writes.allKeys copy]) {
+             NVMTLPendingSurfaceWrite *write = writes[key];
+@@ -344,6 +359,15 @@
+     }
+     return copies;
+ }
++// MeowXE3 gfx-opt 0002: the ahead pass runs under the global class lock, but its vkQueueSubmit (xe exec ioctl) does not
++// need it - nvmtl_vk_submit_begin serializes the queue with nvmtl_submit_mutex and is already called without the class
++// lock on the worker's own submit path. While gDeferAhead is set (only ever by the execution worker, inside the class lock),
++// nvmtlSubmitAhead records the parts and nvmtl_gsub_feed() submits them, in the same order, after the lock is released.
++// Only that same serial worker waits on or finishes these parts, and it does so after the flush, so it never sees an
++// unsubmitted fence. NVMTL_GSUB_DEFER=0 submits under the lock as before.
++static NSMutableArray *gDeferAhead;
++static int nvmtl_gsub_defer_on(void) { static int v = -1; if (v < 0) { const char *e = getenv("NVMTL_GSUB_DEFER"); v = !(e && e[0] == '0');
++    nvlog("gfx-opt: ahead submits %s the class lock (NVMTL_GSUB_DEFER=%s)", v ? "OUTSIDE" : "under", e ? e : "unset"); } return v; }
+ - (BOOL)nvmtlSubmitAhead {
+     if (_executionDone || _cbError || !_committed) return NO;
+     if (_nextSubmit < _nextPart) _nextSubmit = _nextPart;
+@@ -380,6 +404,18 @@
+         for (NVMTLBuffer *buffer in nvmtl_submission_copies(part->resources, NO)) nvmtl_buffer_sync_in(buffer);
+         [self nvmtlMarkScheduled];
+         if (!_legacyKernelStart) _legacyKernelStart = clock_gettime_nsec_np(CLOCK_UPTIME_RAW) / 1e9;
++        if (gDeferAhead) {
++            NVMTLDeferredAhead *d = [NVMTLDeferredAhead new]; d->cb = self; d->part = part; d->f = f;
++            [gDeferAhead addObject:d];
++            _nextSubmit++;
++            part->inflight = f;
++            nvmtl_evfold_promise_part(part);
++            const unsigned long long n = atomic_fetch_add(&gsub_inflight, 1) + 1;
++            if (n > atomic_load(&gsub_peak)) atomic_store(&gsub_peak, n);
++            atomic_fetch_add(&gsub_ahead, 1);
++            nvmtl_gsub_census();
++            continue;
++        }
+         const int r = nvmtl_vk_submit_begin(&part->commands, f);
+         _nextSubmit++;
+         if (r) {
+@@ -404,6 +440,28 @@
+         if (atomic_load(&gEvFold) == before) break;
+     }
+ }
++// Run one ahead pass; the caller must NOT hold the class lock when deferral is on (execution worker only).
++static void nvmtl_gsub_feed(void) {
++    if (!nvmtl_gsub_defer_on()) { @synchronized ([NVMTLCommandBuffer class]) { nvmtl_gsub_ahead_pass(); } return; }
++    NSMutableArray *todo;
++    @synchronized ([NVMTLCommandBuffer class]) {
++        gDeferAhead = [NSMutableArray new];
++        nvmtl_gsub_ahead_pass();
++        todo = gDeferAhead; gDeferAhead = nil;
++    }
++    NSMutableSet *failed = nil;
++    for (NVMTLDeferredAhead *d in todo) {
++        int r = (failed && [failed containsObject:d->cb]) ? -1 : nvmtl_vk_submit_begin(&d->part->commands, d->f);
++        if (!r) continue;
++        if (!failed) failed = [NSMutableSet new];
++        [failed addObject:d->cb];
++        @synchronized ([NVMTLCommandBuffer class]) {
++            if (d->part->inflight == d->f) { d->part->inflight = NULL; atomic_fetch_sub(&gsub_inflight, 1); }
++            d->part->aheadFailed = r;
++        }
++        nvmtl_vk_inflight_free(d->f);
++    }
++}
+ static void nvmtl_gsub_ahead_pass1(void) {
+     NSMutableSet *queues = [NSMutableSet new];
+     for (NVMTLCommandBuffer *cb in nvmtl_pending_buffers) {
+@@ -431,9 +489,46 @@
+     return (unsigned)us;
+ }
+ static _Atomic unsigned long long gFedPasses;
++// MeowXE3 gfx-opt 0003: instead of 1 ms vkWaitForFences slices (each slice = syncobj-wait ioctl + device-status ioctl +
++// libdrm fstat, ~1000/s per busy worker), one helper thread blocks on the fence for the whole budget and the worker sleeps on
++// a semaphore that the helper (GPU done) or nvmtl_pump_buffers (new commit / event signal) posts. The worker still runs the
++// ahead pass itself, so submission order and threading are unchanged. Default OFF (measured: +0.3 ms p50 commit CPU on the committing thread from waking the worker per commit); NVMTL_GSUB_WAKE=1 enables it.
++static dispatch_semaphore_t gFeedWake;
++static _Atomic int gFeedWaiting;
++static int nvmtl_gsub_wake_on(void) { static int v = -1; if (v < 0) { const char *e = getenv("NVMTL_GSUB_WAKE"); v = e && e[0] == '1';
++    if (v) gFeedWake = dispatch_semaphore_create(0);
++    nvlog("gfx-opt: worker GPU wait %s (NVMTL_GSUB_WAKE=%s)", v ? "blocking + wake-up" : "sliced polling", e ? e : "unset"); } return v; }
++static void nvmtl_gsub_wake_worker(void) { if (gFeedWake && atomic_load(&gFeedWaiting)) dispatch_semaphore_signal(gFeedWake); }
+ static void nvmtl_gsub_wait_feeding(NVMTLSubmissionPart *part) {
+     const unsigned us = nvmtl_submit_poll_us();
+     if (!us || !part->inflight || !nvmtl_gsub_ahead_on()) return;
++    if (nvmtl_gsub_wake_on() && nvmtl_async_commit_on()) {
++        const uint64_t budget = (uint64_t)nvmtl_vk_gpu_wait_budget_ms() * 1000000ull;
++        nvmtl_inflight *const inf = part->inflight;
++        _Atomic int *fin = calloc(1, sizeof *fin);
++        dispatch_semaphore_t done = dispatch_semaphore_create(0);
++        static dispatch_queue_t waiters; static dispatch_once_t once;
++        dispatch_once(&once, ^{ waiters = dispatch_queue_create("nvmtl.gpu-wait", DISPATCH_QUEUE_CONCURRENT); });
++        atomic_store(&gFeedWaiting, 1);
++        dispatch_async(waiters, ^{ (void)nvmtl_vk_inflight_poll(inf, budget); atomic_store(fin, 1);
++                                   dispatch_semaphore_signal(gFeedWake); dispatch_semaphore_signal(done); });
++        uint64_t seen = __atomic_load_n(&nvmtl_pump_generation, __ATOMIC_ACQUIRE);
++        for (;;) {
++            dispatch_semaphore_wait(gFeedWake, DISPATCH_TIME_FOREVER);
++            if (atomic_load(fin)) break;
++            const uint64_t g = __atomic_load_n(&nvmtl_pump_generation, __ATOMIC_ACQUIRE);
++            if (g == seen) continue;
++            seen = g;
++            nvmtl_gsub_feed();
++            const unsigned long long k = atomic_fetch_add(&gFedPasses, 1) + 1;
++            if (!(k & (k - 1))) nvlog("commit: ui-perf %llu ahead passes run while the worker waited on the GPU (wake-up, peak %llu parts in flight)",
++                                      k, (unsigned long long)atomic_load(&gsub_peak));
++        }
++        atomic_store(&gFeedWaiting, 0);
++        dispatch_semaphore_wait(done, DISPATCH_TIME_FOREVER);
++        free(fin);
++        return;
++    }
+     const uint64_t t0 = clock_gettime_nsec_np(CLOCK_MONOTONIC_RAW);
+     const uint64_t budget = (uint64_t)nvmtl_vk_gpu_wait_budget_ms() * 1000000ull;
+     uint64_t seen = __atomic_load_n(&nvmtl_pump_generation, __ATOMIC_ACQUIRE);
+@@ -443,7 +538,7 @@
+         const uint64_t g = __atomic_load_n(&nvmtl_pump_generation, __ATOMIC_ACQUIRE);
+         if (g == seen) continue;
+         seen = g;
+-        @synchronized ([NVMTLCommandBuffer class]) { nvmtl_gsub_ahead_pass(); }
++        if (nvmtl_async_commit_on()) nvmtl_gsub_feed(); else { @synchronized ([NVMTLCommandBuffer class]) { nvmtl_gsub_ahead_pass(); } }
+         const unsigned long long k = atomic_fetch_add(&gFedPasses, 1) + 1;
+         if (!(k & (k - 1))) nvlog("commit: ui-perf %llu ahead passes run while the worker waited on the GPU (peak %llu parts in flight)",
+                                   k, (unsigned long long)atomic_load(&gsub_peak));
+@@ -594,14 +689,14 @@
+     @synchronized ([NVMTLCommandBuffer class]) {
+         if (!nvmtl_pending_buffers.count) return;
+         __atomic_add_fetch(&nvmtl_pump_generation, 1, __ATOMIC_RELEASE);
+-        if (nvmtl_pumping) return;
++        if (nvmtl_pumping) { nvmtl_gsub_wake_worker(); return; }
+         nvmtl_pumping = YES;
+         dispatch_async(worker, ^{
+             for (;;) { @autoreleasepool {
+                 nvmtl_vk_clock_refresh();
+                 NSArray *batch; uint64_t generation;
++                if (nvmtl_gsub_ahead_on()) nvmtl_gsub_feed();
+                 @synchronized ([NVMTLCommandBuffer class]) {
+-                    if (nvmtl_gsub_ahead_on()) nvmtl_gsub_ahead_pass();
+                     batch = [nvmtl_pending_buffers copy]; generation = nvmtl_pump_generation;
+                 }
+                 BOOL progress = NO;
