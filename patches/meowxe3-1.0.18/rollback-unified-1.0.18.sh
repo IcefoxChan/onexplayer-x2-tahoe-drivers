@@ -13,5 +13,5 @@ tar --no-xattrs -xzf "$BK/live.tgz" -C / 2>/dev/null || tar xzf "$BK/live.tgz" -
 for k in MeowXE3 MeowXE3Accel; do codesign --verify --strict "$LE/$k.kext" && echo "$k $(/usr/libexec/PlistBuddy -c 'Print :CFBundleVersion' $LE/$k.kext/Contents/Info.plist)"; done
 BT="/Library/Application Support/IntelPCIeBT/kext/IntelPCIeBluetoothTransport.kext"
 ARGS=( -p $LE/MeowXE3.kext -p $LE/MeowXE3Accel.kext -p $LE/MeowXE3AGDC.kext ); [ -d "$BT" ] && ARGS+=( -p "$BT" )
-kmutil load "${ARGS[@]}"; echo "kmutil load rc=$? - wait until kmutil inspect -A /Library/KernelCollections/AuxiliaryKernelExtensions.kc shows the restored UUIDs, then reboot"
+kmutil load -z "${ARGS[@]}"; echo "kmutil load rc=$? - wait until kmutil inspect -A /Library/KernelCollections/AuxiliaryKernelExtensions.kc shows the restored UUIDs, then reboot"
 

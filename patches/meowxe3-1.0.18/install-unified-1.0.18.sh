@@ -8,7 +8,7 @@
 #              nvmtl/zink/libnvk_zink.dylib (Zink P2)
 #   display  : cleaned 16:10 DisplayProductID-a23
 #   fc-prune : touch /Library/GPUBundles/nvmtl/fc-prune
-# AuxKC: kmutil load -p MeowXE3 -p MeowXE3Accel -p MeowXE3AGDC (-p IntelPCIeBluetoothTransport), then wait until
+# AuxKC: kmutil load -z (no approval check: needs Kext Signing + user consent disabled) -p MeowXE3 -p MeowXE3Accel -p MeowXE3AGDC (-p IntelPCIeBluetoothTransport), then wait until
 #        kmutil inspect shows the new UUIDs (kmutil install/create --update-all need a KDK on 25G342).
 # --wait SEC: how long to wait for the AuxKC (default 180). A new ad-hoc kext build must be approved by a person in
 #   System Settings > Privacy & Security ("Allow") before kernelmanagerd rebuilds the AuxKC; use e.g. --wait 1200 for that.
@@ -64,7 +64,7 @@ aux_inspect() { kmutil inspect -B /System/Library/KernelCollections/BootKernelEx
 aux_load() { # log
   local args=( -p "$LE/MeowXE3.kext" -p "$LE/MeowXE3Accel.kext" -p "$LE/MeowXE3AGDC.kext" )
   [ -d "$BT" ] && args+=( -p "$BT" )
-  kmutil load "${args[@]}" > "$1" 2>&1; local rc=$?; echo "kmutil load rc=$rc"; cat "$1"; return 0; }
+  kmutil load -z "${args[@]}" > "$1" 2>&1; local rc=$?; echo "kmutil load rc=$rc"; cat "$1"; return 0; }
 aux_wait() { # want-gpu-uuid want-accel-uuid : AuxKC must hold exactly these + AGDC + HighPoint + BT
   local i INS G A
   for i in $(seq 1 $((WAIT/2))); do
