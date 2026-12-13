@@ -1,0 +1,34 @@
+只在 ~/sbfix/build/plugin-unified/plugin 中存在：nvmtl_anon_shm.h
+diff -u ./NVMTLDevice.m ~/sbfix/build/plugin-unified/plugin/NVMTLDevice.m
+--- ./NVMTLDevice.m	2026-12-13 04:50:26.000000000 +0800
++++ ~/sbfix/build/plugin-unified/plugin/NVMTLDevice.m	2026-12-13 14:50:40.712142649 +0800
+@@ -2132,3 +2132,6 @@
+ #import "NVMTLVendorCompiler.m"
+ #include "nvmtl_vk.c"
+ #import "NVMTLSass.m"
++
++// MeowXE3: Intel hardware video decode for VideoToolbox (see the file)
++#include "nvmtl_intel_hwdec.inc.m"
+只在 ~/sbfix/build/plugin-unified/plugin 中存在：nvmtl_intel_hwdec.inc.m
+diff -u ./nvmtl_vk.c ~/sbfix/build/plugin-unified/plugin/nvmtl_vk.c
+--- ./nvmtl_vk.c	2026-12-13 04:50:26.000000000 +0800
++++ ~/sbfix/build/plugin-unified/plugin/nvmtl_vk.c	2026-12-13 14:50:40.724371601 +0800
+@@ -247,6 +247,8 @@
+ // up and the app has no Metal device (measured 10-12: Chrome on an RTX 5060 had no WebGL with its GPU sandbox on, and
+ // WebGL on the GPU with it off). The kernel's host_info answers the same number through a Mach call sandboxes allow.
+ #include "nvmtl_fd_token.h"
++#include "nvmtl_anon_shm.h"
++
+ static long nvmtl_sysconf(int name)
+ {
+     long v = sysconf(name);
+@@ -705,6 +707,9 @@
+             nvlog("vk: driver opened directly: %s (image %s)", NVMTL_ICD_LIB, nvmtl_image_ident((const void *)pvkGetInstanceProcAddr, vid, sizeof vid));
+             { int rb = nvmtl_rebind_import((const void *)pvkGetInstanceProcAddr, "_sysconf", (void *)nvmtl_sysconf);
+               if (rb <= 0) nvlog("vk: memory-size fallback missing: _sysconf not rebound in %s (%d) -- sandboxed apps may have no device", NVMTL_ICD_LIB, rb); }
++            { const char *no = getenv("NVMTL_NO_ANON_SHM");
++              if (!(no && *no && *no != '0')) { int rb = nvmtl_rebind_import((const void *)pvkGetInstanceProcAddr, "_mkostemp", (void *)nvmtl_anon_mkostemp);
++              if (rb <= 0) nvlog("vk: anon-file fallback missing: _mkostemp not rebound in %s (%d) -- sandboxed GPU processes (Chrome/Electron) may get no device", NVMTL_ICD_LIB, rb); } }
+             if (nvmtl_vk_vendor() == 0x10de) { int rb = nvmtl_rebind_import((const void *)pvkGetInstanceProcAddr, "_open", (void *)nvmtl_icd_open);
+               if (rb <= 0) nvlog("vk: owned handle fallback missing: _open not rebound in %s (%d)", NVMTL_ICD_LIB, rb); }
+             pnvk_stage_import = (void (*)(const nvmtl_vram_rec *))dlsym(g_lib, "nvmtl_nvk_stage_import");

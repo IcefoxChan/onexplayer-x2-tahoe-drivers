@@ -1,3 +1,4 @@
+> **Wi-Fi status (2026-12-13):** the BE201 (8086:E440) runs on the device with the CI-built AirportItlwm 2.4.0 E440 kext: 802.11ax 5 GHz ch 153/80 MHz, -57 dBm, Tx 324 Mbps. Wi-Fi 7 features untested.
 > **Status update (2026-12-13):** This report is the original Track 5 plan. The PCIe Bluetooth (Boss B, 8086:E476) part has since been implemented and verified on the device: State On, address 9C:97:1B:9B:82:63, BLE scan working, and installed boot-persistently via LaunchDaemon (see build-kits/bt-pcie-e476/ROUTE-C-README.md, sections 5-6). The estimates, risks and the staged roadmap below are kept as the historical plan; the Wi-Fi BE201 part is unchanged by this update.
 
 # Track 5 Executive Report — Hardcore Wireless & PCIe Bluetooth Engineering Plan

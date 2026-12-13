@@ -1,0 +1,52 @@
+diff --git a/gpu-port/xkpi/fork_xe.py b/gpu-port/xkpi/fork_xe.py
+index 2093eed..636e1a5 100644
+--- a/gpu-port/xkpi/fork_xe.py
++++ b/gpu-port/xkpi/fork_xe.py
+@@ -308,7 +308,7 @@ edit("xe_ttm_stolen_mgr.c", [(
+ ])
+ edit("display/xe_plane_initial.c", [
+     ("static struct xe_bo *\ninitial_plane_bo(struct xe_device *xe,\n\t\t struct intel_initial_plane_config *plane_config)\n{\n",
+-     '/*\n * MeowXE3 0121: 0115 gives the boot framebuffer\'s stolen range away, and the NMXGPU scan-out buffers start black, so the\n * firmware\'s logo was lost. Copy its pixels out before the drop (nmx_gop_stash keeps them, nmx_fb_open puts them into\n * scan-out slot 0 and frees the copy). Anything unusual (tiled, rotated, no CPU view, too big, no memory) keeps nothing.\n */\nextern void __iomem *nmx_xe_stolen_cpu_map(struct xe_device *xe, u64 offset, u64 len);    /* xe_ttm_stolen_mgr.c */\nextern void nmx_gop_stash(const void *src, u64 off, u32 size, u32 width, u32 height, u32 pitch, u32 fourcc);    /* nmx_fb_bridge.c */\n\nstatic void nmx_xe_gop_stash(struct xe_device *xe, struct intel_initial_plane_config *plane_config)\n{\n\tstruct xe_tile *tile0 = xe_device_get_root_tile(xe);\n\tstruct drm_framebuffer *fb;\n\tvoid __iomem *src;\n\tu64 len, pte = 0;\n\n\tif (!plane_config->fb || !plane_config->fb->base.format)\n\t\treturn;\n\tfb = &plane_config->fb->base;\n\tif (fb->modifier != DRM_FORMAT_MOD_LINEAR || plane_config->rotation != DRM_MODE_ROTATE_0) {\n\t\tdrm_info(&xe->drm, "NullMoth: GOP logo not kept (modifier 0x%llx, rotation 0x%x)\\n",\n\t\t\t\t (u64)fb->modifier, plane_config->rotation);\n\t\treturn;\n\t}\n\tlen = (u64)fb->pitches[0] * fb->height;\n\tif (!len || len > plane_config->size) {\n\t\tdrm_info(&xe->drm, "NullMoth: GOP logo not kept (%llu bytes of pixels, plane size %u)\\n", len, plane_config->size);\n\t\treturn;\n\t}\n\tsrc = nmx_xe_stolen_cpu_map(xe, plane_config->base, len);\n\tif (!src) {\n\t\tdrm_info(&xe->drm, "NullMoth: GOP logo not kept (no CPU view of stolen 0x%x + %llu)\\n", plane_config->base, len);\n\t\treturn;\n\t}\n\tif (tile0->mem.ggtt && tile0->mem.ggtt->gsm)\n\t\tpte = ioread64(tile0->mem.ggtt->gsm + plane_config->base / XE_PAGE_SIZE);\n\tdrm_info(&xe->drm, "NullMoth: GOP FB at stolen 0x%x, GGTT pte 0x%llx\\n", plane_config->base, pte);\n\tnmx_gop_stash((const void __force *)src, plane_config->base, (u32)len, fb->width, fb->height, fb->pitches[0],\n\t\t\t\t  fb->format->format);\n}\n\n' + "static struct xe_bo *\ninitial_plane_bo(struct xe_device *xe,\n\t\t struct intel_initial_plane_config *plane_config)\n{\n", 1),
++     '/*\n * MeowXE3 0121: 0115 gives the boot framebuffer\'s stolen range away, and the NMXGPU scan-out buffers start black, so the\n * firmware\'s logo was lost. Copy its pixels out before the drop (nmx_gop_stash keeps them, nmx_fb_open puts them into\n * scan-out slot 0 and frees the copy). Anything unusual (tiled, rotated, no CPU view, too big, no memory) keeps nothing.\n */\nextern void __iomem *nmx_xe_stolen_cpu_map(struct xe_device *xe, u64 offset, u64 len);    /* xe_ttm_stolen_mgr.c */\nextern void nmx_gop_stash(const void *src, u64 off, u32 size, u32 width, u32 height, u32 pitch, u32 fourcc);    /* nmx_fb_bridge.c */\n\n/*\n * MeowXE3 0121b: plane_config->base is the plane\'s GGTT address (PLANE_SURF), not an offset into stolen memory. The\n * Panther Lake GOP maps its framebuffer at GGTT 0xff000000, above xe\'s own GGTT (GUC_GGTT_TOP 0xfee00000), so xe has\n * not rewritten those PTEs here. On graphics 12.70 and later a GGTT PTE holds the page as an offset from GSMBASE and\n * stolen memory (DSM) starts at GSMBASE + 8 MiB (xe_ttm_stolen_mgr.c detect_bar2_integrated; i915 does the same in\n * initial_plane_phys_smem): stolen offset = PTE address - 8 MiB. The whole run must be present and contiguous and lie\n * inside the stolen manager; anything else is NMX_NO_STOLEN (the logo is not kept, as before).\n */\n#define NMX_NO_STOLEN (~0ull)\n#define NMX_GGTT_PTE_ADDR GENMASK_ULL(45, 12)\n\nstatic u64 nmx_xe_gop_stolen_offset(struct xe_device *xe, struct xe_tile *tile0, u32 ggtt, u64 len, u64 *ptep)\n{\n\tstruct ttm_resource_manager *stolen = ttm_manager_type(&xe->ttm, XE_PL_STOLEN);\n\tu64 __iomem *gte;\n\tu64 pte, addr, off, i, n;\n\n\t*ptep = 0;\n\tif (!stolen || !tile0->mem.ggtt || !tile0->mem.ggtt->gsm || !len || (ggtt & (XE_PAGE_SIZE - 1)) ||\n\t    (u64)ggtt + len > (1ull << 32))\t/* GSM (8 MiB of PTEs) describes 4 GiB of GGTT */\n\t\treturn NMX_NO_STOLEN;\n\tgte = tile0->mem.ggtt->gsm + ggtt / XE_PAGE_SIZE;\n\tpte = ioread64(gte);\n\t*ptep = pte;\n\taddr = pte & NMX_GGTT_PTE_ADDR;\n\tif (!(pte & XE_PAGE_PRESENT) || GRAPHICS_VERx100(xe) < 1270 || addr < SZ_8M)\n\t\treturn NMX_NO_STOLEN;\n\toff = addr - SZ_8M;\n\tif (off > stolen->size || len > stolen->size - off) {\n\t\tdrm_info(&xe->drm, "NullMoth: GOP FB stolen 0x%llx + %llu outside stolen memory (%llu bytes)\\n",\n\t\t\t off, len, (u64)stolen->size);\n\t\treturn NMX_NO_STOLEN;\n\t}\n\tn = (len + XE_PAGE_SIZE - 1) / XE_PAGE_SIZE;\n\tfor (i = 1; i < n; i++) {\n\t\tu64 p = ioread64(gte + i);\n\n\t\tif ((p & (NMX_GGTT_PTE_ADDR | XE_PAGE_PRESENT)) != ((addr + i * XE_PAGE_SIZE) | XE_PAGE_PRESENT)) {\n\t\t\tdrm_info(&xe->drm, "NullMoth: GOP FB not contiguous in stolen memory (page %llu pte 0x%llx)\\n", i, p);\n\t\t\treturn NMX_NO_STOLEN;\n\t\t}\n\t}\n\treturn off;\n}\n\nstatic void nmx_xe_gop_stash(struct xe_device *xe, struct intel_initial_plane_config *plane_config)\n{\n\tstruct xe_tile *tile0 = xe_device_get_root_tile(xe);\n\tstruct drm_framebuffer *fb;\n\tvoid __iomem *src;\n\tu64 len, off, pte = 0;\n\n\tif (!plane_config->fb || !plane_config->fb->base.format)\n\t\treturn;\n\tfb = &plane_config->fb->base;\n\tif (fb->modifier != DRM_FORMAT_MOD_LINEAR || plane_config->rotation != DRM_MODE_ROTATE_0) {\n\t\tdrm_info(&xe->drm, "NullMoth: GOP logo not kept (modifier 0x%llx, rotation 0x%x)\\n",\n\t\t\t\t (u64)fb->modifier, plane_config->rotation);\n\t\treturn;\n\t}\n\tlen = (u64)fb->pitches[0] * fb->height;\n\tif (!len || len > plane_config->size) {\n\t\tdrm_info(&xe->drm, "NullMoth: GOP logo not kept (%llu bytes of pixels, plane size %u)\\n", len, plane_config->size);\n\t\treturn;\n\t}\n\t/* 0121b: plane_config->base is a GGTT address; the stolen offset comes from the GOP\'s own PTEs */\n\tsrc = NULL;\n\toff = nmx_xe_gop_stolen_offset(xe, tile0, plane_config->base, len, &pte);\n\tif (off != NMX_NO_STOLEN)\n\t\tsrc = nmx_xe_stolen_cpu_map(xe, off, len);\n\tif (!src) {\n\t\tdrm_info(&xe->drm, "NullMoth: GOP logo not kept (no CPU view of GGTT 0x%x + %llu, pte 0x%llx)\\n",\n\t\t\t plane_config->base, len, pte);\n\t\treturn;\n\t}\n\tdrm_info(&xe->drm, "NullMoth: GOP FB at GGTT 0x%x = stolen 0x%llx (pte 0x%llx)\\n", plane_config->base, off, pte);\n\tnmx_gop_stash((const void __force *)src, off, (u32)len, fb->width, fb->height, fb->pitches[0],\n\t\t\t\t  fb->format->format);\n}\n\n' + "static struct xe_bo *\ninitial_plane_bo(struct xe_device *xe,\n\t\t struct intel_initial_plane_config *plane_config)\n{\n", 1),
+     ("\t\t\t\t plane_config->size >> 10, (u64)stolen->size >> 10);\n\t\t\treturn NULL;\n",
+      "\t\t\t\t plane_config->size >> 10, (u64)stolen->size >> 10);\n\t\t\tnmx_xe_gop_stash(xe, plane_config);\t/* 0121 */\n\t\t\treturn NULL;\n", 1),
+ ])
+diff --git a/gpu-port/xkpi/xnu/nmx_fb.cpp b/gpu-port/xkpi/xnu/nmx_fb.cpp
+index b5d0207..85306a5 100644
+--- a/gpu-port/xkpi/xnu/nmx_fb.cpp
++++ b/gpu-port/xkpi/xnu/nmx_fb.cpp
+@@ -886,7 +886,10 @@ public:
+             info->nominalHeight = h;
+             info->refreshRate = fRefresh16;
+             info->maxDepthIndex = 0;
+-            info->flags |= kDisplayModeAcceleratorBackedFlag;
++            /* 0124: CoreDisplay keeps the IODisplayModeInformation of this reply as the mode's DM in IOFBConfig and
++               never asks getInformationForDisplayMode for programmed modes; without ValidForHiRes here the HiDPI
++               backings (2880x1800, 3360x2100, 3840x2400) were dropped from CGDisplayCopyAllDisplayModes */
++            info->flags |= kDisplayModeAcceleratorBackedFlag | scaledModeFlags(w, h);
+         }
+         return kIOReturnSuccess;
+     }
+@@ -912,11 +915,20 @@ public:
+     /* HiDPI (0119): what the mode list shows macOS. Without kDisplayModeValidForHiResFlag (and NotPreset) on a scaled
+        mode whose desktop is not the native raster, CoreDisplay installs the scale-resolutions timing but keeps it out of
+        the public list, so no "looks like" HiDPI size appears (the same fix nullmoth's NVRMFB needed, its issue #354) */
++    /* 0124: a programmed size other than the native raster is NotPreset; one at least 4/5 of the native raster on both
++       axes (2048x1280 .. 3840x2400 on the 2560x1600 panel) is ValidForHiRes, so CoreDisplay offers it as the 2x
++       backing of a "looks like" size (1024x640 .. 1920x1200 HiDPI). Smaller sizes stay plain 1x modes. */
++    IOOptionBits scaledModeFlags(uint32_t w, uint32_t h) const {
++        IOOptionBits f = 0;
++        if (w != fLogWidth || h != fLogHeight) f |= kDisplayModeNotPresetFlag;
++        if ((uint64_t)w * 5 >= (uint64_t)fLogWidth * 4 && (uint64_t)h * 5 >= (uint64_t)fLogHeight * 4)
++            f |= kDisplayModeValidForHiResFlag;
++        return f;
++    }
+     IOOptionBits modeFlags(IODisplayModeID mode, uint32_t w, uint32_t h) const {
+         IOOptionBits f = kDisplayModeValidFlag | kDisplayModeSafeFlag | kDisplayModeAcceleratorBackedFlag;
+         if (mode == 1) return f | kDisplayModeDefaultFlag;
+-        if (w != fLogWidth || h != fLogHeight) f |= kDisplayModeNotPresetFlag | kDisplayModeValidForHiResFlag;
+-        return f;
++        return f | scaledModeFlags(w, h);
+     }
+     IOReturn getInformationForDisplayMode(IODisplayModeID mode, IODisplayModeInformation *info) override {
+         uint32_t w = 0, h = 0;

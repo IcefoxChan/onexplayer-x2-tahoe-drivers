@@ -1,0 +1,77 @@
+--- a/plugin/nvmtl_vk.c	2026-12-13 14:50:40.724371601 +0800
++++ b/plugin/nvmtl_vk.c	2026-12-13 15:31:43.121999516 +0800
+@@ -1973,7 +1973,14 @@
+ #define NVMTL_DISPATCH_PC_BYTES 48
+ _Static_assert(NVMTL_STEX_BINDING_NUMBER == 480 && NVMTL_NSTEX == 128, "nvmtl_spirv_stex_hi() scans for this band by value");
+ 
++/* JOJ-41: descriptor pool sizing. NVMTL_MAX_SETS stays the legacy 4096 (first pool in older builds). The first pool is now
++   NVMTL_POOL_INITIAL_SETS (env NVMTL_DESC_POOL_SETS, 1024..32768) and every pool opened after it is NVMTL_POOL_GROW_SETS
++   (env NVMTL_DESC_POOL_GROW_SETS, 1024..32768), so one 2048-draw frame (4096+ sets) no longer opens a 4096-set pool,
++   fails vkAllocateDescriptorSets with VK_ERROR_OUT_OF_POOL_MEMORY and then another 4096-set pool one after the other on the
++   commit path (NotificationCenter pid 565: "panel #258 published 697 ms after its commit"). */
+ #define NVMTL_MAX_SETS 4096
++#define NVMTL_POOL_INITIAL_SETS 8192u
++#define NVMTL_POOL_GROW_SETS    16384u
+ int nvmtl_vk_dual_src(void) { return g_dual; }
+ int nvmtl_spirv_has_index1(const void *p, size_t n)
+ {
+@@ -2065,6 +2072,14 @@
+ #define NVMTL_MAX_POOLS 64
+ static VkDescriptorPool      g_descPools[NVMTL_MAX_POOLS];
+ static unsigned              g_ndescPools;
++static unsigned              g_poolSets[NVMTL_MAX_POOLS];   /* maxSets of each open pool */
++static unsigned long         g_poolSetsTotal;               /* sum of g_poolSets[] */
++static unsigned nvmtl_pool_sets_env(const char *name, unsigned dflt)
++{
++    const char *e = getenv(name);
++    if (e && *e) { unsigned long v = strtoul(e, NULL, 10); if (v >= 1024 && v <= 32768) return (unsigned)v; }
++    return dflt;
++}
+ static pthread_mutex_t       g_desc_lock = PTHREAD_MUTEX_INITIALIZER;
+ static unsigned              g_peak_sets, g_peak_fbs;
+ static nvk_buffer            g_dummyBuf;
+@@ -2244,27 +2259,34 @@
+ static int nvmtl_desc_pool_open(void)
+ {
+     if (g_ndescPools == NVMTL_MAX_POOLS) {
+-        nvlog("vk: descriptor pool CEILING: %u pools x %d sets all live in one frame — draws are being skipped", g_ndescPools, NVMTL_MAX_SETS);
++        nvlog("vk: descriptor pool CEILING: %u pools x up to %u sets (%lu sets) all live in one frame — draws are being skipped",
++              g_ndescPools, nvmtl_pool_sets_env("NVMTL_DESC_POOL_GROW_SETS", NVMTL_POOL_GROW_SETS), g_poolSetsTotal);
+         return -1;
+     }
++    const unsigned maxSets = g_ndescPools == 0 ? nvmtl_pool_sets_env("NVMTL_DESC_POOL_SETS", NVMTL_POOL_INITIAL_SETS)
++                                               : nvmtl_pool_sets_env("NVMTL_DESC_POOL_GROW_SETS", NVMTL_POOL_GROW_SETS);
+     VkDescriptorPoolSize sizes[5] = {
+-        { VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC, NVMTL_MAX_SETS },
+-        { VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, (NVMTL_NBUF + 1) * NVMTL_MAX_SETS },
+-        { VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE,  NVMTL_NTEX  * NVMTL_MAX_SETS },
+-        { VK_DESCRIPTOR_TYPE_SAMPLER,        NVMTL_NSAMP * NVMTL_MAX_SETS },
+-        { VK_DESCRIPTOR_TYPE_STORAGE_IMAGE,  NVMTL_NSTEX * NVMTL_MAX_SETS } };
++        { VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC, maxSets },
++        { VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, (NVMTL_NBUF + 1) * maxSets },
++        { VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE,  NVMTL_NTEX  * maxSets },
++        { VK_DESCRIPTOR_TYPE_SAMPLER,        NVMTL_NSAMP * maxSets },
++        { VK_DESCRIPTOR_TYPE_STORAGE_IMAGE,  NVMTL_NSTEX * maxSets } };
+     VkDescriptorPoolCreateInfo pci = { VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO, NULL,
+-        VK_DESCRIPTOR_POOL_CREATE_FREE_DESCRIPTOR_SET_BIT, NVMTL_MAX_SETS, 5, sizes };
++        VK_DESCRIPTOR_POOL_CREATE_FREE_DESCRIPTOR_SET_BIT, maxSets, 5, sizes };
+     static const VkDescriptorType mut4[4] = { VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, VK_DESCRIPTOR_TYPE_UNIFORM_TEXEL_BUFFER,
+                                               VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, VK_DESCRIPTOR_TYPE_STORAGE_TEXEL_BUFFER };
+     VkMutableDescriptorTypeListEXT plists[5] = { { 0, NULL }, { 0, NULL }, { 4, mut4 }, { 0, NULL }, { 4, mut4 } };
+     VkMutableDescriptorTypeCreateInfoEXT pmi = { VK_STRUCTURE_TYPE_MUTABLE_DESCRIPTOR_TYPE_CREATE_INFO_EXT, NULL, 5, plists };
+     if (g_mutable_layout) { sizes[2].type = VK_DESCRIPTOR_TYPE_MUTABLE_EXT; sizes[4].type = VK_DESCRIPTOR_TYPE_MUTABLE_EXT; pci.pNext = &pmi; }
++    const uint64_t t0 = clock_gettime_nsec_np(CLOCK_MONOTONIC_RAW);
+     VKCK(pvkCreateDescriptorPool(g_dev, &pci, NULL, &g_descPools[g_ndescPools]), "vkCreateDescriptorPool");
++    g_poolSets[g_ndescPools] = maxSets;
++    g_poolSetsTotal += maxSets;
+     g_ndescPools++;
+-    if (g_ndescPools > 1)
+-        nvlog("vk: descriptor pool %u opened — one frame needed more than %u sets (%u draws)",
+-              g_ndescPools, (g_ndescPools - 1) * NVMTL_MAX_SETS, (g_ndescPools - 1) * NVMTL_MAX_SETS / 2);
++    /* the creation time is what a frame waits for when it outgrows the pools: log it so the stall can be told apart from GPU waits */
++    nvlog("vk: descriptor pool %u opened: %u sets (%lu in all) in %.2f ms%s", g_ndescPools, maxSets, g_poolSetsTotal,
++          (clock_gettime_nsec_np(CLOCK_MONOTONIC_RAW) - t0) / 1e6,
++          g_ndescPools > 1 ? " — one frame needed more sets than the earlier pools hold" : "");
+     return 0;
+ }
+ 

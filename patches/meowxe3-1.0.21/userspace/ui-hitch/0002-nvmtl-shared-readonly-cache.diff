@@ -1,0 +1,92 @@
+--- a/plugin/NVMTLLibraryLoad.m	2026-12-13 14:50:40.680397734 +0800
++++ b/plugin/NVMTLLibraryLoad.m	2026-12-13 15:31:43.122740719 +0800
+@@ -178,6 +178,36 @@
+     }
+ }
+ 
++/* JOJ-41: shared, read-only, prewarmed cache. Every process keeps its own aircache/spvcache (WindowServer, each Settings
++   extension container, Chrome's GPU helper ...), so a process meets each shader variant cold: 50-470 ms per fc1 miss on X2.
++   On a miss in the process's own folder, look in <plugin root>/nvmtl/{aircache,spvcache} (the /Library/GPUBundles copy that
++   sandboxed GPU profiles already read; NVMTL_SHARED_CACHE=<dir> overrides, =0 turns it off). File names are content hashes plus
++   the translator tag, so a seeded file is valid in any process with the same build; a stale file is simply never hit.
++   Nothing is ever written there by this code. Reads ask the sandbox first without a report and latch off when denied. */
++static const char *nvmtl_shared_cache_root(void) {
++    static const char *root; static dispatch_once_t once;
++    dispatch_once(&once, ^{
++        const char *e = getenv("NVMTL_SHARED_CACHE");
++        if (e && e[0] == '0' && !e[1]) return;
++        root = (e && e[0] == '/') ? e : NVMTL_GPU_PATH("nvmtl");
++        if (nvmtl_sandbox_denies("file-read-data", root)) { nvlog("cache: sandbox denies reading %s - no shared read-only cache here", root); root = NULL; }
++    });
++    return root;
++}
++/* the data of cache file <primary> (its own folder first); on a miss the file of the same name in the shared folder */
++static NSData *nvmtl_cache_read(NSString *primary, const char *sub) {
++    NSData *d = [NSData dataWithContentsOfFile:primary];
++    if (d.length || !primary) return d;
++    const char *root = nvmtl_shared_cache_root();
++    if (!root) return d;
++    NSString *shared = [[[NSString stringWithUTF8String:root] stringByAppendingPathComponent:@(sub)]
++                        stringByAppendingPathComponent:primary.lastPathComponent];
++    if ([shared isEqualToString:primary]) return d;
++    NSData *sd = [NSData dataWithContentsOfFile:shared];
++    if (sd.length) { static _Atomic unsigned long n; unsigned long k = ++n; if (!(k & (k - 1))) nvlog("cache: shared read-only %s hit #%lu (%s)", sub, k, shared.lastPathComponent.UTF8String); }
++    return sd.length ? sd : d;
++}
++
+ static NSString *nvmtl_aircache_dir(void) {
+     static NSString *dir; static dispatch_once_t once;
+     dispatch_once(&once, ^{
+@@ -604,6 +634,7 @@
+ static NSString *nvmtl_air_to_text(NSData *air) {
+     NSString *cache = nvmtl_aircache_path(air);
+     NSString *hit = [NSString stringWithContentsOfFile:cache encoding:NSUTF8StringEncoding error:nil];
++    if (!hit.length) { NSData *sd = nvmtl_cache_read(cache, "aircache"); if (sd.length) hit = [[NSString alloc] initWithData:sd encoding:NSUTF8StringEncoding]; }
+     if (hit.length) { gAirHit++; return hit; }
+     gAirMiss++;
+     NSString *memoryIR = nvmtl_air_in_memory(air);
+@@ -825,7 +856,7 @@
+     if (air.length >= 20 && *(const uint32_t *)air.bytes == 0x07230203u) return air;
+         uint64_t t0 = clock_gettime_nsec_np(CLOCK_MONOTONIC_RAW);
+         NSString *spvp = nvmtl_spvcache_path(air, stage);
+-        NSData *spvData = getenv("NVMTL_SPVCACHE_OFF") ? nil : [NSData dataWithContentsOfFile:spvp];
++        NSData *spvData = getenv("NVMTL_SPVCACHE_OFF") ? nil : nvmtl_cache_read(spvp, "spvcache");
+         int hit = spvData.length >= 20 && *(const uint32_t *)spvData.bytes == 0x07230203u;
+         uint8_t *spv = NULL; size_t spvn = 0; char err[512] = { 0 };
+         if (hit) { gSpvHit++; nvmtl_cache_touch(spvp); }
+@@ -1233,7 +1264,7 @@
+     const BOOL fcCacheOn = path && !getenv("NVMTL_FCCACHE_OFF");   // no folder, no key: NSCache throws on a nil key
+     NSData *hit = fcCacheOn ? [nvmtl_memo() objectForKey:path] : nil;
+     if (hit) { gFcHit++; nvmtl_cache_touch(path); return hit; }   // keep the trimmer's age order
+-    if (fcCacheOn) hit = [NSData dataWithContentsOfFile:path];
++    if (fcCacheOn) hit = nvmtl_cache_read(path, "spvcache");
+     uint32_t magic = 0;
+     if (hit.length >= 20 && hit.length % 4 == 0) {
+         memcpy(&magic, hit.bytes, 4);
+@@ -1314,7 +1345,7 @@
+     if (useCache) {
+         NSData *mem = [nvmtl_memo() objectForKey:path];
+         if (mem) { ++gRfHit; nvmtl_cache_touch(path); return mem; }
+-        NSData *hit = [NSData dataWithContentsOfFile:path];
++        NSData *hit = nvmtl_cache_read(path, "spvcache");
+         id obj = hit.length ? [NSJSONSerialization JSONObjectWithData:hit options:0 error:NULL] : nil;
+         if ([obj isKindOfClass:[NSDictionary class]] && [(NSDictionary *)obj count]) {
+             unsigned long hn = ++gRfHit; nvmtl_cache_touch(path);
+@@ -1356,7 +1387,7 @@
+     free(ord);
+     NSString *path = nvmtl_spvcache_path(key, @"lk1");
+     const uint64_t t0 = clock_gettime_nsec_np(CLOCK_MONOTONIC_RAW);
+-    NSData *hit = (getenv("NVMTL_LINKCACHE_OFF") || getenv("NVMTL_FCCACHE_OFF")) ? nil : [NSData dataWithContentsOfFile:path];
++    NSData *hit = (getenv("NVMTL_LINKCACHE_OFF") || getenv("NVMTL_FCCACHE_OFF")) ? nil : nvmtl_cache_read(path, "spvcache");
+     uint32_t magic = 0;
+     if (hit.length >= 20 && hit.length % 4 == 0) {
+         memcpy(&magic, hit.bytes, 4);
+@@ -1775,7 +1806,7 @@
+     if(!path)return nvmtl_translate_variant_uncached(fn,states,tgLen,err);   // no writable cache folder in this process
+     NSData *mem=[nvmtl_memo() objectForKey:path];
+     if(mem){nvmtl_cache_touch(path);return mem;}
+-    NSData *hit=[NSData dataWithContentsOfFile:path];uint32_t magic=0;
++    NSData *hit=nvmtl_cache_read(path,"spvcache");uint32_t magic=0;
+     if(hit.length>=20 && hit.length%4==0){memcpy(&magic,hit.bytes,4);if(magic==0x07230203){[nvmtl_memo() setObject:hit forKey:path cost:hit.length];nvlog("variant cache: hit %s",fn->_fname.UTF8String);return hit;}}
+     NSData *result=nvmtl_translate_variant_uncached(fn,states,tgLen,err);
+     if(result){if(nvmtl_is_spirv(result))[nvmtl_memo() setObject:result forKey:path cost:result.length];BOOL stored=[result writeToFile:path atomically:YES];nvlog("variant cache: miss %s stored=%d",fn->_fname.UTF8String,stored);}

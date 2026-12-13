@@ -1,0 +1,95 @@
+diff --git a/gpu-port/xkpi/xnu/nmx_fb.cpp b/gpu-port/xkpi/xnu/nmx_fb.cpp
+index 85306a5..a80bffb 100644
+--- a/gpu-port/xkpi/xnu/nmx_fb.cpp
++++ b/gpu-port/xkpi/xnu/nmx_fb.cpp
+@@ -1024,22 +1024,45 @@ public:
+         nmx_trace("publish: cb setPowerState", (long)ordinal);
+         if (fFlags & kFbIOGraphicsPower)
+             return IOFramebuffer::setPowerState(ordinal, whatDevice);
+-        handleEvent(ordinal ? kIOFBNotifyDidPowerOn : kIOFBNotifyWillPowerOff);
++        pipePowerEvent(ordinal != 0);
+         return kIOPMAckImplied;
+     }
++    /*
++     * JOJ-43: the accelerator's display pipe (IOAccelDisplayPipe::display_change_handler) is disabled by
++     * kIOFBNotifyWillPowerOff and enabled again only by kIOFBNotifyDidPowerOn, so the two must strictly alternate,
++     * as IONDRVFramebuffer delivers them (WillPowerOff only when leaving the on state, DidPowerOn only when entering
++     * it). This head used to send DidPowerOn for every non-zero level (doze included) and WillPowerOff for every zero,
++     * and to power the outputs off before telling the pipe: a display sleep could leave the pipe disabled while
++     * WindowServer still submitted to it ("Fallback GPU Display Pipe transaction submission failed", "Invalid
++     * display", the display-not-ready watchdog and the endless login spinner). Events are delivered only on
++     * IOGraphics' power thread, so the state flips only when the event really went out.
++     */
++    bool fPipePowered = true;
++    void pipePowerEvent(bool on) {
++        if (on == fPipePowered) {
++            nmx_trace("publish: power event skipped (already)", (long)on);
++            return;
++        }
++        if (!on) {
++            handleEvent(kIOFBNotifyWillPowerOff);
++            fPipePowered = false;
++        } else {
++            fPipePowered = true;
++            handleEvent(kIOFBNotifyDidPowerOn);
++        }
++        nmx_trace("publish: power event (on)", (long)on);
++    }
+     IOReturn setAttribute(IOSelect attribute, uintptr_t value) override {
+         nmx_trace("publish: cb setAttribute", (long)attribute);
+         if (attribute == kIOWindowServerActiveAttribute) return kIOReturnSuccess;
+         if (attribute == kIOPowerAttribute) {
+-            /* display sleep turns the outputs off; wake lights them again with the same buffer */
+-            if (fDev) nmx_fb_power(fDev, value != 0);
+-            if (value) {
+-                IOReturn r = IOFramebuffer::setAttribute(attribute, value);
+-                handleEvent(kIOFBNotifyDidPowerOn);
+-                return r == kIOReturnUnsupported ? kIOReturnSuccess : r;
+-            }
+-            handleEvent(kIOFBNotifyWillPowerOff);
++            /* display sleep turns the outputs off; wake lights them again with the same buffer. The pipe hears of
++               power-off before the outputs go dark and of power-on after they are lit (JOJ-43). */
++            const bool on = value != 0;
++            if (!on) pipePowerEvent(false);
++            if (fDev) nmx_fb_power(fDev, on);
+             IOReturn r = IOFramebuffer::setAttribute(attribute, value);
++            if (on) pipePowerEvent(true);
+             return r == kIOReturnUnsupported ? kIOReturnSuccess : r;
+         }
+         return IOFramebuffer::setAttribute(attribute, value);
+@@ -1493,20 +1516,28 @@ public:
+     IOReturn setPowerState(unsigned long ordinal, IOService *whatDevice) override {
+         if (fFlags & kFbIOGraphicsPower)
+             return IOFramebuffer::setPowerState(ordinal, whatDevice);
+-        handleEvent(ordinal ? kIOFBNotifyDidPowerOn : kIOFBNotifyWillPowerOff);
++        pipePowerEvent(ordinal != 0);
+         return kIOPMAckImplied;
+     }
++    /* JOJ-43: WillPowerOff / DidPowerOn strictly alternating, as on the panel head (NMXGPUFB::pipePowerEvent) */
++    bool fPipePowered = true;
++    void pipePowerEvent(bool on) {
++        if (on == fPipePowered) return;
++        if (!on) {
++            handleEvent(kIOFBNotifyWillPowerOff);
++            fPipePowered = false;
++        } else {
++            fPipePowered = true;
++            handleEvent(kIOFBNotifyDidPowerOn);
++        }
++    }
+     IOReturn setAttribute(IOSelect attribute, uintptr_t value) override {
+         if (attribute == kIOWindowServerActiveAttribute) return kIOReturnSuccess;
+         if (attribute == kIOPowerAttribute) {
+             /* the outputs' power is the panel head's (nmx_fb_power drives every output): notify only */
+-            if (value) {
+-                IOReturn r = IOFramebuffer::setAttribute(attribute, value);
+-                handleEvent(kIOFBNotifyDidPowerOn);
+-                return r == kIOReturnUnsupported ? kIOReturnSuccess : r;
+-            }
+-            handleEvent(kIOFBNotifyWillPowerOff);
++            if (!value) pipePowerEvent(false);
+             IOReturn r = IOFramebuffer::setAttribute(attribute, value);
++            if (value) pipePowerEvent(true);
+             return r == kIOReturnUnsupported ? kIOReturnSuccess : r;
+         }
+         return IOFramebuffer::setAttribute(attribute, value);

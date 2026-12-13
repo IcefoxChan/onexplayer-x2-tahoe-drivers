@@ -1,5 +1,7 @@
 # Route B — Intel Wi-Fi 7 BE201 (`8086:E440` / `00E4`) Native MLD Driver Build Kit for macOS 26.7.3 Tahoe
 
+> **Bare-metal status (2026-12-13):** the CI-built AirportItlwm 2.4.0 E440 kext (UUID 20A07967-A1D9-3EC0-84C1-D749275E2C98, sha256 de06e9a4...cb829) runs on the ONEXPLAYER X2 from OpenCore and is its only network link: en0 associated, 802.11ax, 5 GHz ch 153 / 80 MHz, RSSI -57 dBm, Tx 324 Mbps, WPA2. Wi-Fi 7 (6 GHz, 320 MHz, MLO) and sleep/wake are not tested yet.
+
 > **Hardware**: ONEXPLAYER X2 — `PCI\VEN_8086&DEV_E440&SUBSYS_00E48086&REV_01` (`PCI 00:14.3` / `ACPI(_SB_.PC00.CNVW)`)  
 > **Architecture**: Intel Panther Lake SC (`0x48`, A0) CNVio3 MAC + Filmore Peak 2 (`0x112`, C0) BE201 320 MHz RF  
 > **Target OS**: macOS 26.7.3 Tahoe (`x86_64`, Darwin `25.7.x` -> `26.4-and-later` WCL ABI)  

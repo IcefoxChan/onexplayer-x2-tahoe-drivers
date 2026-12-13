@@ -1,0 +1,36 @@
+--- a/gpu-port/xkpi/xnu/nmx_fb.cpp	2026-12-13 17:58:05.946941838 +0800
++++ b/gpu-port/xkpi/xnu/nmx_fb.cpp	2026-12-13 17:58:05.980541332 +0800
+@@ -366,6 +366,13 @@
+        reported as IODisplayModeInformation.imageWidth/imageHeight; NVRAM meowxe3-no-retina=1 turns 0125 off */
+     uint16_t fImageMmW = 0, fImageMmH = 0;
+     bool fRetina = false;
++    /* 1.0.21 (JOJ-38): Retina-only programmed modes. With fRetina, a scale-resolutions timing whose source size is under
++       4/5 of the native raster (1280x800, 1440x900, 1680x1050, 1920x1200, 800x500 .. 1600x1000: plain 1x modes) is
++       refused, so CoreDisplay no longer publishes a 1x mode with the same "looks like" size as a 2x HiDPI mode and
++       files the HiDPI one under kCGDisplayShowDuplicateLowResolutionModes. Left: the native 2560x1600 and the 2x
++       backings 2048x1280 .. 3840x2400, which CoreGraphics lists as 1024x640 .. 1920x1200 HiDPI. NVRAM meowxe3-hidpi-1x=1
++       (or meowxe3-no-retina=1) restores every 1x programmed mode of 1.0.20. */
++    bool fRetinaOnly = false;
+     IOService *fAccel = nullptr;            /* 0x200: the accelerator that armed this head (retained) */
+     volatile UInt32 fOpenedOnce = 0;
+     bool fFlipFailLogged = false;
+@@ -479,6 +486,9 @@
+         /* HiDPI (0125): physical size and Retina flags of the native mode (see modeFlags / getInformationForDisplayMode) */
+         panelSizeFromEdid();
+         fRetina = nmx_xnu_nvram_int("meowxe3-no-retina") != 1 && fImageMmW && fImageMmH;
++        fRetinaOnly = fRetina && nmx_xnu_nvram_int("meowxe3-hidpi-1x") != 1;
++        FBLOG("HiDPI: %s", fRetinaOnly ? "Retina-only programmed modes (1x sizes under 4/5 native refused; NVRAM meowxe3-hidpi-1x=1 restores them)"
++                                       : "1x programmed modes kept");
+         if (fImageMmW && fImageMmH)
+             FBLOG("HiDPI: panel %ux%u mm (EDID, as presented), %u dpi at %ux%u: %s", fImageMmW, fImageMmH,
+                   (unsigned)((254u * fLogWidth) / (10u * fImageMmW)), fLogWidth, fLogHeight,
+@@ -870,6 +880,9 @@
+             !(fAliasAny || (t.horizontalScaled && t.verticalScaled))) return false;
+         if (sw < 640 || sh < 480 || sw > kNmxScaleMaxW || sh > kNmxScaleMaxH) return false;
+         if ((uint64_t)sw * sh > kNmxScaleMaxPixels) return false;
++        /* 1.0.21 (JOJ-38): no 1x duplicates of the HiDPI sizes (see fRetinaOnly) */
++        if (fRetinaOnly && !((uint64_t)sw * 5 >= (uint64_t)fLogWidth * 4 && (uint64_t)sh * 5 >= (uint64_t)fLogHeight * 4))
++            return false;
+         /* 0119: only sizes whose surface fits an aperture this framebuffer can give (the physical scanout, or the scaled-
+            mode aperture) are offered: a mode IOFramebuffer could not set would be listed and then revert */
+         {

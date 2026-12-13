@@ -1,0 +1,109 @@
+--- plugin/nvmtl_vk.c	2026-12-13 16:27:06.616466924 +0800
++++ plugin/nvmtl_vk.c	2026-12-13 16:00:02.539166218 +0800
+@@ -252,14 +252,64 @@
+ static long nvmtl_sysconf(int name)
+ {
+     long v = sysconf(name);
++    /* JOJ-40: a strict sandbox (WebKit GPU process) denies sysctl hw.pagesize, so libc's page size answers -1;
++       the kernel-exported vm_page_size needs no syscall */
++    if (v <= 0 && (name == _SC_PAGESIZE || name == _SC_PAGE_SIZE)) return (long)vm_page_size;
+     if (v > 0 || name != _SC_PHYS_PAGES) return v;
+     static mach_port_t host;
+     if (!host) host = mach_host_self();
+     host_basic_info_data_t hi; mach_msg_type_number_t n = HOST_BASIC_INFO_COUNT;
+     if (host_info(host, HOST_BASIC_INFO, (host_info_t)&hi, &n) != KERN_SUCCESS || !hi.max_mem) return v;
+-    long page = getpagesize();
++    long page = (long)vm_page_size;
+     return page > 0 ? (long)(hi.max_mem / (uint64_t)page) : v;
+ }
++static int nvmtl_rebind_import(const void *inside, const char *symbol, void *repl);
++
++/* JOJ-40 strict sandbox (WebKit GPU process, App Sandbox): its syscall filter has no SYS_pipe and no SYS_getegid.
++   libdrm's nmx_token_fd() takes pipe()'s read end as an owned token (and falls back to open(<its own dylib>) itself).
++   In a sandboxed process both ends are valid, closable read-only descriptors of the plugin image, and pipe() is never
++   called. Unsandboxed processes are unchanged. */
++static _Atomic int nvmtl_pipe_refused;
++static int nvmtl_token_open(void)
++{
++    Dl_info di;
++    if (dladdr((const void *)&nvmtl_token_open, &di) && di.dli_fname) { int fd = open(di.dli_fname, O_RDONLY | O_CLOEXEC); if (fd >= 0) return fd; }
++    return open("/dev/null", O_RDONLY | O_CLOEXEC);
++}
++static int nvmtl_pipe(int fds[2])
++{
++    /* A syscall the filter refuses does not just fail: the calling thread does not come back (measured on X2: the Metal
++       device queue stays owned and MTLCopyAllDevices waits forever). So a sandboxed process never asks for pipe() at all. */
++    if (nvmtl_sandboxed() && !atomic_exchange(&nvmtl_pipe_refused, 1))
++        nvlog("vk: sandboxed %s: libdrm tokens are read-only file descriptors (no pipe())", getprogname());
++    if (!atomic_load(&nvmtl_pipe_refused)) {
++        if (pipe(fds) == 0) return 0;
++        if (errno != EPERM && errno != EACCES && errno != ENOSYS) return -1;
++        if (!atomic_exchange(&nvmtl_pipe_refused, 1))
++            nvlog("vk: sandbox refused pipe() (errno %d) - libdrm tokens are read-only file descriptors in this process", errno);
++    }
++    int a = nvmtl_token_open(); if (a < 0) { errno = EPERM; return -1; }
++    int b = nvmtl_token_open(); if (b < 0) { close(a); errno = EPERM; return -1; }
++    fds[0] = a; fds[1] = b; return 0;
++}
++/* Mesa (disk_cache_enabled / __normal_user) compares getegid() with getgid(); macOS GPU processes are never setgid */
++static gid_t nvmtl_getegid(void) { return getgid(); }
++/* Mesa creates its runtime dir in /tmp when XDG_RUNTIME_DIR is unset; a strict sandbox only lets it write in the
++   process's own Darwin temp dir */
++static void nvmtl_sandbox_xdg(void)
++{
++    if (getenv("XDG_RUNTIME_DIR") || !nvmtl_sandboxed()) return;
++    char td[PATH_MAX]; const size_t n = confstr(_CS_DARWIN_USER_TEMP_DIR, td, sizeof td);
++    if (n == 0 || n > sizeof td) return;
++    size_t l = strlen(td); while (l > 1 && td[l - 1] == '/') td[--l] = 0;
++    if (access(td, W_OK) == 0) { setenv("XDG_RUNTIME_DIR", td, 0); nvlog("vk: sandboxed %s: XDG_RUNTIME_DIR = %s (Darwin temp dir)", getprogname(), td); }
++}
++static void nvmtl_rebind_report(const void *inside, const char *what, const char *sym, void *repl)
++{
++    if (!inside) { nvlog("vk: %s: image not loaded - %s not rebound", what, sym); return; }
++    int rb = nvmtl_rebind_import(inside, sym, repl);
++    nvlog("vk: %s: %s rebound %d", what, sym, rb);
++}
+ // Point one imported symbol of the image that holds `inside` at `repl` (its lazy and non-lazy pointers). Returns how
+ // many pointers were changed. The driver's own dylib only: nothing else in the process is touched.
+ static int nvmtl_rebind_import(const void *inside, const char *symbol, void *repl)
+@@ -304,11 +354,13 @@
+                 if (si == INDIRECT_SYMBOL_ABS || si == INDIRECT_SYMBOL_LOCAL || (si & INDIRECT_SYMBOL_ABS) || si >= st->nsyms) continue;
+                 if (syms[si].n_un.n_strx >= st->strsize) continue;
+                 if (strcmp(strs + syms[si].n_un.n_strx, symbol)) continue;
+-                vm_address_t page = (vm_address_t)&slots[e] & ~(vm_address_t)(getpagesize() - 1);
++                /* JOJ-40: vm_page_size, not getpagesize(): the latter is sysctl hw.pagesize, denied in strict sandboxes */
++                const vm_size_t pgsz = vm_page_size;
++                vm_address_t page = (vm_address_t)&slots[e] & ~(vm_address_t)(pgsz - 1);
+                 // __DATA_CONST is read-only after binding: open the one page, write, close it again
+-                if (vm_protect(mach_task_self(), page, getpagesize(), 0, VM_PROT_READ | VM_PROT_WRITE | VM_PROT_COPY) != KERN_SUCCESS) continue;
++                if (vm_protect(mach_task_self(), page, pgsz, 0, VM_PROT_READ | VM_PROT_WRITE | VM_PROT_COPY) != KERN_SUCCESS) continue;
+                 slots[e] = repl;
+-                if (!strcmp(sg->segname, "__DATA_CONST")) vm_protect(mach_task_self(), page, getpagesize(), 0, VM_PROT_READ);
++                if (!strcmp(sg->segname, "__DATA_CONST")) vm_protect(mach_task_self(), page, pgsz, 0, VM_PROT_READ);
+                 changed++;
+             }
+         }
+@@ -697,6 +749,7 @@
+             }
+         }
+     }
++    nvmtl_sandbox_xdg();
+     g_lib = dlopen(NVMTL_ICD_LIB, RTLD_NOW | RTLD_LOCAL);
+     if (g_lib) {
+         pvkGetInstanceProcAddr = (PFN_vkGetInstanceProcAddr)dlsym(g_lib, "vkGetInstanceProcAddr");
+@@ -710,6 +763,15 @@
+             { const char *no = getenv("NVMTL_NO_ANON_SHM");
+               if (!(no && *no && *no != '0')) { int rb = nvmtl_rebind_import((const void *)pvkGetInstanceProcAddr, "_mkostemp", (void *)nvmtl_anon_mkostemp);
+               if (rb <= 0) nvlog("vk: anon-file fallback missing: _mkostemp not rebound in %s (%d) -- sandboxed GPU processes (Chrome/Electron) may get no device", NVMTL_ICD_LIB, rb); } }
++            if (nvmtl_sandboxed()) {   /* JOJ-40: strict-sandbox rebinds, the ICD and its libdrm only */
++                nvmtl_rebind_report((const void *)pvkGetInstanceProcAddr, "icd", "_sysconf", (void *)nvmtl_sysconf);
++                nvmtl_rebind_report((const void *)pvkGetInstanceProcAddr, "icd", "_getegid", (void *)nvmtl_getegid);
++                void *drm = dlopen(NVMTL_GPU_PATH("nvmtl/libdrm.2.dylib"), RTLD_NOW | RTLD_NOLOAD);
++                const void *in_drm = drm ? dlsym(drm, "drmNmxOpen") : NULL;
++                if (!in_drm && drm) in_drm = dlsym(drm, "drmOpen");
++                nvmtl_rebind_report(in_drm, "libdrm", "_pipe", (void *)nvmtl_pipe);
++                if (drm) dlclose(drm);
++            }
+             if (nvmtl_vk_vendor() == 0x10de) { int rb = nvmtl_rebind_import((const void *)pvkGetInstanceProcAddr, "_open", (void *)nvmtl_icd_open);
+               if (rb <= 0) nvlog("vk: owned handle fallback missing: _open not rebound in %s (%d)", NVMTL_ICD_LIB, rb); }
+             pnvk_stage_import = (void (*)(const nvmtl_vram_rec *))dlsym(g_lib, "nvmtl_nvk_stage_import");

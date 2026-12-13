@@ -1,0 +1,134 @@
+From 7c94ad8a863068c0a170a2efee06f6ef8bdd4494
+Author: IcefoxChan <icefoxchan@users.noreply.github.com>
+Subject: [PATCH] 0125 HiDPI: panel size (imageWidth/imageHeight) and Native|ValidForHiRes on the native mode
+
+ONEXPLAYER X2 (HSX0A23, 1600x2560 rotated 270 -> 2560x1600), macOS 26.7.3: IOFBUIScale 0 and no HiDPI sizes.
+
+Root cause: every mode's DM in IOFBConfig had imageWidth = imageHeight = 0 and flags 0x400007 (native) /
+0x400003 (scale-resolutions modes), no kDisplayModeValidForHiResFlag anywhere.
+- IOFramebuffer::doSetup sets uiScale (IOFBUIScale) from the current mode's DM imageWidth: 0 -> 0 (unknown);
+  2560 px over 230 mm = 283 dpi > k2xDPI 150 -> 2. CoreGraphics without a size assumes 72 dpi.
+- CoreDisplay (IOGraphicsLib) builds each scale-resolutions mode's DM from the native mode's DM:
+  (base & ~(SafetyFlags | Native)) | Valid | Safe [| NotPreset] | override setModeFlags; image size from the base.
+  IOFBDriverPreflight keeps only nominal size, depth and AcceleratorBacked of validateDetailedTiming's reply, so
+  0124's ValidForHiRes in validateDetailedTiming never reached IOFBConfig.
+Fix: read the panel size from the EDID (preferred DTD: 150 x 230 mm, base block 15 x 23 cm as check), swap it for
+90/270 rotation (230 x 150 mm), report it in getInformationForDisplayMode (and validateDetailedTiming), and give mode 1
+kDisplayModeNativeFlag | kDisplayModeValidForHiResFlag, which CoreDisplay propagates (minus Native) into every scaled
+mode. NVRAM meowxe3-no-retina=1 restores the 1.0.19 behaviour.
+
+---
+ gpu-port/xkpi/xnu/nmx_fb.cpp | 64 +++++++++++++++++++++++++++++++++++++++++---
+ 1 file changed, 60 insertions(+), 4 deletions(-)
+
+diff --git a/gpu-port/xkpi/xnu/nmx_fb.cpp b/gpu-port/xkpi/xnu/nmx_fb.cpp
+index 85306a5..1b5e59f 100644
+--- a/gpu-port/xkpi/xnu/nmx_fb.cpp
++++ b/gpu-port/xkpi/xnu/nmx_fb.cpp
+@@ -362,6 +362,10 @@ class NMXGPUFB : public IOFramebuffer {
+     uint64_t fApShadowPhys = 0, fApShadowLen = 0;
+     bool fAliasAny = false;                 /* NVRAM meowxe3-hidpi-alias=1: accept any native-size timing as a programmed mode */
+     unsigned fValidateLogged = 0;
++    /* HiDPI (0125): the panel's physical size in mm as macOS sees it (landscape when rotated 90/270), from the EDID,
++       reported as IODisplayModeInformation.imageWidth/imageHeight; NVRAM meowxe3-no-retina=1 turns 0125 off */
++    uint16_t fImageMmW = 0, fImageMmH = 0;
++    bool fRetina = false;
+     IOService *fAccel = nullptr;            /* 0x200: the accelerator that armed this head (retained) */
+     volatile UInt32 fOpenedOnce = 0;
+     bool fFlipFailLogged = false;
+@@ -472,6 +476,17 @@ public:
+             fFbTransform = (uint64_t)(xform & 0x7);
+         /* HiDPI (0117): scaled (HiDPI) modes are on unless NVRAM meowxe3-no-scale=1 */
+         fScaling = nmx_xnu_nvram_int("meowxe3-no-scale") != 1;
++        /* HiDPI (0125): physical size and Retina flags of the native mode (see modeFlags / getInformationForDisplayMode) */
++        panelSizeFromEdid();
++        fRetina = nmx_xnu_nvram_int("meowxe3-no-retina") != 1 && fImageMmW && fImageMmH;
++        if (fImageMmW && fImageMmH)
++            FBLOG("HiDPI: panel %ux%u mm (EDID, as presented), %u dpi at %ux%u: %s", fImageMmW, fImageMmH,
++                  (unsigned)((254u * fLogWidth) / (10u * fImageMmW)), fLogWidth, fLogHeight,
++                  fRetina ? "native mode Native|ValidForHiRes with its size (IOFBUIScale 2)"
++                          : "off (NVRAM meowxe3-no-retina=1)");
++        else
++            FBLOG("HiDPI: no panel size in the EDID (%u bytes): imageWidth/imageHeight stay 0, no Retina flags",
++                  fInfo.edid_len);
+         fCurMode = 1;
+         fScaledCount = 0;
+         bzero(&fCur, sizeof(fCur));
+@@ -768,6 +783,38 @@ public:
+     /* the driver's own mode only: CoreDisplay keeps its programmed (scaled) modes itself, IDs 0x8000xxxx (0117) */
+     IOReturn getDisplayModes(IODisplayModeID *modes) override { modes[0] = 1; return kIOReturnSuccess; }
+ 
++    /*
++     * HiDPI (0125): the panel's size in mm. The preferred detailed timing descriptor (EDID bytes 54..71) gives it to the
++     * millimetre (HSX0A23: 150 x 230 mm, portrait); the base block's bytes 21/22 (cm) are the fallback and the sanity
++     * check. Swapped for a 90/270 rotation, like the timing (Layer C), so it matches the 2560x1600 landscape modes.
++     */
++    void panelSizeFromEdid() {
++        fImageMmW = fImageMmH = 0;
++        if (fInfo.edid_len < 128) return;
++        const uint8_t *e = fInfo.edid;
++        static const uint8_t hdr[8] = { 0x00, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0x00 };
++        if (memcmp(e, hdr, sizeof hdr) != 0) return;
++        const uint32_t cmW = e[21], cmH = e[22];             /* 0 / 0 = unknown; one 0 = EDID 1.4 aspect ratio */
++        uint32_t mw = 0, mh = 0;
++        const uint8_t *d = e + 54;
++        if (d[0] || d[1]) {                                  /* a timing descriptor, not a display descriptor */
++            mw = d[12] | ((uint32_t)(d[14] & 0xF0) << 4);
++            mh = d[13] | ((uint32_t)(d[14] & 0x0F) << 8);
++        }
++        /* within a centimetre either way of the base block's size, when it has one (some EDIDs put the aspect here) */
++        const bool dtdOk = mw >= 20 && mh >= 20 && mw <= 2000 && mh <= 2000 &&
++                           (!cmW || !cmH || (mw + 10 >= cmW * 10 && mw <= cmW * 10 + 10 &&
++                                             mh + 10 >= cmH * 10 && mh <= cmH * 10 + 10));
++        if (!dtdOk) {
++            if (!cmW || !cmH) return;
++            mw = cmW * 10;
++            mh = cmH * 10;
++        }
++        const bool swapped = (fRotateDeg == 90 || fRotateDeg == 270);
++        fImageMmW = (uint16_t)(swapped ? mh : mw);
++        fImageMmH = (uint16_t)(swapped ? mw : mh);
++    }
++
+     /* the native timing as presented to macOS (Layer C: landscape when the panel is rotated 90/270) */
+     bool nativeTiming(IODetailedTimingInformationV2 &d) const {
+         bzero(&d, sizeof(d));
+@@ -886,10 +933,12 @@ public:
+             info->nominalHeight = h;
+             info->refreshRate = fRefresh16;
+             info->maxDepthIndex = 0;
+-            /* 0124: CoreDisplay keeps the IODisplayModeInformation of this reply as the mode's DM in IOFBConfig and
+-               never asks getInformationForDisplayMode for programmed modes; without ValidForHiRes here the HiDPI
+-               backings (2880x1800, 3360x2100, 3840x2400) were dropped from CGDisplayCopyAllDisplayModes */
++            /* 0125: of this reply IOFBDriverPreflight (IOGraphicsLib, in CoreDisplay) keeps the nominal size, the depth
++               and kDisplayModeAcceleratorBackedFlag only: a programmed mode's DM is the native mode's DM with the safety
++               flags and kDisplayModeNativeFlag replaced (_IOFBInstallScaledResolution), so its ValidForHiRes and image
++               size come from mode 1 (modeFlags, getInformationForDisplayMode). Set here too for consistency. */
+             info->flags |= kDisplayModeAcceleratorBackedFlag | scaledModeFlags(w, h);
++            if (fRetina) { info->imageWidth = fImageMmW; info->imageHeight = fImageMmH; }
+         }
+         return kIOReturnSuccess;
+     }
+@@ -927,7 +976,10 @@ public:
+     }
+     IOOptionBits modeFlags(IODisplayModeID mode, uint32_t w, uint32_t h) const {
+         IOOptionBits f = kDisplayModeValidFlag | kDisplayModeSafeFlag | kDisplayModeAcceleratorBackedFlag;
+-        if (mode == 1) return f | kDisplayModeDefaultFlag;
++        /* 0125: the native mode is Native and ValidForHiRes. CoreDisplay copies the native mode's flags (all but the
++           safety flags and Native) into every scale-resolutions mode it installs, so this is what makes 2560x1600,
++           2880x1800, 3360x2100 and 3840x2400 the 2x backings of 1280x800 .. 1920x1200 HiDPI; 1.0.19 had 0x400003 there */
++        if (mode == 1) return f | kDisplayModeDefaultFlag | (fRetina ? kDisplayModeNativeFlag | kDisplayModeValidForHiResFlag : 0);
+         return f | scaledModeFlags(w, h);
+     }
+     IOReturn getInformationForDisplayMode(IODisplayModeID mode, IODisplayModeInformation *info) override {
+@@ -938,6 +990,10 @@ public:
+         info->nominalHeight = h;
+         info->refreshRate = fRefresh16;
+         info->flags = modeFlags(mode, w, h);
++        /* 0125: imageWidth/imageHeight (mm). Left 0, IOFramebuffer::doSetup sets IOFBUIScale 0 (no Retina: it wants
++           >= 2048x1280 and > 150 dpi, 2560 px / 230 mm = 283 dpi here), CoreGraphics assumes 72 dpi (a 903 mm wide
++           "display") and offers no HiDPI sizes; CoreDisplay carries the native mode's size into the scaled modes */
++        if (fRetina) { info->imageWidth = fImageMmW; info->imageHeight = fImageMmH; }
+         return kIOReturnSuccess;
+     }
+     UInt64 getPixelFormatsForDisplayMode(IODisplayModeID, IOIndex) override { return 0; }

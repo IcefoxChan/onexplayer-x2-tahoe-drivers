@@ -1,0 +1,6 @@
+f45e64b614ffba74d83ad75b8c153c9cf1f07f682ae92066c27706467310dcb4  MeowXE3.kext/Contents/MacOS/MeowXE3 (1.0.21)
+1dc25acd24086fa77d663adcbaccc6570fea9d18a05a519786b343e99201d923  MeowXE3Accel.kext/Contents/MacOS/MeowXE3Accel (1.0.18)
+c797de4b4968c481876c511ee7c285778b691786a2a28adf15bf2df278fad799  MeowXE3AGDC.kext/Contents/MacOS/MeowXE3AGDC (1.0.15)
+568563d26b04465d553576f1c2298ae731e3a9dd682b8f2eaf27da96206ef964  NVMTLDriver.bundle/Contents/MacOS/NVMTLDriver
+6e3a127a9b317367c838114008ddc91da332ca079381e048a654a21a985b3ffd  nvmtl/libintelxeav1dec.dylib
+de06e9a49720f37a846c288e9ed8f515e48dee9bed52ee2f7b72ff99f84cb829  AirportItlwm.kext/Contents/MacOS/AirportItlwm (2.4.0, BE201 E440, OpenCore)
