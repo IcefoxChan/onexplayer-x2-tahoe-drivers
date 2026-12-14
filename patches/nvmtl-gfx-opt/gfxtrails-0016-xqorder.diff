@@ -1,0 +1,160 @@
+diff --git a/NVMTLEventSync.m b/NVMTLEventSync.m
+index 3877787..c1c8abc 100644
+--- a/NVMTLEventSync.m
++++ b/NVMTLEventSync.m
+@@ -376,6 +376,106 @@ static void nvmtl_gsub_census(void) {
+ // nvmtlSubmitAhead records the parts and nvmtl_gsub_feed() submits them, in the same order, after the lock is released.
+ // Only that same serial worker waits on or finishes these parts, and it does so after the flush, so it never sees an
+ // unsubmitted fence. NVMTL_GSUB_DEFER=0 submits under the lock as before.
++
++// gfx-trails 0016 (MeowXE3, 2026-12-14): cross-queue submission order. Metal orders tracked resources across ALL queues
++// of a device by commit order (a command touching a resource waits for earlier-committed commands that touch it). The
++// G-SUB ahead pass used to walk the pending list queue by queue and submit each queue's whole backlog in one go, so a
++// later commit on queue 1 reached the GPU before an earlier commit on queue 2. WindowServer composites its retained
++// backing and the panel surface from more than one queue (scale pass, copy-from-previous-buffer pass): a reordered
++// submission made the copy read the other buffer before (or after) the frame that updated it, and the stale region (an
++// old software cursor) stayed on screen - the cursor trails, worst with the enlarged (shake / large-size) pointer, which
++// WindowServer always draws in software. Now the ahead pass walks the pending list in commit order; a command buffer that
++// cannot be submitted yet (event wait, host-pointer hold, capacity, an earlier uncommitted command buffer on its queue)
++// blocks its queue and every later command buffer that shares a resource (IOSurface id, texture root or buffer) with it.
++// The held-part path in nvmtlAdvancePart obeys the same rule. touch /var/db/nvmtl-xq-order-off (or NVMTL_XQ_ORDER=0)
++// restores the old queue-by-queue walk.
++static _Atomic unsigned long long gXqHeld, gXqPass, gXqMulti;
++static int nvmtl_xq_order_on(void) {
++    static int on = -1;
++    if (on < 0) { const char *e = getenv("NVMTL_XQ_ORDER");
++        on = e ? !(e[0] == '0') : access("/var/db/nvmtl-xq-order-off", F_OK) != 0;
++        nvlog("gfx-trails 0016: cross-queue commit order for submit-ahead %s (NVMTL_XQ_ORDER=%s, /var/db/nvmtl-xq-order-off)", on ? "ON" : "off (queue-by-queue, old)", e ? e : "unset"); }
++    return on;
++}
++static void nvmtl_xq_key_add(NSMutableSet *keys, id o) {
++    if (!o) return;
++    if ([o isKindOfClass:[NVMTLTexture class]]) {
++        NVMTLTexture *t = o, *r = t->_parent ? t->_parent : t;
++        if (r->_viewParent) r = r->_viewParent->_parent ? r->_viewParent->_parent : r->_viewParent;
++        if (r->_surf) [keys addObject:@(0x100000000ull | (unsigned long long)IOSurfaceGetID(r->_surf))];
++        else [keys addObject:[NSValue valueWithPointer:(__bridge void *)r]];
++        NVMTLBuffer *bb = t->_backBuf ?: (t->_parent ? t->_parent->_backBuf : nil);
++        if (bb) [keys addObject:[NSValue valueWithPointer:(__bridge void *)bb]];
++    } else [keys addObject:[NSValue valueWithPointer:(__bridge void *)o]];
++}
++static NSUInteger nvmtl_xq_first_unsubmitted(NVMTLCommandBuffer *cb) { return cb->_nextSubmit > cb->_nextPart ? cb->_nextSubmit : cb->_nextPart; }
++static BOOL nvmtl_xq_fully_submitted(NVMTLCommandBuffer *cb) {
++    if (cb->_executionDone) return YES;
++    if (!cb->_committed) return NO;
++    for (NSUInteger i = nvmtl_xq_first_unsubmitted(cb); i < cb->_parts.count; i++) {
++        NVMTLSubmissionPart *p = cb->_parts[i];
++        if ([p isKindOfClass:[NVMTLSubmissionPart class]] && !p->inflight && !p->aheadFailed && !p->aheadEmpty) return NO;
++    }
++    return YES;
++}
++static void nvmtl_xq_cb_keys(NSMutableSet *keys, NVMTLCommandBuffer *cb, NSUInteger from) {
++    for (NSUInteger i = from; i < cb->_parts.count; i++) {
++        NVMTLSubmissionPart *p = cb->_parts[i];
++        if (![p isKindOfClass:[NVMTLSubmissionPart class]] || p->inflight || p->aheadFailed || p->aheadEmpty) continue;
++        for (id o in p->resources) nvmtl_xq_key_add(keys, o);
++        for (id o in p->surfaces) nvmtl_xq_key_add(keys, o);
++    }
++}
++static BOOL nvmtl_xq_intersects(NSSet *a, NSSet *b) {
++    if (!a.count || !b.count) return NO;
++    NSSet *s = a.count < b.count ? a : b, *l = s == a ? b : a;
++    for (id k in s) if ([l containsObject:k]) return YES;
++    return NO;
++}
++// Class lock held. Must cb's part at index 'idx' wait for an earlier-committed command buffer of ANOTHER queue that is not
++// fully submitted and shares a resource with it? (Its own queue is ordered by the reservation check of the callers.)
++static BOOL nvmtl_xq_must_wait(NVMTLCommandBuffer *cb, NSUInteger idx) {
++    if (!nvmtl_xq_order_on() || idx >= cb->_parts.count) return NO;
++    NVMTLSubmissionPart *part = cb->_parts[idx];
++    if (![part isKindOfClass:[NVMTLSubmissionPart class]]) return NO;
++    NSMutableSet *mine = nil, *theirs = nil;
++    for (NVMTLCommandBuffer *b in nvmtl_pending_buffers) {
++        if (b == cb) break;
++        if (b->_queue == cb->_queue || nvmtl_xq_fully_submitted(b) || nvmtl_xq_wait_signaled_by_pending(b)) continue;
++        if (!mine) { mine = [NSMutableSet new]; for (id o in part->resources) nvmtl_xq_key_add(mine, o); for (id o in part->surfaces) nvmtl_xq_key_add(mine, o);
++                     if (!mine.count) return NO; }
++        theirs = [NSMutableSet new]; nvmtl_xq_cb_keys(theirs, b, nvmtl_xq_first_unsubmitted(b));
++        if (nvmtl_xq_intersects(mine, theirs)) return YES;
++    }
++    return NO;
++}
++
++// Deadlock guard: an earlier command buffer that waits on an event which a pending (not yet submitted) part signals must
++// not hold anything back - the signaller may be one of the command buffers it would hold.
++static BOOL nvmtl_xq_wait_signaled_by_pending(NVMTLCommandBuffer *b) {
++    NSUInteger i = nvmtl_xq_first_unsubmitted(b);
++    if (i >= b->_parts.count) return NO;
++    NVMTLSubmissionPart *w = b->_parts[i];
++    if (![w isKindOfClass:[NVMTLSubmissionPart class]] || !w->waitEvent) return NO;
++    for (NVMTLCommandBuffer *o in nvmtl_pending_buffers) {
++        if (o == b) continue;
++        for (NSUInteger j = nvmtl_xq_first_unsubmitted(o); j < o->_parts.count; j++) {
++            NVMTLSubmissionPart *p = o->_parts[j];
++            if (![p isKindOfClass:[NVMTLSubmissionPart class]]) continue;
++            if (p->signalEvent == w->waitEvent) return YES;
++            for (NSArray *s in p->signals) if (s.count && s[0] == w->waitEvent) return YES;
++        }
++    }
++    return NO;
++}
++
++static void nvmtl_xq_census(void) {
++    const unsigned long long k = atomic_load(&gXqHeld);
++    if (k & (k - 1)) return;
++    nvlog("gfx-trails 0016: %llu command buffers held behind an earlier commit of another queue that shares a resource (%llu ordered passes)", k, (unsigned long long)atomic_load(&gXqPass));
++}
++
++
+ static NSMutableArray *gDeferAhead;
+ static int nvmtl_gsub_defer_on(void) { static int v = -1; if (v < 0) { const char *e = getenv("NVMTL_GSUB_DEFER"); v = !(e && e[0] == '0');
+     nvlog("gfx-opt: ahead submits %s the class lock (NVMTL_GSUB_DEFER=%s)", v ? "OUTSIDE" : "under", e ? e : "unset"); } return v; }
+@@ -474,7 +574,36 @@ static void nvmtl_gsub_feed(void) {
+     }
+ }
+ static void nvmtl_gsub_ahead_pass1(void) {
++    if (nvmtl_xq_order_on()) {
++        atomic_fetch_add(&gXqPass, 1);
++        NSMutableSet *blockedQ = [NSMutableSet new], *blockedKeys = [NSMutableSet new];
++        {   // census: passes where unsubmitted work of two or more queues was pending at once (the old walk could reorder it)
++            id q0 = nil; BOOL multi = NO;
++            for (NVMTLCommandBuffer *cb in nvmtl_pending_buffers) { if (nvmtl_xq_fully_submitted(cb)) continue;
++                if (!q0) q0 = cb->_queue; else if (cb->_queue != q0) { multi = YES; break; } }
++            if (multi) { const unsigned long long k = atomic_fetch_add(&gXqMulti, 1) + 1;
++                if (!(k & (k - 1))) nvlog("gfx-trails 0016: %llu ordered passes had unsubmitted work of 2+ queues pending (kept in commit order)", k); }
++        }
++        for (NVMTLCommandBuffer *cb in [nvmtl_pending_buffers copy]) {
++            id q = cb->_queue;
++            if (!q) continue;
++            BOOL blocked = [blockedQ containsObject:q];
++            if (!blocked) for (NVMTLQueueReservation *r in [cb->_queue->_reservations copy]) {   // its queue's earlier work first
++                NVMTLCommandBuffer *b = r->buffer;
++                if (b == cb) break;
++                if (b && !nvmtl_xq_fully_submitted(b)) { blocked = YES; break; }
++            }
++            if (!blocked && blockedKeys.count && !nvmtl_xq_fully_submitted(cb)) {
++                NSMutableSet *mine = [NSMutableSet new]; nvmtl_xq_cb_keys(mine, cb, nvmtl_xq_first_unsubmitted(cb));
++                if (nvmtl_xq_intersects(mine, blockedKeys)) { blocked = YES; atomic_fetch_add(&gXqHeld, 1); nvmtl_xq_census(); }
++            }
++            if (!blocked) { [cb nvmtlSubmitAhead]; blocked = !nvmtl_xq_fully_submitted(cb); }
++            if (blocked) { [blockedQ addObject:q]; if (!nvmtl_xq_wait_signaled_by_pending(cb)) nvmtl_xq_cb_keys(blockedKeys, cb, nvmtl_xq_first_unsubmitted(cb)); }
++        }
++        return;
++    }
+     NSMutableSet *queues = [NSMutableSet new];
++
+     for (NVMTLCommandBuffer *cb in nvmtl_pending_buffers) {
+         id q = cb->_queue;
+         if (!q || [queues containsObject:q]) continue;
+@@ -588,6 +717,11 @@ - (BOOL)nvmtlAdvancePart {
+         const unsigned long long k = atomic_fetch_add(&gSkipEmpty, 1);
+         if (!k || ((k + 1) & 0xFFF) == 0) nvlog("commit: %llu empty submission parts NOT submitted (no encoder, no resources) - each WAS a full submit + wait", k + 1);
+     }
++    if (!ahead && part->commands.cb) {
++        BOOL wait;
++        @synchronized ([NVMTLCommandBuffer class]) { wait = nvmtl_xq_must_wait(self, _nextPart); }
++        if (wait) { atomic_fetch_add(&gXqHeld, 1); nvmtl_xq_census(); return NO; }
++    }
+     if (part->commands.cb || ahead) {
+         [self nvmtlMarkScheduled];
+         if (!_legacyKernelStart) _legacyKernelStart = clock_gettime_nsec_np(CLOCK_UPTIME_RAW) / 1e9;
