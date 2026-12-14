@@ -1,0 +1,161 @@
+--- ../../../../bak127/nmx_fb.cpp.1026	2026-12-14 08:33:10
++++ xnu/nmx_fb.cpp	2026-12-14 10:12:13
+@@ -365,7 +365,12 @@
+     thread_call_t fHcCall = nullptr;
+     IOSimpleLock *fHcLock = nullptr;   /* held only for copies: setCursorState may run with preemption off */
+     uint32_t *fHcConv = nullptr;          /* convertCursorImage's output, kHcConvMax^2 */
+-    static constexpr uint32_t kHcConvMax = 512;
++    static constexpr uint32_t kHcConvMax = 1024;   /* 1.0.27: the descriptor advertised for every mode */
++    enum { kHcWhyConvert = 1, kHcWhySize = 2, kHcWhyStage = 3 };
++    uint64_t fHcDiscovery = 0, fHcFallbacks = 0, fHcConvFails = 0, fHcShrunk = 0;
++    uint32_t fHcFailWhy = 0, fHcFailW = 0, fHcFailH = 0;
++    unsigned fHcShrunkLogs = 0;
++    volatile bool fHcPubWant = false;
+     uint32_t *fHcPend = nullptr, *fHcWork = nullptr, *fHcTmp = nullptr;
+     volatile SInt32 fHcSeq = 0;
+     bool fHcDirty = false, fHcHave = false, fHcVis = false;
+@@ -396,15 +401,18 @@
+     void hcPublish() {
+         uint64_t b[8] = {};
+         if (fDev) nmx_fb_cursor_stats(fDev, b);
+-        OSDictionary *d = OSDictionary::withCapacity(20);
++        OSDictionary *d = OSDictionary::withCapacity(32);
+         if (!d) return;
+         struct { const char *k; uint64_t v; } kv[] = {
+-            {"enabled", fHwCursor}, {"images", fHcImages}, {"states", fHcStates}, {"declined", fHcDeclined},
++            {"enabled", fHwCursor}, {"images", fHcImages}, {"states", fHcStates}, {"declined", fHcFallbacks},
+             {"worker-runs", fHcRuns}, {"errors", fHcErrs}, {"last-error", (uint64_t)fHcLastErr},
+             {"max-w", fHcMaxW}, {"max-h", fHcMaxH}, {"last-w", fHcLastW}, {"last-h", fHcLastH},
+             {"scale-num", fHcNum}, {"scale-den", fHcDen},
+             {"plane-calls", b[0]}, {"plane-images", b[1]}, {"plane-moves", b[2]}, {"plane-applied", b[3]},
+             {"plane-hides", b[4]}, {"plane-fails", b[5]}, {"plane-last-err", b[6]}, {"plane-skipped", b[7]},
++            {"discovery", fHcDiscovery}, {"fallbacks", fHcFallbacks}, {"convert-fails", fHcConvFails},
++            {"shrunk", fHcShrunk}, {"fallback-why", fHcFailWhy}, {"fallback-w", fHcFailW}, {"fallback-h", fHcFailH},
++            {"descriptor", kHcConvMax}, {"version", 1027},
+         };
+         for (auto &e : kv) {
+             OSNumber *n = OSNumber::withNumber((unsigned long long)e.v, 64);
+@@ -437,7 +445,7 @@
+             }
+             if (fHcSeq == seq) break;
+         }
+-        if (img || fHcRuns <= 4 || (fHcRuns & 511) == 0) hcPublish();
++        if (img || fHcPubWant || fHcRuns <= 4 || (fHcRuns & 511) == 0) { fHcPubWant = false; hcPublish(); }
+     }
+ 
+     /* the image as the plane takes it: straight ARGB w x h (rows of w) -> premultiplied, scaled num/den, rotated, 256x256 */
+@@ -512,7 +520,7 @@
+         }
+         bzero(fHcPend, kHcBytes);
+         bzero(fHcWork, kHcBytes);
+-        FBLOG("hwcursor: ON (NVRAM meowxe3-hwcursor=1): cursor plane %ux%u ARGB, rot %u deg", kHcDim, kHcDim, fRotateDeg);
++        FBLOG("hwcursor: ON (NVRAM meowxe3-hwcursor=1): cursor plane %ux%u ARGB, rot %u deg, descriptor %ux%u (1.0.27)", kHcDim, kHcDim, fRotateDeg, kHcConvMax, kHcConvMax);
+         return true;
+     }
+     void hcFini() {
+@@ -534,16 +542,16 @@
+     }
+ 
+     IOReturn setCursorImage(void *cursorImage) override {
+-        if (!fHwCursor || !fHcLock) return kIOReturnUnsupported;
++        if (!fHwCursor || !fHcLock || !fHcConv) return kIOReturnUnsupported;   /* switched off (NVRAM) or no memory */
+         uint32_t mw = 0, mh = 0;
+         uint32_t num = 1, den = 1;
+         if (modeGeometry(fCurMode, &mw, &mh, nullptr, nullptr) && mw && mw != fLogWidth) { num = fLogWidth; den = mw; }
+-        uint32_t D = (uint32_t)(((uint64_t)kHcDim * den) / num);   /* the largest image that still fits the plane */
+-        if (D > kHcConvMax) D = kHcConvMax;
+-        if (D < 32) D = 32;
+-        const uint32_t bytes = D * D * 4;
+-        uint32_t *staging = fHcConv;
+-        bzero(staging, bytes);
++        /* 1.0.27: one constant descriptor for every mode. IOGraphics records it once (IOFBCursorInfo, at the discovery
++           call) and checks every later image against it; 1.0.26's mode-dependent limit (256 at the login mode, 384 at
++           HiDPI) sent the enlarged (shake) pointer back to the software cursor. Anything bigger than the plane is
++           scaled down to fit 256x256 below. */
++        const uint32_t D = kHcConvMax;
++        bzero(fHcConv, (size_t)D * D * 4);
+         IOHardwareCursorDescriptor d; bzero(&d, sizeof d);
+         d.majorVersion = kHardwareCursorDescriptorMajorVersion;
+         d.minorVersion = kHardwareCursorDescriptorMinorVersion;
+@@ -553,46 +561,62 @@
+         IOHardwareCursorInfo ci; bzero(&ci, sizeof ci);
+         ci.majorVersion = kHardwareCursorInfoMajorVersion;
+         ci.minorVersion = kHardwareCursorInfoMinorVersion;
+-        ci.hardwareCursorData = (UInt8 *)staging;
+-        const bool conv = convertCursorImage(cursorImage, &d, &ci);
+-        uint32_t sw = 0, sh = 0;
+-        const bool ok = conv && ci.cursorWidth && ci.cursorHeight && ci.cursorWidth <= D && ci.cursorHeight <= D &&
+-                        hcStage(staging, ci.cursorWidth, ci.cursorHeight, num, den, fHcTmp, &sw, &sh);
+-        if (!ok) {
+-            /* the discovery call (nothing converted), or larger than the plane (an enlarged cursor): software */
+-            if (conv) {
+-                fHcDeclined++;
+-                if (fHcDeclLogs++ < 16)
+-                    FBLOG("hwcursor: image %ux%u (mode %ux%u, scale %u/%u, limit %u) too large: software cursor",
+-                          (unsigned)ci.cursorWidth, (unsigned)ci.cursorHeight, mw, mh, num, den, D);
+-            }
++        ci.hardwareCursorData = (UInt8 *)fHcConv;
++        const bool conv = convertCursorImage(cursorImage, &d, &ci);
++        if (!conv && cursorImage == nullptr) {      /* IOGraphics' discovery call: records the descriptor, no image */
++            fHcDiscovery++;
++            return kIOReturnUnsupported;
++        }
++        int why = 0;
++        uint32_t sw = 0, sh = 0, en = num, ed = den;
++        if (!conv) why = kHcWhyConvert;                                   /* format, or larger than 1024x1024 */
++        else if (!ci.cursorWidth || !ci.cursorHeight || ci.cursorWidth > D || ci.cursorHeight > D) why = kHcWhySize;
++        else {
++            const uint32_t m = ci.cursorWidth > ci.cursorHeight ? ci.cursorWidth : ci.cursorHeight;
++            if ((uint64_t)m * num > (uint64_t)kHcDim * den) { en = kHcDim; ed = m; }   /* shrink to fit, aspect kept */
++            if (!hcStage(fHcConv, ci.cursorWidth, ci.cursorHeight, en, ed, fHcTmp, &sw, &sh)) why = kHcWhyStage;
++        }
++        if (why) {
++            fHcFallbacks++;
++            fHcFailWhy = why;
++            fHcFailW = ci.cursorWidth; fHcFailH = ci.cursorHeight;
++            if (why == kHcWhyConvert) fHcConvFails++;
++            if (fHcDeclLogs++ < 32)
++                FBLOG("hwcursor: FALLBACK to software cursor (%s): image %ux%u (mode %ux%u, descriptor %u)",
++                      why == kHcWhyConvert ? "convertCursorImage refused" : why == kHcWhySize ? "bad size" : "stage failed",
++                      (unsigned)ci.cursorWidth, (unsigned)ci.cursorHeight, mw, mh, D);
+             hcHide();
++            fHcPubWant = true;          /* published by the worker: setProperty allocates, not in this context */
++            hcKick();
+             return kIOReturnUnsupported;
+         }
++        const bool shrunk = en != num || ed != den;
++        if (shrunk) fHcShrunk++;
+         const bool newMax = ci.cursorWidth > fHcMaxW || ci.cursorHeight > fHcMaxH;
+         if (ci.cursorWidth > fHcMaxW) fHcMaxW = ci.cursorWidth;
+         if (ci.cursorHeight > fHcMaxH) fHcMaxH = ci.cursorHeight;
+         fHcLastW = ci.cursorWidth; fHcLastH = ci.cursorHeight;
+         fHcImages++;
+-        if (fHcLogs < 16 || newMax) {
++        if (fHcLogs < 16 || newMax || (shrunk && fHcShrunkLogs++ < 16)) {
+             fHcLogs++;
+-            FBLOG("hwcursor: image %llu: %ux%u hot %u,%u (mode %ux%u, scale %u/%u) -> %ux%u on the plane", fHcImages,
++            FBLOG("hwcursor: image %llu: %ux%u hot %u,%u (mode %ux%u, scale %u/%u%s) -> %ux%u on the plane", fHcImages,
+                   (unsigned)ci.cursorWidth, (unsigned)ci.cursorHeight, (unsigned)ci.cursorHotSpotX,
+-                  (unsigned)ci.cursorHotSpotY, mw, mh, num, den, sw, sh);
++                  (unsigned)ci.cursorHotSpotY, mw, mh, en, ed, shrunk ? ", shrunk to fit" : "", sw, sh);
+         }
+         IOSimpleLockLock(fHcLock);
+         memcpy(fHcPend, fHcTmp, kHcBytes);
+         fHcDirty = true;
+         fHcHave = true;
+         fHcHotX = ci.cursorHotSpotX; fHcHotY = ci.cursorHotSpotY;
+-        fHcNum = num; fHcDen = den; fHcSW = sw; fHcSH = sh;
+-        fHcSHotX = (uint32_t)(((uint64_t)ci.cursorHotSpotX * num) / den);
+-        fHcSHotY = (uint32_t)(((uint64_t)ci.cursorHotSpotY * num) / den);
++        fHcNum = num; fHcDen = den; fHcSW = sw; fHcSH = sh;          /* position: mode -> panel */
++        fHcSHotX = (uint32_t)(((uint64_t)ci.cursorHotSpotX * en) / ed);   /* hotspot: in the (shrunk) image */
++        fHcSHotY = (uint32_t)(((uint64_t)ci.cursorHotSpotY * en) / ed);
+         IOSimpleLockUnlock(fHcLock);
+         hcKick();
+         return kIOReturnSuccess;
+     }
+ 
++
+     IOReturn setCursorState(SInt32 x, SInt32 y, bool visible) override {
+         if (!fHwCursor || !fHcLock) return kIOReturnUnsupported;
+         IOSimpleLockLock(fHcLock);
