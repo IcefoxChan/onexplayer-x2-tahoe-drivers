@@ -1,0 +1,88 @@
+--- /private/tmp/meow-build-1020/kernel-work/build/gpu-src/xkpi/override/src/nmx_fb_bridge.c	2026-12-13 01:11:05
++++ kw/build/gpu-src/xkpi/override/src/nmx_fb_bridge.c	2026-12-14 00:50:48
+@@ -74,7 +74,17 @@
+     uint32_t fb_id;                 /* on client.file, removed with drm_mode_rmfb */
+     struct drm_framebuffer *dfb;
+     uint64_t last;                  /* direct_tick of its last flip */
++    int persist;                    /* gfx-gpurot 2: its GGTT mapping is made once here (nmx_xe_fb_persist_hook), not per commit */
+ };
++/*
++ * gfx-gpurot 2: set by xe's module init (override/xe/nmx_xe_module.c). An imported scan-out buffer has no GGTT node of
++ * its own, so every plane commit pinned it afresh (xe_fb_pin.c __xe_pin_fb_vma_ggtt: a new node and one PTE per 4 KiB
++ * page, each found by xe_bo_addr walking the scatter list from its start - O(pages x runs), ~16 M steps for a
++ * 4000-run 16 MB companion) and the unpin of the buffer it replaced cleared that many PTEs again: ~38 ms a flip, up to
++ * >100 ms (the kFlipMaxNs latch). pin=1 maps the buffer into the GGTT once (linear walk), as bo->ggtt_node, which the
++ * plane pin then reuses; pin=0 drops the ttm pin taken with it (the node goes with the buffer).
++ */
++int (*nmx_xe_fb_persist_hook)(struct drm_framebuffer *f, int pin);
+ 
+ struct nmx_fb {
+     struct drm_client_dev client;
+@@ -140,6 +150,7 @@
+     uint64_t direct_tick;
+     int direct_off;
+     unsigned direct_made, direct_fail;
++    uint64_t direct_commits, direct_commit_ns, direct_commit_max;   /* gfx-gpurot 2 */
+ };
+ 
+ enum { SLOT_FREE, SLOT_WRITING, SLOT_QUEUED, SLOT_PENDING, SLOT_FRONT };
+@@ -1470,6 +1481,8 @@
+ 
+ static void direct_forget(struct nmx_fb *fb, struct nmx_direct_ent *e)
+ {
++    if (e->used && e->persist && e->dfb != NULL && nmx_xe_fb_persist_hook != NULL)
++        (void)nmx_xe_fb_persist_hook(e->dfb, 0);
+     if (e->used && e->fb_id != 0)
+         drm_mode_rmfb(fb->client.dev, e->fb_id, fb->client.file);
+     memset(e, 0, sizeof(*e));
+@@ -1586,6 +1599,12 @@
+         return ENOENT;
+     }
+     drm_framebuffer_put(f);             /* the file's list keeps it until drm_mode_rmfb (direct_forget) */
++    {
++        int pe = nmx_xe_fb_persist_hook != NULL ? nmx_xe_fb_persist_hook(f, 1) : ENOTSUP;
++        e->persist = pe == 0;
++        if (pe != 0 && fb->direct_made < 8)
++            printf("NullMoth display: direct scan-out: surface 0x%x GGTT map not kept (%d): pinned per flip\n", r->surface_id, pe);
++    }
+     e->used = 1;
+     e->cookie = r->cookie;
+     e->sid = r->surface_id;
+@@ -1635,6 +1654,13 @@
+     uint64_t t0 = (uint64_t)ktime_get_ns();
+     int err = -drm_client_modeset_commit(&fb->client);
+     uint64_t dt = (uint64_t)ktime_get_ns() - t0;
++    fb->direct_commits++;
++    fb->direct_commit_ns += dt;
++    if (dt > fb->direct_commit_max) fb->direct_commit_max = dt;
++    if (fb->direct_commits == 1 || fb->direct_commits == 120 || fb->direct_commits == 7200)
++        printf("NullMoth display: direct scan-out head %d: %llu commits, last %llu us, avg %llu us, max %llu us\n", head,
++               (unsigned long long)fb->direct_commits, (unsigned long long)(dt / 1000),
++               (unsigned long long)(fb->direct_commit_ns / fb->direct_commits / 1000), (unsigned long long)(fb->direct_commit_max / 1000));
+     if (err || dt > kFlipMaxNs) {
+         /* back on the output's own buffer for good: the copy path takes every frame from now on */
+         direct_point(fb, head, to, home);
+@@ -1736,6 +1762,23 @@
+     return err;
+ }
+ 
++/* gfx-gpurot 2: direct scan-out on again after a failed or slow commit turned it off (debug.nmxaccel_direct_rearm) */
++int nmx_fb_direct_rearm(void *dev)
++{
++    struct nmx_fb *fb = fb_of(dev);
++    int was;
++    if (fb == NULL)
++        return 0;
++    mutex_lock(&fb->direct_lock);
++    was = fb->direct_off;
++    fb->direct_off = 0;
++    fb->direct_fail = 0;
++    fb->direct_commits = fb->direct_commit_ns = fb->direct_commit_max = 0;
++    mutex_unlock(&fb->direct_lock);
++    printf("NullMoth display: direct scan-out re-armed (was %s)\n", was ? "off" : "on");
++    return was;
++}
++
+ /* head's outputs back on their own buffer (NMXAccel turned direct scan-out off); 0 when they are there already */
+ int nmx_fb_direct_home(void *dev, int head)
+ {

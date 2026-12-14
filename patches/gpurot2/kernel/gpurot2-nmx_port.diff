@@ -1,0 +1,10 @@
+--- /private/tmp/meow-build-1020/kernel-work/build/gpu-src/xkpi/bsdcompat/include/nmx_port.h	2026-12-13 01:11:05
++++ kw/build/gpu-src/xkpi/bsdcompat/include/nmx_port.h	2026-12-14 00:50:48
+@@ -94,6 +94,7 @@
+ };
+ int nmx_fb_direct_flip(void *dev, int head, const struct nmx_direct_req *r);
+ int nmx_fb_direct_home(void *dev, int head);
++int nmx_fb_direct_rearm(void *dev);     /* gfx-gpurot 2: clears direct_off; returns what it was */
+ 
+ #ifdef __cplusplus
+ }

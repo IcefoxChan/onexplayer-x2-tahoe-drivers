@@ -1,0 +1,106 @@
+--- /private/tmp/meow-build-1020/kernel-work/build/gpu-src/xkpi/override/xe/nmx_xe_module.c	2026-12-13 01:11:05
++++ kw/build/gpu-src/xkpi/override/xe/nmx_xe_module.c	2026-12-14 00:50:48
+@@ -28,6 +28,10 @@
+ #include "intel_display_types.h"
+ #include "xe_guc_pc.h"
+ #include "xe_pm.h"
++#include "xe_ggtt.h"
++#include "xe_res_cursor.h"
++#include <drm/drm_framebuffer.h>
++#include <drm/ttm/ttm_bo.h>
+ #include "xe_gt_types.h"
+ 
+ /*
+@@ -37,6 +41,7 @@
+ extern uint64_t (*nmx_xe_tt_usage_hook)(struct drm_device *dev, uint64_t *size);   /* override/src/nmx_fb_bridge.c */
+ extern int (*nmx_xe_backlight_hook)(struct drm_device *dev, int set, int *cur);     /* override/src/nmx_fb_bridge.c */
+ extern int (*nmx_xe_gpufreq_hook)(struct drm_device *dev, uint32_t freq[7]);        /* override/src/nmx_fb_bridge.c */
++extern int (*nmx_xe_fb_persist_hook)(struct drm_framebuffer *f, int pin);          /* override/src/nmx_fb_bridge.c */
+ 
+ int nmx_xnu_nvram_int(const char *key);	/* xnu/nmx_kext.cpp */
+ 
+@@ -193,8 +198,84 @@
+ 	}
+ }
+ 
++/*
++ * gfx-gpurot 2 (nmx_fb_bridge.c direct scan-out): an imported, page-scattered scan-out buffer mapped into the GGTT once,
++ * uncached (display does not snoop), walking its scatter list linearly, and kept as bo->ggtt_node so every later plane
++ * pin (xe_fb_pin.c __xe_pin_fb_vma_ggtt) reuses it and its unpin leaves it alone. pin=0 drops the ttm pin; the node is
++ * removed when the buffer is destroyed (xe_ttm_bo_destroy).
++ */
++static int nmx_xe_fb_persist(struct drm_framebuffer *f, int pin)
++{
++    struct drm_gem_object *obj = f != NULL ? f->obj[0] : NULL;
++    struct xe_bo *bo;
++    struct xe_device *xe;
++    struct xe_tile *tile;
++    struct xe_ggtt *ggtt;
++    struct xe_ggtt_node *node;
++    struct xe_res_cursor cur;
++    u64 x, size, flags;
++    int ret;
++    if (obj == NULL || f->dev == NULL || f->dev->driver == NULL || f->dev->driver->name == NULL || strcmp(f->dev->driver->name, "xe") != 0)
++        return ENODEV;
++    bo = gem_to_xe_bo(obj);
++    xe = to_xe_device(f->dev);
++    tile = xe_device_get_root_tile(xe);
++    ggtt = tile->mem.ggtt;
++    ret = -ttm_bo_reserve(&bo->ttm, false, false, NULL);
++    if (ret)
++        return ret;
++    if (!pin) {
++        if (bo->ttm.pin_count)
++            ttm_bo_unpin(&bo->ttm);
++        ttm_bo_unreserve(&bo->ttm);
++        return 0;
++    }
++    if (bo->ggtt_node[tile->id] != NULL) {
++        ttm_bo_unreserve(&bo->ttm);
++        return EEXIST;
++    }
++    ret = -xe_bo_validate(bo, NULL, true);
++    if (!ret && (xe_bo_is_vram(bo) || xe_bo_is_stolen(bo) || bo->ttm.ttm == NULL || xe_bo_sg(bo) == NULL))
++        ret = ENOTSUP;
++    if (ret) {
++        ttm_bo_unreserve(&bo->ttm);
++        return ret;
++    }
++    size = bo->size;
++    xe_pm_runtime_get_noresume(xe);
++    node = xe_ggtt_node_init(ggtt);
++    if (IS_ERR(node)) {
++        ret = (int)-PTR_ERR(node);
++        goto out;
++    }
++    mutex_lock(&ggtt->lock);
++    ret = -xe_ggtt_node_insert_locked(node, size, XE_PAGE_SIZE, 0);
++    if (!ret) {
++        /* the PTE bits besides the address, as the plane pin writes them (uncached PAT) */
++        flags = ggtt->pt_ops->pte_encode_bo(bo, 0, xe->pat.idx[XE_CACHE_NONE]) ^ xe_bo_addr(bo, 0, XE_PAGE_SIZE);
++        xe_res_first_sg(xe_bo_sg(bo), 0, size, &cur);
++        for (x = 0; x < size; x += XE_PAGE_SIZE) {
++            ggtt->pt_ops->ggtt_set_pte(ggtt, node->base.start + x, (xe_res_dma(&cur) & ~(u64)(XE_PAGE_SIZE - 1)) | flags);
++            xe_res_next(&cur, XE_PAGE_SIZE);
++        }
++        bo->ggtt_node[tile->id] = node;
++    }
++    mutex_unlock(&ggtt->lock);
++    if (ret)
++        xe_ggtt_node_fini(node);
++    else
++        ttm_bo_pin(&bo->ttm);
++out:
++    xe_pm_runtime_put(xe);
++    ttm_bo_unreserve(&bo->ttm);
++    if (!ret)
++        xe_device_l2_flush(xe);
++    return ret;
++}
++
+ static int nmx_xe_init(void)
+ {
++    nmx_xe_fb_persist_hook = nmx_xe_fb_persist;
+     nmx_xe_tt_usage_hook = nmx_xe_tt_usage;
+     nmx_xe_backlight_hook = nmx_xe_backlight;
+     nmx_xe_gpufreq_hook = nmx_xe_gpufreq;

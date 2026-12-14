@@ -1,0 +1,196 @@
+--- nvrm-accel.cpp.v1019	2026-12-14 00:48:05
++++ src-rot/kexts/NVRM/accel/nvrm-accel.cpp	2026-12-14 00:54:33
+@@ -2268,6 +2268,24 @@
+ NVACCEL_CNT(nmxfb_ord_waited, gCntNmxOrdWaited, "VM display: ordered flips that waited for the surface's pixels");
+ NVACCEL_CNT(nmxfb_panel_ordered, gCntNmxPanelOrdered, "NMXGPU panel: frames copied by the ordered path (after the GPU finished them)");
+ NVACCEL_CNT(nmxfb_panel_slow, gCntNmxPanelSlow, "NMXGPU panel: ordered frames that waited over 16 ms for the GPU");
++/*
++ * gfx-trails (1.0.20): ordered frames copy a surface ONCE, when its transaction's command buffers are published. Anything
++ * written into that surface afterwards while it stays on the panel (work committed after the transaction's NMXPending,
++ * a cursor-only update, late GPU write-back) never reached the panel until a later frame of the same surface replaced
++ * those pixels: stale cursor-area tiles ("trails") that a window dragged over cleared. Settle: once the panel has been
++ * idle for debug.nmxfb_settle_ms after an ordered copy (no newer transaction) and the surface still on it has everything
++ * committed into it published, its sampled checksum is compared with the one taken at the copy; if it changed, it is
++ * copied again (one full copy per idle period, never during motion; 0 = off). Counters say how often that happened.
++ */
++static int gNmxSettleMs = 40;
++static int gNmxSettleVerify = 0;   // 1: checksum every ordered frame (~1 ms CPU) and re-copy only a surface that changed
++static SInt64 gCntNmxSettleChecks, gCntNmxSettleCopies;
++SYSCTL_INT(_debug, OID_AUTO, nmxfb_settle_ms, CTLFLAG_RW | CTLFLAG_LOCKED, &gNmxSettleMs, 0,
++           "gfx-trails: idle ms after an ordered panel frame before its surface is checked and re-copied if it changed (0 = off)");
++SYSCTL_INT(_debug, OID_AUTO, nmxfb_settle_verify, CTLFLAG_RW | CTLFLAG_LOCKED, &gNmxSettleVerify, 0,
++           "gfx-trails: 1 = checksum each ordered frame and count/re-copy only surfaces that changed after their copy (diagnostic)");
++NVACCEL_CNT(nmxfb_settle_checks, gCntNmxSettleChecks, "gfx-trails: idle panel surfaces checked after their ordered copy");
++NVACCEL_CNT(nmxfb_settle_copies, gCntNmxSettleCopies, "gfx-trails: of those, surfaces that had changed after the copy (copied again)");
+ NVACCEL_CNT(nmxfb_ord_timeout, gCntNmxOrdTimeout, "VM display: ordered flips that gave up waiting (flipped anyway)");
+ NVACCEL_CNT(nmxfb_ord_wait_us, gCntNmxOrdNs, "VM display: total time ordered flips waited, us");
+ static SInt64 gCntNmxFrontWritten;
+@@ -2287,6 +2305,8 @@
+     sysctl_register_oid(&sysctl__debug_nmxfb_blob_flips);    sysctl_register_oid(&sysctl__debug_nmxfb_blob_refused);
+     sysctl_register_oid(&sysctl__debug_nmxfb_blob_ordered);  sysctl_register_oid(&sysctl__debug_nmxfb_ord_waited);
+     sysctl_register_oid(&sysctl__debug_nmxfb_panel_ordered);
++    sysctl_register_oid(&sysctl__debug_nmxfb_settle_ms); sysctl_register_oid(&sysctl__debug_nmxfb_settle_checks);
++    sysctl_register_oid(&sysctl__debug_nmxfb_settle_copies); sysctl_register_oid(&sysctl__debug_nmxfb_settle_verify);
+     sysctl_register_oid(&sysctl__debug_nmxfb_panel_slow);
+     sysctl_register_oid(&sysctl__debug_nmxfb_ord_timeout);   sysctl_register_oid(&sysctl__debug_nmxfb_ord_wait_us);
+     sysctl_register_oid(&sysctl__debug_nmxfb_front_written);  sysctl_register_oid(&sysctl__debug_nmxfb_ord_trace);
+@@ -2947,7 +2967,11 @@
+  */
+ #ifndef NMX_SCANOUT_PREROTATED
+ #define NMX_SCANOUT_PREROTATED 0x100u   // NMXScanoutSurface.flags: already in the panel's physical orientation (MeowXE3 gfx-gpurot)
++#endif
++#ifndef NMX_SCANOUT_REARM
++#define NMX_SCANOUT_REARM 0x200u        // NMXScanoutSurface.flags: no flip, clear NMXGPU's "direct scan-out off until restart" latch (1.0.24)
+ #endif
++static volatile SInt32 gNmxDirectRearmReq = 0;   // gfx-gpurot 2: debug.nmxaccel_direct_rearm=1, done at the next companion flip
+ static int gNmxGpuRot = 0;
+ static char gNmxGpuRotInfo[192] = "v1 0";
+ static SInt64 gCntGpuRotFlips, gCntGpuRotNoComp, gCntGpuRotStale, gCntGpuRotRefused, gCntGpuRotLookups, gCntGpuRotLookupFail,
+@@ -3049,6 +3073,15 @@
+ {
+     NVAccel *a = NVAccel::gAccel;
+     if (!a || head != 0 || !gNmxRotLock || !fb->getProperty("NMXDirectScanout") || !fb->metaCast("NMXIntelGPUFB")) return false;
++    if (OSCompareAndSwap(1, 0, &gNmxDirectRearmReq)) {   // gfx-gpurot 2: NMXGPU 1.0.24 clears its latch (older ones refuse: harmless)
++        struct NMXScanoutSurface rq;
++        for (unsigned i = 0; i < sizeof rq; i++) ((volatile unsigned char *)&rq)[i] = 0;
++        rq.version = NMX_SCANOUT_ABI_VERSION; rq.flags = NMX_SCANOUT_REARM;
++        if (!gSymDirect) gSymDirect = OSSymbol::withCStringNoCopy(NMX_SCANOUT_FN_SURFACE);
++        const IOReturn r0 = gSymDirect ? fb->callPlatformFunction(gSymDirect, false, &rq, nullptr, nullptr, nullptr) : kIOReturnNoMemory;
++        gGpuRotLogs = 0;
++        ALOG("gpurot: direct scan-out re-arm -> 0x%x", (unsigned)r0);
++    }
+     const uint64_t pub = nmxPublished(s), done = nmxSurfaceNumber(s, "NMXRotDone");
+     if (!done) { OSAddAtomic64(1, &gCntGpuRotNoComp); return false; }
+     if ((done >> 32) != (pub & 0xffffffffull) || pub < target) { OSAddAtomic64(1, &gCntGpuRotStale); return false; }
+@@ -3097,7 +3130,7 @@
+     }
+     return true;
+ }
+-struct NMXPanelOrdered { NVDisplayPipe *pipe; IOService *fb; unsigned head; IOSurface *s; volatile SInt32 busy; struct thread_call *call; uint64_t t0; uint64_t target; };
++struct NMXPanelOrdered { NVDisplayPipe *pipe; IOService *fb; unsigned head; IOSurface *s; volatile SInt32 busy; struct thread_call *call; uint64_t t0; uint64_t target; uint64_t gen; };
+ static constexpr unsigned kNmxPanelPollUs = 250;   // how often a frame not yet published is looked at again
+ static NMXPanelOrdered gNmxPanelOrd[kNvMaxFB];
+ static bool nmxPanelOrderedBusy(const void *pipe)
+@@ -3108,6 +3141,80 @@
+ }
+ // Runs when the transaction comes in and again every kNmxPanelPollUs until the frame is published (re-armed, not
+ // sleeping: IOSleep's 1 ms steps cost up to a millisecond of every frame, and nearly every frame waits ~4 ms)
++// gfx-trails: the idle re-check of the surface an ordered copy put on the panel (see debug.nmxfb_settle_ms)
++struct NMXSettle { IOLock *lk; thread_call_t call; NVDisplayPipe *pipe; IOService *fb; unsigned head; IOSurface *s;
++                   uint64_t sum, gen, armedGen; };
++static NMXSettle gNmxSettle;
++static volatile uint64_t gNmxSettleGen;   // bumped by every panel transaction: a newer frame cancels the pending check
++static uint64_t nmxSettleSum(IOSurface *s, NVDisplayPipe *pipe)
++{
++    const unsigned long long W = s->getWidth(), H = s->getHeight(), P = s->getBytesPerRow();
++    IOMemoryDescriptor *md = s->getMemoryDescriptor();
++    if (!md || !W || !H || P < 4 * W || W > 16384 || H > 16384) return 0;
++    const volatile unsigned *src = (const volatile unsigned *)pipe->iopMapSurface(s->getSurfaceID(), md, H * P);
++    if (!src) return 0;
++    uint64_t h = 1469598103934665603ull;
++    const unsigned spr = (unsigned)(P / 4), words = (unsigned)W;
++    for (unsigned y = 0; y < (unsigned)H; y += 2) {            // every other row, one word per 64-byte line
++        const volatile unsigned *r = src + (unsigned long)y * spr;
++        for (unsigned x = (y >> 1) & 15u; x < words; x += 16) h = (h ^ r[x]) * 1099511628211ull;
++    }
++    return h | 1;
++}
++static void nmxSettleDrop()   // gNmxSettle.lk held
++{
++    if (gNmxSettle.s) ((OSObject *)gNmxSettle.s)->release();
++    if (gNmxSettle.pipe) gNmxSettle.pipe->release();
++    gNmxSettle.s = nullptr; gNmxSettle.pipe = nullptr; gNmxSettle.fb = nullptr;
++}
++static void nmxSettleRun(thread_call_param_t, thread_call_param_t)
++{
++    if (!gNmxSettle.lk) return;
++    IOLockLock(gNmxSettle.lk);
++    IOSurface *s = gNmxSettle.s; NVDisplayPipe *pipe = gNmxSettle.pipe;
++    const bool idle = s && pipe && gNmxSettle.gen == __atomic_load_n(&gNmxSettleGen, __ATOMIC_ACQUIRE) &&
++                      gNmxBlobOrdered == 1 && nmxPublished(s) >= nmxSurfaceNumber(s, "NMXPending") &&
++                      !__atomic_load_n(&gNmxPanelOrd[gNmxSettle.head].busy, __ATOMIC_ACQUIRE);
++    if (idle) {
++        OSAddAtomic64(1, &gCntNmxSettleChecks);
++        if (gNmxFrontLock) IOLockLock(gNmxFrontLock);
++        const uint64_t now = gNmxSettle.sum ? nmxSettleSum(s, pipe) : 0;
++        // a frame whose transaction came in meanwhile is copied under the same lock: never put this older one over it
++        const bool copy = gNmxSettle.gen == __atomic_load_n(&gNmxSettleGen, __ATOMIC_ACQUIRE) &&
++                          (!gNmxSettle.sum || (now && now != gNmxSettle.sum));   // no baseline (verify off): copy once
++        if (copy) (void)pipe->iopCopySurface(gNmxSettle.fb, gNmxSettle.head, s);
++        if (gNmxFrontLock) IOLockUnlock(gNmxFrontLock);
++        if (copy) {
++            const SInt64 n = OSAddAtomic64(1, &gCntNmxSettleCopies);
++            if (n < 6 || n == 100 || n == 1000)
++                ALOG("trails: panel surface 0x%x %s after its ordered copy (NMXPublished %llu) -- copied again (#%lld)",
++                     s->getSurfaceID(), gNmxSettle.sum ? "changed" : "idle", (unsigned long long)nmxPublished(s), (long long)n + 1);
++        }
++    }
++    nmxSettleDrop();
++    IOLockUnlock(gNmxSettle.lk);
++}
++// after an ordered copy of s (ready): remember it and check it again once the panel is idle
++static void nmxSettleArm(NVDisplayPipe *pipe, IOService *fb, unsigned head, IOSurface *s, uint64_t gen)
++{
++    const int ms = gNmxSettleMs;
++    if (ms <= 0 || head != 0) return;
++    if (!gNmxSettle.lk && !(gNmxSettle.lk = IOLockAlloc())) return;
++    if (!gNmxSettle.call && !(gNmxSettle.call = thread_call_allocate(nmxSettleRun, nullptr))) return;
++    uint64_t sum = 0;
++    if (gNmxSettleVerify == 1) {
++        if (gNmxFrontLock) IOLockLock(gNmxFrontLock);
++        sum = nmxSettleSum(s, pipe);
++        if (gNmxFrontLock) IOLockUnlock(gNmxFrontLock);
++    }
++    IOLockLock(gNmxSettle.lk);
++    nmxSettleDrop();
++    ((OSObject *)s)->retain(); pipe->retain();
++    gNmxSettle.s = s; gNmxSettle.pipe = pipe; gNmxSettle.fb = fb; gNmxSettle.head = head; gNmxSettle.sum = sum; gNmxSettle.gen = gen;
++    IOLockUnlock(gNmxSettle.lk);
++    uint64_t d; clock_interval_to_deadline((unsigned)(ms < 1000 ? ms : 1000), kMillisecondScale, &d);
++    thread_call_enter_delayed(gNmxSettle.call, d);   // re-armed by every frame: fires only after the last one
++}
+ static void nmxPanelOrderedRun(void *p0, void *)
+ {
+     NMXPanelOrdered *e = (NMXPanelOrdered *)p0;
+@@ -3140,6 +3247,7 @@
+         if (!(gNmxGpuRot && nmxGpuRotFlip(e->fb, e->head, s, e->target)))   // gfx-gpurot: else the CPU copy
+             (void)pipe->iopCopySurface(e->fb, e->head, s);
+         if (gNmxFrontLock) IOLockUnlock(gNmxFrontLock);
++        nmxSettleArm(pipe, e->fb, e->head, s, e->gen);   // gfx-trails
+     }
+     OSAddAtomic64(1, &gCntNmxPanelOrdered);
+     ((OSObject *)s)->release();
+@@ -3159,6 +3267,7 @@
+     if (!e->call) return false;
+     ((OSObject *)s)->retain(); pipe->retain();
+     e->pipe = pipe; e->fb = fb; e->head = head; e->s = s; e->t0 = mach_absolute_time(); e->target = nmxSurfaceNumber(s, "NMXPending");
++    e->gen = __atomic_add_fetch(&gNmxSettleGen, 1, __ATOMIC_ACQ_REL);   // gfx-trails: cancels the idle check of the previous frame
+     if (gNmxGpuRot) nmxGpuRotNote(fb, head, s);   // gfx-gpurot: WindowServer's context (companion lookups)
+     __atomic_store_n(&e->busy, 1, __ATOMIC_RELEASE);
+     thread_call_enter(e->call);
+@@ -3891,6 +4000,17 @@
+ NVACCEL_CNT(nmxaccel_direct_us,       gCntNmxDirectUs,      "1.0.18: total microseconds in direct flips (flush + flip)");
+ NVACCEL_CNT(nmxaccel_direct_flush_us, gCntNmxDirectFlushUs, "1.0.18: total microseconds flushing surfaces for direct flips");
+ 
++static int nmxaccel_direct_rearm_sysctl SYSCTL_HANDLER_ARGS
++{
++    int v = 0;
++    int err = sysctl_handle_int(oidp, &v, 0, req);
++    if (err || req->newptr == 0) return err;
++    if (v != 1) return EINVAL;
++    OSCompareAndSwap(0, 1, &gNmxDirectRearmReq);
++    return 0;
++}
++SYSCTL_PROC(_debug, OID_AUTO, nmxaccel_direct_rearm, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED, nullptr, 0, nmxaccel_direct_rearm_sysctl, "I",
++            "gfx-gpurot 2: write 1 = NMXGPU (1.0.24+) turns direct scan-out back on after a failed/slow commit, at the next companion flip");
+ static int nmxaccel_gpu_rotate_sysctl SYSCTL_HANDLER_ARGS
+ {
+     int v = gNmxGpuRot;
+@@ -3923,6 +4043,7 @@
+         if (PE_parse_boot_argn("meowxe3-gpu-rotate", &g, sizeof g)) gNmxGpuRot = (g == 1) ? 1 : 0;
+         IOLockLock(gNmxRotLock); nmxGpuRotPublishInfo(); IOLockUnlock(gNmxRotLock);
+         sysctl_register_oid(&sysctl__debug_nmxaccel_gpu_rotate); sysctl_register_oid(&sysctl__debug_nmxaccel_gpu_rotate_info);
++        sysctl_register_oid(&sysctl__debug_nmxaccel_direct_rearm);
+         sysctl_register_oid(&sysctl__debug_nmxaccel_gpu_rotate_flips); sysctl_register_oid(&sysctl__debug_nmxaccel_gpu_rotate_nocomp);
+         sysctl_register_oid(&sysctl__debug_nmxaccel_gpu_rotate_stale); sysctl_register_oid(&sysctl__debug_nmxaccel_gpu_rotate_refused);
+         sysctl_register_oid(&sysctl__debug_nmxaccel_gpu_rotate_lookups); sysctl_register_oid(&sysctl__debug_nmxaccel_gpu_rotate_lookup_fail);
