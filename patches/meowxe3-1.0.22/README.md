@@ -42,3 +42,17 @@ Rollback: `~/sbtest/deploy42.sh ~/meowxe3-backups/gfx-opt-20261213/staged/NVMTLD
   state p50 1.2-1.4 ms, p99 5-8 ms per frame. Lead for the stutter at video start.
 - MeowXE3GPUClients: mediaanalysisd 265 MB GPU memory right after login.
 - Screen Recording works through Terminal; Accessibility is not granted (no keystrokes/mouse), so the fullscreen toggle and scroll tests did not run.
+
+## 2026-12-14 00:46-00:50 ET: UI animation measurements (1.0.21, NPU 0.2.2 off)
+Tool: ~/sbtest/gui/ds (display stream logger, every WindowServer composite with wall time + dirty area), run from Terminal.
+- QuickTime fullscreen ENTER (ctrl-cmd-F 00:49:27.964): Dock drives the animation (log: progress 0.0->1.0 over ~380 ms, then
+  "Space display finished animating"), so it is not skipped; but WindowServer composited only 24 full-screen frames in ~550 ms,
+  frame gaps 20-56 ms (~35-45 fps on a 120 Hz panel), then partial updates. EXIT: 27 full-screen frames in ~560 ms, gaps 8-49 ms.
+  No CA "synchronize timed out"/"timed out fence" during these toggles. => the animation plays but at a third of the refresh rate.
+- QuickTime AV1 playback (windowed, 30 fps): 29.4 fps, interval p50 33 / p99 40 ms, one 316 ms stall.
+- "Failed to create /var/folders/zz/.../C/nvmtl-mesa for shader cache (Permission denied) - disabling" printed by a Metal process
+  started from Terminal: the Mesa shader disk cache path resolves to the zz (root) folder for some user processes, so those processes
+  recompile every pipeline on first use (hitch on the first run of each animation). To fix in NVMTL: use the caller's own
+  confstr(_CS_DARWIN_USER_CACHE_DIR).
+- X2 dropped right after a spindump of WindowServer (00:50 ET); it also dropped 13:46 ET on 12-13 about a minute after a spindump on
+  1.0.22. Stackshot under MeowXE3 is now a suspect; avoid spindump until checked.
