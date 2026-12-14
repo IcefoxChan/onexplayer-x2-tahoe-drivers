@@ -28,3 +28,17 @@ Rollback: `~/sbtest/deploy42.sh ~/meowxe3-backups/gfx-opt-20261213/staged/NVMTLD
   GPU alloc benchmark on 1.0.22 (pb big + spindump; pb stress). The NPU worker was also active both times, so not yet attributed.
 - Rollback started: /Library/Extensions/MeowXE3.kext is 1.0.21 again (bad copy in ~/meowxe3-backups/bad-1.0.22), but kmutil load
   refuses (rc 27, needs System Settings approval again), so the AuxKC still holds 1.0.22 until the user approves and kmutil load reruns.
+
+## 2026-12-13 23:27-23:42 ET: bisect on 1.0.21 (NPU idle) + first GUI probes
+- MeowXE3 1.0.21, MeowNPU 0.2.1 loaded but off (no meownpu-ctl run). 3 rounds of the same benchmarks that preceded the two 1.0.22
+  reboots (pb stress pool on/off, pb big, pb loops) from 23:27:15 to 23:30:26 ET, plus 2x (pb big + spindump) at 23:31: NO reboot.
+  stress: 69,952 / 92,944 / 63,472 frames pool-on and 15,784 / 12,752 / 10,832 pool-off, CORRUPT 0 in all runs.
+  1.0.21 pool-off create p50/p95 ms: 2560x1600 4.31-6.20 / 7.29-9.09, 1920x1200 2.41-4.09 / 3.95-5.89, 3840x256 1.24-2.07 / 2.24-2.98
+  (1.0.22 measured 4.61/8.34, 3.07/5.11, 1.33/2.40: inside 1.0.21's run-to-run spread, so the 1.0.22 gain is noise).
+- WindowServer: ~57 "Invalid display 0x1e0288c0" per minute after login; CoreAnimation "synchronize timed out ... req rN" and
+  "timed out fence" errors (WindowServer waited for a client context's commit/fence and gave up: synchronized transactions such as
+  fullscreen / resize transitions then snap instead of animating). Lead for the missing animations.
+- AV1 hw decode (AVAssetReader, 1080x1920 30 fps): first frame 4.9 s in a fresh process (decoder cold load), 0.44 s warm; steady
+  state p50 1.2-1.4 ms, p99 5-8 ms per frame. Lead for the stutter at video start.
+- MeowXE3GPUClients: mediaanalysisd 265 MB GPU memory right after login.
+- Screen Recording works through Terminal; Accessibility is not granted (no keystrokes/mouse), so the fullscreen toggle and scroll tests did not run.
