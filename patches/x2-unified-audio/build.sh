@@ -19,10 +19,12 @@ for f in denoise rnn pitch kiss_fft celt_lpc nnet nnet_default parse_lpcnet_weig
   clang $CFL -I$SRC/rnnoise-0.2/include -I$RN -c $RN/$f.c -o "$B/obj/rn_$f.o"; OBJS="$OBJS $B/obj/rn_$f.o"; done
 for f in kiss_fft kiss_fftr; do
   clang $CFL -DFLOATING_POINT -DUSE_KISS_FFT -DEXPORT= -I$SP/include -I$SP/libspeexdsp -c $SP/libspeexdsp/$f.c -o "$B/obj/sp_$f.o"; OBJS="$OBJS $B/obj/sp_$f.o"; done
-clang $CFL -DFLOATING_POINT -DUSE_KISS_FFT -I$SP/include -I$SP/libspeexdsp -I$ORT/include -c "$D/dtln.c" -o "$B/obj/dtln.o"
+# NPU=dir with meownpu_rt.h, meownpu_rt.o, libnpu_elf.a (meownpu-rt, built on the Mac host) enables --npu-denoise (DTLN on the Intel NPU)
+NPUDEF=""; NPULIB=""; if [ -n "$NPU" ]; then NPUDEF="-DX2_NPU -I$NPU"; NPULIB="$NPU/meownpu_rt.o $NPU/libnpu_elf.a -framework IOKit"; fi
+clang $CFL $NPUDEF -DFLOATING_POINT -DUSE_KISS_FFT -I$SP/include -I$SP/libspeexdsp -I$ORT/include -c "$D/dtln.c" -o "$B/obj/dtln.o"
 clang++ $CFL -std=c++17 -I$WAP/include/webrtc-audio-processing-2 -I$ABSLINC -DWEBRTC_POSIX -DWEBRTC_MAC -c "$D/aec3.cc" -o "$B/obj/aec3.o"
 clang $CFL -I$SRC/rnnoise-0.2/include -c "$D/x2-mic-denoise.c" -o "$B/obj/main.o"
-clang++ $CFL -o "$B/x2-mic-denoise" "$B/obj/main.o" "$B/obj/aec3.o" "$B/obj/dtln.o" $OBJS $WAP/lib/libwebrtc-audio-processing-2.a $ABSL/libabsl_*.a \
+clang++ $CFL -o "$B/x2-mic-denoise" "$B/obj/main.o" "$B/obj/aec3.o" "$B/obj/dtln.o" $OBJS $WAP/lib/libwebrtc-audio-processing-2.a $ABSL/libabsl_*.a $NPULIB \
   -L$ORT/lib -lonnxruntime -Wl,-rpath,/usr/local/lib/x2audio -framework CoreAudio -framework CoreFoundation -framework Foundation
 codesign -f -s - -i x2-mic-denoise-55554944969c9e8dc9ff320d9dcead64cc235f28 "$B/x2-mic-denoise"
 # HAL plug-ins (BlackHole 6008d29, GPL-3, renamed). Each bundle = one visible single-direction device + one hidden twin

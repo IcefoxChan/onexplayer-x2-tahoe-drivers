@@ -220,3 +220,31 @@ Test script: warm-run.sh <log> <cycles>.
 
 The mic denoise (DTLN), AEC3 and speaker EQ stay on the CPU. Running DTLN on the NPU needs a VPUX ELF loader + command buffer / job submission runtime (JSM job queue, doorbells, VPU-side buffer mapping) on top of MeowNPU, estimated 2–4k lines. The DTLN blobs are already compiled offline for NPU5010 (model_128_{1,2}_5010.blob on N5). The EQ (a few biquads) is not worth moving. With x2-mic-denoise 3.1 on-demand gating the idle cost is already 0.12% of a core; capture-active ~9% (AEC3 + RNNoise). The --npu-wake hook in x2-mic-denoise stays off until there is inference to run; with 0.2.3 it can use wake/sleepwarm (1.4 ms) instead of a 140 ms cold boot.
 
+
+
+## 0.3.x — NPU inference runtime (2026-12-14, MeowNPU 0.3.2 live on X2)
+
+DTLN-aec 128 now runs on the NPU5010 under macOS: kext job submission + userland ELF loader.
+
+Kernel (MeowNPU 0.3.2, m2/):
+- user MMU context SSID 2 (own page table, CD without the A bit, like ivpu user contexts)
+- BoAlloc(size, type) -> handle + NPU VA (fw -> 0x1_0000_0000, shave -> 0x8000_0000, dma -> 0x2_0000_0000, as ivpu_gem ranges for 50xx), mapped to the client with IOConnectMapMemory64(type = handle), write-combined; BoFreeAll / client close unmaps + TLBI_NH_ASID
+- OS-scheduler job queue (ivpu_job.c): 4 KiB global jobq, JSM REGISTER_DB (db 1, ssid 2) on first submit, Submit pushes vpu_job_queue_entry + doorbell; JobWait drains the IPC FIFO for JOB_DONE (JOB_RET channel), sleeping on the command gate until the MSI (2 ms poll tick fallback)
+- Debug selector (last IPC rc/resp, last 8 IPC messages, jobq head/tail, MMU event queue)
+- user client type 1 = unprivileged inference client (no boot/cold sleep/flags/quiesce)
+- 0.3.1 fix: ipcSendRecv copied only 8 payload bytes (register_db lost jobq_base/size/ssid)
+
+Userland (rt/): meownpu-rt = npu_compiler_elf HostParsedInference (from intel/linux-npu-driver third_party, built for macOS) + BufferManager over BoAlloc + UMD command buffer layout (CommandHeader: ctx save area, fence, vpu_cmd_buffer_header, VPU_CMD_INFERENCE_EXECUTE + VPU_CMD_FENCE_SIGNAL, job cmd API 4.15 = fw), NNRT/MI 11.13 from the fw header. C API in meownpu_rt.h.
+
+Measurements on X2 (blobs model_128_{1,2}_5010.blob, compat "npu=5010;t=3;mi=11.13"):
+
+| | result |
+|---|---|
+| milestone 1, 64 blocks vs OpenVINO CPU fp32, reference states | 0 fails; mask SNR 39.5 dB (maxabs 0.053), m1 state 52.4 dB, m2 output 44.6 dB (maxabs 3.5e-4), m2 state 69.8 dB |
+| latency per 8 ms hop (2 jobs), spin wait (0.3.1) | 0.50 ms avg, CPU 7.65 % of a core |
+| latency per 8 ms hop, irq wait (0.3.2) | 0.81 ms avg (single job ~0.4 ms), 1.1 ms in the paced loop, max 1.8 ms; CPU 2.19 % of a core (test loop) |
+| CPU path (ORT 1.20.1, 1 thread), same pacing | 0.71 ms compute per hop, 6.8 % of a core (dtln-cpu-bench) |
+| dtln.c closed loop 20 s, CPU vs NPU (dtln-npu-ab) | CPU 16.4 % vs NPU 4.5 % of a core; 5000 jobs 0 fails, 3 warm sleep/wake cycles; output SNR 33.2 dB vs CPU (max diff 0.0028, -51 dBFS) |
+| fallback: NPU cold-slept mid-stream | job error -> NPU disabled, CPU continues seamlessly (853 blocks on ORT, output still 34 dB vs CPU) |
+
+Known: the first cold boot right after a host reboot failed once (stage 41 boot-msg timeout); a retry boots. x2-mic-denoise retries 3x.

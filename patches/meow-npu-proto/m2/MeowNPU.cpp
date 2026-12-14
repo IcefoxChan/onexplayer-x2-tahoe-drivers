@@ -38,6 +38,12 @@
 #define VPU_IPC_CHAN_GEN_CMD 10
 #endif
 #define D0I3_MSG_TIMEOUT_MS 500
+#ifndef VPU_IPC_CHAN_JOB_RET
+#define VPU_IPC_CHAN_JOB_RET 11
+#endif
+#define USER_SSID MEOWNPU_USER_SSID
+#define USER_DB_ID 1
+#define kMaxUbo 256
 #define ITF_FIREWALL_VIOLATION_MASK ((REG_FLD(VPU_37XX_HOST_SS_FW_SOC_IRQ_EN, CSS_ROM_CMX)) | (REG_FLD(VPU_37XX_HOST_SS_FW_SOC_IRQ_EN, CSS_DBG)) | (REG_FLD(VPU_37XX_HOST_SS_FW_SOC_IRQ_EN, CSS_CTRL)) | (REG_FLD(VPU_37XX_HOST_SS_FW_SOC_IRQ_EN, DEC400)) | (REG_FLD(VPU_37XX_HOST_SS_FW_SOC_IRQ_EN, MSS_NCE)) | (REG_FLD(VPU_37XX_HOST_SS_FW_SOC_IRQ_EN, MSS_MBI)) | (REG_FLD(VPU_37XX_HOST_SS_FW_SOC_IRQ_EN, MSS_MBI_CMX)))
 #define ICB_0_IRQ_MASK ((REG_FLD(VPU_37XX_HOST_SS_ICB_STATUS_0, HOST_IPC_FIFO_INT)) | (REG_FLD(VPU_37XX_HOST_SS_ICB_STATUS_0, MMU_IRQ_0_INT)) | (REG_FLD(VPU_37XX_HOST_SS_ICB_STATUS_0, MMU_IRQ_1_INT)) | (REG_FLD(VPU_37XX_HOST_SS_ICB_STATUS_0, MMU_IRQ_2_INT)) | (REG_FLD(VPU_37XX_HOST_SS_ICB_STATUS_0, NOC_FIREWALL_INT)) | (REG_FLD(VPU_37XX_HOST_SS_ICB_STATUS_0, CPU_INT_REDIRECT_0_INT)) | (REG_FLD(VPU_37XX_HOST_SS_ICB_STATUS_0, CPU_INT_REDIRECT_1_INT)))
 #define ICB_1_IRQ_MASK ((REG_FLD(VPU_37XX_HOST_SS_ICB_STATUS_1, CPU_INT_REDIRECT_2_INT)) | (REG_FLD(VPU_37XX_HOST_SS_ICB_STATUS_1, CPU_INT_REDIRECT_3_INT)) | (REG_FLD(VPU_37XX_HOST_SS_ICB_STATUS_1, CPU_INT_REDIRECT_4_INT)))
@@ -176,6 +182,12 @@ public:
     IOReturn cmdSleepWarm();
     IOReturn cmdWake();
     u64 warmEntry = 0; u64 lastWakeNs = 0, lastSleepWarmNs = 0, warmSleepAtNs = 0; u32 warmCount = 0;
+    IOReturn boAlloc(u64 size, u32 type, u64 *handle, u64 *vpu);
+    IOReturn boFreeAll();
+    IOReturn submit(u64 cmdVpu, u64 *jobId);
+    IOReturn jobWait(u32 jobId, u32 timeoutUs, u64 *status, u64 *waitNs, u64 *evtq);
+    IOMemoryDescriptor *boMemory(u32 handle);
+    void *boClient = nullptr;
     u32 sleepFlags = 0; // kMeowFlagSleep* (test switches, default 0)
     void systemWillShutdown(IOOptionBits specifier) override;
     IOReturn setPowerState(unsigned long state, IOService *dev) override;
@@ -195,7 +207,17 @@ private:
     NpuBo cdtab{}, strtab{}, cmdq{}, evtq{}, bp{}, fwver{}, fwmem{}, logCrit{}, logVerb{}, shaveNN{}, ipcTx{}, ipcRx{};
     enum { kMaxPt = 160 };
     NpuBo pt[kMaxPt]{}; u32 ptCount = 0;
-    NpuBo *gPgd = nullptr, *rPgd = nullptr;
+    NpuBo *gPgd = nullptr, *rPgd = nullptr, *uPgd = nullptr;
+    NpuBo ubo[kMaxUbo]{}; u32 uboCount = 0; u64 uNext[3] = {0x80000000ull, 0x100000000ull, 0x200000000ull};
+    NpuBo jobq{}; bool dbReg = false; u32 jobNext = 1, doneId = 0, doneStatus = 0, jobsDone = 0, jobsSubmitted = 0;
+    void ipcDrain();
+    bool jobWaiting = false;
+    void msgLog(u32 ch, const vpu_jsm_msg *m);
+    int lastIpcRc = 0; u32 lastIpcType = 0, lastRespType = 0, lastRespResult = 0, msgCount = 0; MeowNPUMsgLog msgs[8]{};
+public:
+    void cmdDebug(MeowNPUDebug *d);
+private:
+    void tlbInvUser();
     u32 cmdqProd = 0, cmdqCons = 0;
     u64 globalNext = RANGE_GLOBAL_START;
 
@@ -212,6 +234,7 @@ private:
     NpuBo *allocPt();
     bool mapPage(NpuBo *pgd, u64 va, u64 pa, u64 flags);
     bool mapBo(NpuBo *pgd, NpuBo *b, u64 va, bool ro);
+    void unmapPage(NpuBo *pgd, u64 va);
     bool globalBo(NpuBo *b, u64 size);
     int wpDrive(bool enable);
     int d0i3Drive(bool enable);
@@ -241,13 +264,16 @@ OSDefineMetaClassAndStructors(MeowNPU, IOService)
 class MeowNPUUserClient : public IOUserClient {
     OSDeclareDefaultStructors(MeowNPUUserClient)
 public:
-    MeowNPU *owner = nullptr; task_t task = nullptr;
+    MeowNPU *owner = nullptr; task_t task = nullptr; UInt32 ucType = 0;
     bool initWithTask(task_t t, void *sid, UInt32 type) override;
     bool start(IOService *provider) override;
     IOReturn clientClose() override;
+    IOReturn clientMemoryForType(UInt32 type, IOOptionBits *options, IOMemoryDescriptor **memory) override;
     IOReturn externalMethod(uint32_t sel, IOExternalMethodArguments *a, IOExternalMethodDispatch *d, OSObject *target, void *ref) override;
 };
 OSDefineMetaClassAndStructors(MeowNPUUserClient, IOUserClient)
+static IOReturn gBoFreeAll(OSObject *o, void *, void *, void *, void *);
+static IOReturn gBoMem(OSObject *o, void *h, void *out, void *, void *);
 
 static u64 nowNs() { u64 t; absolutetime_to_nanoseconds(mach_absolute_time(), &t); return t; }
 
@@ -287,6 +313,15 @@ bool MeowNPU::mapPage(NpuBo *pgd, u64 va, u64 pa, u64 flags) {
     }
     ((volatile u64 *)lvl->va)[PTE_IDX(va)] = pa | ENTRY_MAPPED | flags;
     return true;
+}
+void MeowNPU::unmapPage(NpuBo *pgd, u64 va) {
+    NpuBo *lvl = pgd; const u32 idx[3] = { (u32)PGD_IDX(va), (u32)PUD_IDX(va), (u32)PMD_IDX(va) };
+    for (int i = 0; i < 3; i++) {
+        volatile u64 *e = (volatile u64 *)lvl->va + idx[i];
+        if (!(*e & 1)) return;
+        lvl = findPt(pt, ptCount, *e & 0x000FFFFFFFFFF000ULL); if (!lvl) return;
+    }
+    ((volatile u64 *)lvl->va)[PTE_IDX(va)] = 0;
 }
 bool MeowNPU::mapBo(NpuBo *pgd, NpuBo *b, u64 va, bool ro) {
     b->vpu = va;
@@ -430,11 +465,11 @@ int MeowNPU::mmuSync() {
     }
     cmdqCons = cmdqProd; return 0;
 }
-void MeowNPU::cdSet(u32 ssid, u64 pgdPa) {
+void MeowNPU::cdSet(u32 ssid, u64 pgdPa) { // A (abort on fault) only for global/reserved, like ivpu_mmu_cdtab_entry_set
     volatile u64 *e = (volatile u64 *)(cdtab.va + ssid * IVPU_MMU_CDTAB_ENT_SIZE);
     u64 cd0 = FIELD_PREP(IVPU_MMU_CD_0_TCR_T0SZ, IVPU_MMU_T0SZ_48BIT) | FIELD_PREP(IVPU_MMU_CD_0_TCR_IPS, IVPU_MMU_IPS_48BIT) |
               FIELD_PREP(IVPU_MMU_CD_0_ASID, ssid) | IVPU_MMU_CD_0_TCR_EPD1 | IVPU_MMU_CD_0_AA64 | IVPU_MMU_CD_0_R | IVPU_MMU_CD_0_ASET |
-              IVPU_MMU_CD_0_A | IVPU_MMU_CD_0_V; // ssid 0/1 are global/reserved -> A set
+              (ssid <= 1 ? IVPU_MMU_CD_0_A : 0) | IVPU_MMU_CD_0_V;
     e[1] = pgdPa & IVPU_MMU_CD_1_TTB0_MASK; e[2] = 0; e[3] = 0x0000000000007444ULL;
     __asm__ volatile("sfence" ::: "memory");
     e[0] = cd0;
@@ -482,7 +517,7 @@ int MeowNPU::mmuInit() {
     if (mmuCmd(FIELD_PREP(IVPU_MMU_CMD_OPCODE, CMD_CFGI_ALL), FIELD_PREP(IVPU_MMU_CMD_CFGI_1_RANGE, 0x1f)) ||
         mmuCmd(FIELD_PREP(IVPU_MMU_CMD_OPCODE, CMD_TLBI_NSNH_ALL), 0) || mmuSync()) return -10;
     // global (ssid 0) + reserved (ssid 1) contexts, then CFGI_ALL + SYNC (cdtab_entry_set with mmu on)
-    cdSet(0, paOf(gPgd, 0)); cdSet(1, paOf(rPgd, 0));
+    cdSet(0, paOf(gPgd, 0)); cdSet(1, paOf(rPgd, 0)); if (uPgd) cdSet(USER_SSID, paOf(uPgd, 0));
     if (mmuCmd(FIELD_PREP(IVPU_MMU_CMD_OPCODE, CMD_CFGI_ALL), FIELD_PREP(IVPU_MMU_CMD_CFGI_1_RANGE, 0x1f)) || mmuSync()) return -11;
     return 0;
 }
@@ -605,7 +640,7 @@ int MeowNPU::ipcSendRecv(u32 type, u32 respType, const vpu_ipc_msg_payload_query
     tx->ipc.data_size = sizeof(vpu_jsm_msg);
     tx->ipc.channel = (u16)chan; tx->ipc.src_node = 0; tx->ipc.dst_node = 1; tx->ipc.status = IVPU_IPC_HDR_ALLOCATED;
     tx->jsm.type = type; tx->jsm.status = VPU_JSM_MSG_ALLOCATED;
-    if (pl) bcopy(pl, &tx->jsm.payload, sizeof(*pl));
+    if (pl) bcopy(pl, &tx->jsm.payload, sizeof(tx->jsm.payload)); // 0.3.0: whole payload union (was 8 bytes: register_db lost its jobq fields)
     u32 id = ++reqId; tx->jsm.request_id = id;
     __asm__ volatile("sfence" ::: "memory");
     wv(VPU_40XX_CPU_SS_TIM_IPC_FIFO, txVpu); // ivpu_hw_ip_ipc_tx_set
@@ -619,13 +654,15 @@ int MeowNPU::ipcSendRecv(u32 type, u32 respType, const vpu_ipc_msg_payload_query
             vpu_jsm_msg *m = (vpu_jsm_msg *)rxPtr(&ipcRx, hdr->data_addr, sizeof(vpu_jsm_msg));
             bool match = m && hdr->channel == chan && m->request_id == id;
             if (match) bcopy(m, resp, sizeof(*resp));
+            if (m && hdr->channel == VPU_IPC_CHAN_JOB_RET && m->type == VPU_JSM_MSG_JOB_DONE) { doneId = m->payload.job_done.job_id; doneStatus = m->payload.job_done.job_status; jobsDone++; }
             if (m) m->status = VPU_JSM_MSG_FREE;
             hdr->status = IVPU_IPC_HDR_FREE;
-            if (match) { tx->ipc.status = IVPU_IPC_HDR_FREE; return resp->type == respType ? 0 : -3; }
+            if (m) msgLog(hdr->channel, m);
+            if (match) { tx->ipc.status = IVPU_IPC_HDR_FREE; lastIpcType = type; lastRespType = resp->type; lastRespResult = resp->result; lastIpcRc = resp->type == respType ? 0 : -3; return lastIpcRc; }
         }
         IODelay(50);
     }
-    return -1;
+    lastIpcType = type; lastIpcRc = -1; return -1;
 }
 
 // ---- interrupts ----
@@ -644,6 +681,7 @@ void MeowNPU::interruptOccurred(IOInterruptEventSource *, int) {
         LOGN("irq: BTRS status 0x%x", bs);
     }
     u32 is = rv(VPU_37XX_HOST_SS_ICB_STATUS_0) & ICB_0_IRQ_MASK;
+    if (is & VPU_37XX_HOST_SS_ICB_STATUS_0_HOST_IPC_FIFO_INT_MASK) { ipcDrain(); if (jobWaiting) gate->commandWakeup(&doneId, false); }
     if (is) { wv(VPU_37XX_HOST_SS_ICB_CLEAR_0, is); if (is & ~VPU_37XX_HOST_SS_ICB_STATUS_0_HOST_IPC_FIFO_INT_MASK) LOGN("irq: ICB0 0x%x gerror 0x%x", is, rv(IVPU_MMU_REG_GERROR)); }
     wb(VPU_HW_BTRS_LNL_GLOBAL_INT_MASK, 0);
 }
@@ -713,7 +751,10 @@ void MeowNPU::freeAll() {
     NpuBo *all[] = {&cdtab, &strtab, &cmdq, &evtq, &bp, &fwver, &fwmem, &logCrit, &logVerb, &shaveNN, &ipcTx, &ipcRx};
     for (NpuBo *b : all) freeBo(b);
     for (u32 i = 0; i < ptCount; i++) freeBo(&pt[i]);
-    ptCount = 0; gPgd = rPgd = nullptr; globalNext = RANGE_GLOBAL_START;
+    for (u32 i = 0; i < uboCount; i++) freeBo(&ubo[i]);
+    uboCount = 0; uNext[0] = 0x80000000ull; uNext[1] = 0x100000000ull; uNext[2] = 0x200000000ull;
+    freeBo(&jobq); dbReg = false;
+    ptCount = 0; gPgd = rPgd = uPgd = nullptr; globalNext = RANGE_GLOBAL_START;
 }
 IOReturn MeowNPU::cmdSleep() {
     if (state == kMeowStateOff) return kIOReturnSuccess;
@@ -748,7 +789,7 @@ IOReturn MeowNPU::cmdBoot(mach_vm_address_t uaddr, u64 len, task_t task) {
     pci->setBusMasterEnable(true);
     state = kMeowStatePowered;
     if ((r = powerUp())) { errCode = (u32)r; goto fail; }
-    STAGE(20); gPgd = allocPt(); rPgd = allocPt(); if (!gPgd || !rPgd) { r = -1; errCode = 1; goto fail; }
+    STAGE(20); gPgd = allocPt(); rPgd = allocPt(); uPgd = allocPt(); if (!gPgd || !rPgd || !uPgd) { r = -1; errCode = 1; goto fail; }
     STAGE(21); if ((r = mmuInit())) { errCode = (u32)r; goto fail; }
     STAGE(30); if ((r = fwParseAndSetup(f, len))) { errCode = (u32)r; goto fail; }
     STAGE(40); if ((r = bootFw(((const vpu_firmware_header *)f)->entry_point))) { errCode = (u32)r; goto fail; }
@@ -813,15 +854,21 @@ void MeowNPU::stop(IOService *provider) {
     IOService::stop(provider);
 }
 IOReturn MeowNPU::newUserClient(task_t owningTask, void *securityID, UInt32 type, IOUserClient **handler) {
-    if (IOUserClient::clientHasPrivilege(securityID, kIOClientPrivilegeAdministrator) != kIOReturnSuccess) return kIOReturnNotPrivileged;
+    // type 0: admin (root) full control. type 1 (0.3.0): unprivileged inference client (status, warm sleep/wake, BO/submit/wait only).
+    if (type != 1 && IOUserClient::clientHasPrivilege(securityID, kIOClientPrivilegeAdministrator) != kIOReturnSuccess) return kIOReturnNotPrivileged;
     MeowNPUUserClient *uc = OSTypeAlloc(MeowNPUUserClient);
     if (!uc) return kIOReturnNoMemory;
     if (!uc->initWithTask(owningTask, securityID, type) || !uc->attach(this) || !uc->start(this)) { uc->detach(this); uc->release(); return kIOReturnError; }
     *handler = uc; return kIOReturnSuccess;
 }
-bool MeowNPUUserClient::initWithTask(task_t t, void *sid, UInt32 type) { if (!IOUserClient::initWithTask(t, sid, type)) return false; task = t; return true; }
+bool MeowNPUUserClient::initWithTask(task_t t, void *sid, UInt32 type) { if (!IOUserClient::initWithTask(t, sid, type)) return false; task = t; ucType = type; return true; }
 bool MeowNPUUserClient::start(IOService *provider) { owner = OSDynamicCast(MeowNPU, provider); return owner && IOUserClient::start(provider); }
-IOReturn MeowNPUUserClient::clientClose() { terminate(); return kIOReturnSuccess; }
+IOReturn MeowNPUUserClient::clientClose() { if (owner && owner->gate && owner->boClient == this) { owner->gate->runAction(gBoFreeAll); owner->boClient = nullptr; } terminate(); return kIOReturnSuccess; }
+IOReturn MeowNPUUserClient::clientMemoryForType(UInt32 type, IOOptionBits *options, IOMemoryDescriptor **memory) {
+    if (!owner || !owner->gate || owner->boClient != this) return kIOReturnNotPermitted;
+    IOMemoryDescriptor *md = nullptr; owner->gate->runAction(gBoMem, (void *)(uintptr_t)type, &md);
+    if (!md) return kIOReturnBadArgument;
+    md->retain(); *memory = md; *options = 0; return kIOReturnSuccess; }
 struct BootArgs { MeowNPU *o; mach_vm_address_t a; u64 l; task_t t; };
 static IOReturn gBoot(OSObject *, void *p, void *, void *, void *) { BootArgs *b = (BootArgs *)p; return b->o->cmdBoot(b->a, b->l, b->t); }
 static IOReturn gPing(OSObject *o, void *p, void *, void *, void *) { return ((MeowNPU *)o)->cmdPing((MeowNPUPing *)p); }
@@ -874,12 +921,122 @@ fail:
     warmEntry = 0;
     return kIOReturnIOError;
 }
+// ---- 0.3.0 inference: user context (SSID 2), buffer objects, OS-scheduler job queue (ivpu_job.c) ----
+void MeowNPU::ipcDrain() {
+    while (REG_GET_FLD(VPU_37XX_HOST_SS_TIM_IPC_FIFO_STAT, FILL_LEVEL, rv(VPU_37XX_HOST_SS_TIM_IPC_FIFO_STAT))) {
+        u32 a = rv(VPU_37XX_HOST_SS_TIM_IPC_FIFO_ATM);
+        if (a == 0xffffffffu) return;
+        ivpu_ipc_hdr *hdr = (ivpu_ipc_hdr *)rxPtr(&ipcRx, a, sizeof(ivpu_ipc_hdr));
+        if (!hdr) continue;
+        vpu_jsm_msg *m = (vpu_jsm_msg *)rxPtr(&ipcRx, hdr->data_addr, sizeof(vpu_jsm_msg));
+        if (m && hdr->channel == VPU_IPC_CHAN_JOB_RET && m->type == VPU_JSM_MSG_JOB_DONE) { doneId = m->payload.job_done.job_id; doneStatus = m->payload.job_done.job_status; jobsDone++; }
+        if (m) msgLog(hdr->channel, m);
+        if (m) m->status = VPU_JSM_MSG_FREE;
+        hdr->status = IVPU_IPC_HDR_FREE;
+    }
+}
+void MeowNPU::tlbInvUser() {
+    if (state != kMeowStateBooted) return; // warm wake / cold boot re-run CFGI_ALL + TLBI_NSNH_ALL
+    mmuCmd(FIELD_PREP(IVPU_MMU_CMD_OPCODE, 0x11 /* CMD_TLBI_NH_ASID */) | ((u64)USER_SSID << 48), 0); mmuSync();
+}
+IOReturn MeowNPU::boAlloc(u64 size, u32 type, u64 *handle, u64 *vpu) {
+    if (state != kMeowStateBooted && state != kMeowStateWarmSleep) return kIOReturnNotReady;
+    if (!uPgd || type > kMeowBoDma || !size || size > (64ull << 20)) return kIOReturnBadArgument;
+    if (uboCount >= kMaxUbo) return kIOReturnNoResources;
+    NpuBo *b = &ubo[uboCount];
+    if (!allocBo(b, size, false)) return kIOReturnNoMemory;
+    static const u32 kRange[3] = {1, 0, 2}; // fw -> user range 0x1_0000_0000, shave -> 0x8000_0000 (ivpu_gem: HIGH_MEM/SHAVE), dma -> 0x2_0000_0000
+    u32 ri = kRange[type]; u64 va = uNext[ri]; uNext[ri] += (b->size + 0xffff) & ~0xffffull;
+    if (!mapBo(uPgd, b, va, false)) { freeBo(b); return kIOReturnNoResources; }
+    *handle = uboCount++; *vpu = va;
+    return kIOReturnSuccess;
+}
+IOReturn MeowNPU::boFreeAll() {
+    if (!uboCount) return kIOReturnSuccess;
+    if (jobsSubmitted != jobsDone && state == kMeowStateBooted) LOGN("bo: free with %u jobs in flight", jobsSubmitted - jobsDone);
+    for (u32 i = 0; i < uboCount; i++) { // clear PTEs (tables stay), then drop memory
+        NpuBo *b = &ubo[i];
+        for (u64 off = 0; off < b->size; off += 4096) unmapPage(uPgd, b->vpu + off);
+        freeBo(b);
+    }
+    uboCount = 0; uNext[0] = 0x80000000ull; uNext[1] = 0x100000000ull; uNext[2] = 0x200000000ull;
+    tlbInvUser();
+    return kIOReturnSuccess;
+}
+IOMemoryDescriptor *MeowNPU::boMemory(u32 h) { return h < uboCount ? ubo[h].md : nullptr; }
+IOReturn MeowNPU::submit(u64 cmdVpu, u64 *jobId) {
+    if (state != kMeowStateBooted) return kIOReturnNotReady;
+    if (!dbReg) {
+        if (!jobq.md) { if (!globalBo(&jobq, 4096)) return kIOReturnNoMemory; }
+        vpu_job_queue *q = (vpu_job_queue *)jobq.va; bzero(q, 4096); q->header.engine_idx = VPU_ENGINE_COMPUTE;
+        __asm__ volatile("sfence" ::: "memory");
+        vpu_jsm_msg req = {}; req.payload.register_db.db_idx = USER_DB_ID; req.payload.register_db.jobq_base = jobq.vpu;
+        req.payload.register_db.jobq_size = 4096; req.payload.register_db.host_ssid = USER_SSID;
+        vpu_jsm_msg resp = {};
+        int r = ipcSendRecv(VPU_JSM_MSG_REGISTER_DB, VPU_JSM_MSG_REGISTER_DB_DONE, (const vpu_ipc_msg_payload_query_engine_hb *)&req.payload, &resp, VPU_IPC_CHAN_ASYNC_CMD);
+        if (r) { LOGN("submit: REGISTER_DB failed %d resp 0x%x", r, resp.type); return kIOReturnIOError; }
+        dbReg = true; LOGN("submit: doorbell %u registered, jobq 0x%llx ssid %u", USER_DB_ID, jobq.vpu, USER_SSID);
+    }
+    vpu_job_queue *q = (vpu_job_queue *)jobq.va;
+    u32 n = (u32)((4096 - sizeof(vpu_job_queue_header)) / sizeof(union vpu_jobq_slot));
+    u32 tail = q->header.tail, next = (tail + 1) % n;
+    if (next == q->header.head) return kIOReturnBusy;
+    vpu_job_queue_entry *e = &q->slot[tail].job; bzero(e, sizeof(*e));
+    e->batch_buf_addr = cmdVpu; e->job_id = jobNext; e->flags = 0;
+    __asm__ volatile("sfence" ::: "memory");
+    q->header.tail = next;
+    __asm__ volatile("sfence" ::: "memory");
+    wv(VPU_40XX_CPU_SS_DOORBELL_0 + USER_DB_ID * (VPU_40XX_CPU_SS_DOORBELL_1 - VPU_40XX_CPU_SS_DOORBELL_0), VPU_40XX_CPU_SS_DOORBELL_0_SET_MASK);
+    *jobId = jobNext++; jobsSubmitted++;
+    return kIOReturnSuccess;
+}
+IOReturn MeowNPU::jobWait(u32 id, u32 timeoutUs, u64 *status, u64 *waitNs, u64 *evOut) {
+    if (state != kMeowStateBooted) return kIOReturnNotReady;
+    u64 t0 = nowNs(), dl = t0 + (u64)timeoutUs * 1000ull;
+    for (;;) {
+        ipcDrain();
+        if (doneId == id) { *status = doneStatus; *waitNs = nowNs() - t0; *evOut = rv(IVPU_MMU_REG_EVTQ_PROD_SEC); return kIOReturnSuccess; }
+        u64 now = nowNs(); if (now > dl) break;
+        if (irqCount > 2 && !(sleepFlags & 0x100)) { // MSI works: sleep on the gate until JOB_DONE irq (or 2 ms poll tick)
+            u64 until = now + 2000000ull; if (until > dl) until = dl; AbsoluteTime at; nanoseconds_to_absolutetime(until, &at);
+            jobWaiting = true; gate->commandSleep(&doneId, at, THREAD_UNINT); jobWaiting = false;
+        } else IODelay(5);
+    }
+    *status = 0xffffffffull; *waitNs = nowNs() - t0; *evOut = rv(IVPU_MMU_REG_EVTQ_PROD_SEC);
+    u32 *ev = (u32 *)evtq.va;
+    LOGN("job %u timeout: head %u tail %u doneId %u evtq prod 0x%x ev0 %08x %08x %08x %08x %08x %08x", id, ((vpu_job_queue *)jobq.va)->header.head, ((vpu_job_queue *)jobq.va)->header.tail, doneId, (u32)*evOut, ev[0], ev[1], ev[2], ev[3], ev[4], ev[5]);
+    return kIOReturnTimeout;
+}
+void MeowNPU::msgLog(u32 ch, const vpu_jsm_msg *m) {
+    MeowNPUMsgLog *l = &msgs[msgCount++ % 8]; l->chan = ch; l->type = m->type; l->status = m->status; l->request_id = m->request_id; l->result = m->result;
+    bcopy(&m->payload, l->w, sizeof(l->w));
+}
+void MeowNPU::cmdDebug(MeowNPUDebug *d) {
+    bzero(d, sizeof(*d));
+    d->last_ipc_rc = lastIpcRc; d->last_ipc_type = lastIpcType; d->last_resp_type = lastRespType; d->last_resp_result = lastRespResult; d->db_reg = dbReg;
+    if (jobq.va) { d->jobq_head = ((vpu_job_queue *)jobq.va)->header.head; d->jobq_tail = ((vpu_job_queue *)jobq.va)->header.tail; d->jobq_vpu = jobq.vpu; }
+    d->done_id = doneId; d->done_status = doneStatus; d->jobs_done = jobsDone; d->jobs_submitted = jobsSubmitted; d->msg_count = msgCount; d->irq_count = irqCount; d->ubo_count = uboCount;
+    bcopy(msgs, d->msgs, sizeof(msgs));
+    if (state == kMeowStateBooted) { ipcDrain(); d->evtq_prod = rv(IVPU_MMU_REG_EVTQ_PROD_SEC); d->evtq_cons = rv(IVPU_MMU_REG_EVTQ_CONS_SEC); }
+    if (evtq.va) bcopy(evtq.va, d->evt, sizeof(d->evt));
+}
+static IOReturn gDebug(OSObject *o, void *p, void *, void *, void *) { ((MeowNPU *)o)->cmdDebug((MeowNPUDebug *)p); return kIOReturnSuccess; }
+static IOReturn gBoFreeAll(OSObject *o, void *, void *, void *, void *) { return ((MeowNPU *)o)->boFreeAll(); }
+struct UcArgs { MeowNPU *o; IOExternalMethodArguments *a; };
+static IOReturn gBoAlloc(OSObject *o, void *p, void *, void *, void *) { IOExternalMethodArguments *a = (IOExternalMethodArguments *)p;
+    return ((MeowNPU *)o)->boAlloc(a->scalarInput[0], (u32)a->scalarInput[1], &a->scalarOutput[0], &a->scalarOutput[1]); }
+static IOReturn gSubmit(OSObject *o, void *p, void *, void *, void *) { IOExternalMethodArguments *a = (IOExternalMethodArguments *)p;
+    return ((MeowNPU *)o)->submit(a->scalarInput[0], &a->scalarOutput[0]); }
+static IOReturn gJobWait(OSObject *o, void *p, void *, void *, void *) { IOExternalMethodArguments *a = (IOExternalMethodArguments *)p;
+    return ((MeowNPU *)o)->jobWait((u32)a->scalarInput[0], (u32)a->scalarInput[1], &a->scalarOutput[0], &a->scalarOutput[1], &a->scalarOutput[2]); }
+static IOReturn gBoMem(OSObject *o, void *h, void *out, void *, void *) { *(IOMemoryDescriptor **)out = ((MeowNPU *)o)->boMemory((u32)(uintptr_t)h); return kIOReturnSuccess; }
 static IOReturn gSleepWarm(OSObject *o, void *, void *, void *, void *) { return ((MeowNPU *)o)->cmdSleepWarm(); }
 static IOReturn gWake(OSObject *o, void *p, void *, void *, void *) { IOReturn r = ((MeowNPU *)o)->cmdWake(); return r; }
 static IOReturn gSleep(OSObject *o, void *, void *, void *, void *) { return ((MeowNPU *)o)->cmdSleep(); }
 static IOReturn gStatus(OSObject *o, void *p, void *, void *, void *) { ((MeowNPU *)o)->cmdStatus((MeowNPUStatus *)p); return kIOReturnSuccess; }
 IOReturn MeowNPUUserClient::externalMethod(uint32_t sel, IOExternalMethodArguments *a, IOExternalMethodDispatch *, OSObject *, void *) {
     if (!owner || !owner->gate) return kIOReturnNotReady;
+    if (ucType == 1 && (sel == kMeowNPUBoot || sel == kMeowNPUSleep || sel == kMeowNPUFlags || sel == kMeowNPUQuiesce)) return kIOReturnNotPrivileged;
     switch (sel) {
     case kMeowNPUStatus:
         if (a->structureOutputSize < sizeof(MeowNPUStatus)) return kIOReturnBadArgument;
@@ -903,6 +1060,20 @@ IOReturn MeowNPUUserClient::externalMethod(uint32_t sel, IOExternalMethodArgumen
     case kMeowNPUQuiesce: return owner->gate->runAction(gQuiesceUC);
     case kMeowNPUSleepWarm: return owner->gate->runAction(gSleepWarm);
     case kMeowNPUWake: return owner->gate->runAction(gWake);
+    case kMeowNPUBoAlloc:
+        if (a->scalarInputCount != 2 || a->scalarOutputCount < 2) return kIOReturnBadArgument;
+        if (owner->boClient && owner->boClient != this) return kIOReturnExclusiveAccess;
+        owner->boClient = this; a->scalarOutputCount = 2; return owner->gate->runAction(gBoAlloc, a);
+    case kMeowNPUBoFreeAll: if (owner->boClient != this) return kIOReturnNotPermitted; owner->boClient = nullptr; return owner->gate->runAction(gBoFreeAll);
+    case kMeowNPUSubmit:
+        if (owner->boClient != this || a->scalarInputCount != 1 || a->scalarOutputCount < 1) return kIOReturnBadArgument;
+        a->scalarOutputCount = 1; return owner->gate->runAction(gSubmit, a);
+    case kMeowNPUDebug:
+        if (a->structureOutputSize < sizeof(MeowNPUDebug)) return kIOReturnBadArgument;
+        a->structureOutputSize = sizeof(MeowNPUDebug); return owner->gate->runAction(gDebug, a->structureOutput);
+    case kMeowNPUJobWait:
+        if (a->scalarInputCount != 2 || a->scalarOutputCount < 3) return kIOReturnBadArgument;
+        a->scalarOutputCount = 3; return owner->gate->runAction(gJobWait, a);
     }
     return kIOReturnUnsupported;
 }

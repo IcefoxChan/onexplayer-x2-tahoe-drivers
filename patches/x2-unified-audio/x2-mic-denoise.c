@@ -21,6 +21,7 @@
 #include "rnnoise.h"
 int aec3_init(int ns_level,int hpf); void aec3_process(const float*ref,float*mic,int delay_ms); double aec3_erle(void); int aec3_delay(void);
 int dtln_init(const char*m1,const char*m2); int dtln_process(const float*m,const float*r,float*o,int n);
+int dtln_npu_init(const char*b1,const char*b2); void dtln_npu_gate(int on); void dtln_npu_stats(char*b,int n); static int npu_denoise=0;
 
 #define FS 480
 #define SR 48000.0
@@ -262,8 +263,8 @@ static void npu_cmd(const char*c){ if(!npu_wake) return; char b[200]; snprintf(b
 static void cap_start(void){ if(cap_on) return; cap_req_t=mach_absolute_time(); await_mic=1; await_clean=1;
   __atomic_store_n(&cleanRing.r,__atomic_load_n(&cleanRing.w,__ATOMIC_ACQUIRE),__ATOMIC_RELEASE); cleanRS.primed=0;
   OSStatus e1=AudioDeviceStart(g_dout,g_po), e2=AudioDeviceStart(g_di,g_pi); cap_on=1; cap_idle=0; cap_wakes++;
-  last_start_ms=(mach_absolute_time()-cap_req_t)*ticks_ms; fprintf(stderr,"gate: capture ON (device start %.1f ms, rc %d/%d)\n",last_start_ms,(int)e1,(int)e2); npu_cmd("boot"); }
-static void cap_stop(void){ if(!cap_on) return; AudioDeviceStop(g_di,g_pi); AudioDeviceStop(g_dout,g_po); cap_on=0; fprintf(stderr,"gate: capture OFF\n"); npu_cmd("sleep"); }
+  last_start_ms=(mach_absolute_time()-cap_req_t)*ticks_ms; fprintf(stderr,"gate: capture ON (device start %.1f ms, rc %d/%d)\n",last_start_ms,(int)e1,(int)e2); npu_cmd("boot"); if(npu_denoise) dtln_npu_gate(1); }
+static void cap_stop(void){ if(!cap_on) return; AudioDeviceStop(g_di,g_pi); AudioDeviceStop(g_dout,g_po); cap_on=0; fprintf(stderr,"gate: capture OFF\n"); npu_cmd("sleep"); if(npu_denoise) dtln_npu_gate(0); }
 static void play_start(void){ if(play_on||!g_dspk) return; __atomic_store_n(&playRing.r,__atomic_load_n(&playRing.w,__ATOMIC_ACQUIRE),__ATOMIC_RELEASE); playRS.primed=0;
   AudioDeviceStart(g_dhw,g_ph); AudioDeviceStart(g_dspk,g_ps); play_on=1; play_idle=0; play_wakes++; fprintf(stderr,"gate: playback ON\n"); }
 static void play_stop(void){ if(!play_on) return; AudioDeviceStop(g_dspk,g_ps); AudioDeviceStop(g_dhw,g_ph); play_on=0; fprintf(stderr,"gate: playback OFF\n"); }
@@ -290,7 +291,7 @@ int main(int argc,char**argv){
     else if(!strcmp(argv[i],"--m1")&&i+1<argc)m1=argv[++i]; else if(!strcmp(argv[i],"--m2")&&i+1<argc)m2=argv[++i];
     else if(!strcmp(argv[i],"--clean-target")&&i+1<argc)clean_target=atof(argv[++i]); else if(!strcmp(argv[i],"--play-target")&&i+1<argc)play_target=atof(argv[++i]);
     else if(!strcmp(argv[i],"--bypass-dsp"))dsp_bypass=1; else if(!strcmp(argv[i],"--stats")&&i+1<argc)stat_s=atoi(argv[++i]);
-    else if(!strcmp(argv[i],"-v")) verbose=1; else if(!strcmp(argv[i],"--always-on")) gate_on=0; else if(!strcmp(argv[i],"--npu-wake")) npu_wake=1;
+    else if(!strcmp(argv[i],"-v")) verbose=1; else if(!strcmp(argv[i],"--always-on")) gate_on=0; else if(!strcmp(argv[i],"--npu-wake")) npu_wake=1; else if(!strcmp(argv[i],"--npu-denoise")) npu_denoise=1;
     else {fprintf(stderr,"usage: %s [--in N] [--hw N] [--tap-uid U] [--feed-uid U] [--gain dB] [--wet 0..1] [--ch avg|left|right]\n"
       "  [--peq type:f:gain:q]... [--thr dB] [--ratio r] [--makeup dB] [--ceil dBFS] [--bypass-dsp]\n"
       "  [--no-aec3] [--aec3-ns -1..3] [--lead frames] [--delay-hint ms] [--no-dtln] [--dtln-lead frames] [--m1 f --m2 f] [--no-rnnoise]\n"
@@ -302,6 +303,8 @@ int main(int argc,char**argv){
   for(int k=0;k<=LA;k++) lim_gq[k]=1;
   if(use_aec3 && aec3_init(aec3_ns,1)){ fprintf(stderr,"AEC3 init failed, disabled\n"); use_aec3=0; }
   if(use_dtln && dtln_init(m1,m2)){ fprintf(stderr,"DTLN-aec init failed (%s), disabled\n",m1); use_dtln=0; }
+  if(use_dtln && npu_denoise && dtln_npu_init("/usr/local/share/x2audio/dtln_aec_128_1_5010.blob","/usr/local/share/x2audio/dtln_aec_128_2_5010.blob")) fprintf(stderr,"--npu-denoise: NPU unavailable, DTLN stays on CPU\n");
+  if(npu_denoise && gate_on) dtln_npu_gate(0); // capture starts off: keep the NPU in warm D0i3 until the first capture
   rinit(&playRing,65536); rinit(&cleanRing,65536); mq_sem=dispatch_semaphore_create(0);
   signal(SIGINT,onsig); signal(SIGTERM,onsig);
   AudioObjectID di=findDev(in,1,0), dout=findUID(feed), dspk=findUID(tap), dhw=findDev(hw,0,1);
@@ -334,6 +337,7 @@ int main(int argc,char**argv){
         proc_n?proc_us_sum/proc_n/1000:0, proc_us_max/1000, 20*log10f(play_peak+1e-9f), lim_hits, play_underruns, play_trims, playRS.ppm, clean_underruns, clean_trims, cleanRS.ppm, q_overruns, reanchors, ref_missing, spk_silent_frames>100);
       fprintf(stderr,"gate: mode=%s cap=%d play=%d cap_wakes=%lu play_wakes=%lu last_wake: device_start=%.1fms first_mic=%.1fms first_clean=%.1fms npu_wake=%d\n",
         gate_on?"on-demand":"always-on",cap_on,play_on,cap_wakes,play_wakes,last_start_ms,last_first_mic_ms,last_first_clean_ms,npu_wake);
+      if(npu_denoise){ char nb[200]; dtln_npu_stats(nb,sizeof nb); fprintf(stderr,"dtln: %s\n",nb); }
       c0=c1; play_peak=0; st_mic=st_clean=st_aec=st_dtln=0; dtln_frames=0; st_n=0; proc_us_sum=proc_us_max=0; proc_n=0; } }
   AudioDeviceStop(di,pi); AudioDeviceStop(dout,po); if(dspk){ AudioDeviceStop(dspk,ps); AudioDeviceStop(dhw,ph); }
   rnnoise_destroy(rn); return 0; }
