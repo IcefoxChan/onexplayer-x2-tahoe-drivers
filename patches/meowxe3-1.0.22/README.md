@@ -91,3 +91,18 @@ mostly blocked in mach_msg (IPC). iconservicesagent did the GPU icon rendering (
 only on the first launch after boot. Later launches had 0 such samples (icons cached).
 Each pane visit starts a new extension process (4 Sound.appex instances were seen).
 
+
+## NVMTL gfx-opt 0008 + post-reboot checks (2026-12-14 ~01:50 ET)
+- 0007 is live in WindowServer: after the 01:36 ET reboot it loaded 0 KB (first run), then saved 58 KB -> 1.17 MB -> 1.6 MB to
+  .../C/WindowServer/nvmtl-mesa/nvmtl-pcache-WindowServer.bin. The reload is checked on the next WindowServer start.
+- The login transition (01:40 ET login) ran: snapshot -> wait for Dock desktop-ready (3.0 s) -> _performLoginTransition -> snapshot fade 0.8 s.
+  CoreDisplay also did a full display mode set during login (IOFBSetDisplayModeAndDepth 0x80001003, 0.7 s, "Reconfiguration started/finished"),
+  and WindowServer timed out 0.25 s waiting for loginwindow to answer kCGSDisplayWillReconfigure. No CA "synchronize timed out" / fence errors.
+- loginwindow does run through NVMTL. Its Mesa cache never worked: it creates its device as root, then runs with ruid root / euid 501
+  after login, and its root-owned nvmtl-mesa held only an index. 0008 turns the persistent pipeline cache on for loginwindow too. It keeps the
+  file fd opened as root, so saves still work after the euid drop (access() checks the real uid, so it always writes through the fd).
+  Verified with a test binary named loginwindow (root -> seteuid 501 -> new pipeline): 6 KB saved in place, then reloaded.
+  Needs a logout/login to take effect.
+- Re-measured after the reboot (ds, 2 rounds): Finder fullscreen 44/31 and 33/30 fps (before 48/41); genie 20-21 / 26-34 (before 25/41);
+  Mission Control 16-22 / 18 (before 29/22). No improvement. Steady-state frame rate is not limited by shader compiles; the persistent cache only removes first-use stalls.
+

@@ -1,0 +1,44 @@
+--- /tmp/nvmtl_vk.c.0007	2026-12-13 22:44:31
++++ plugin/nvmtl_vk.c	2026-12-13 22:46:35
+@@ -464,7 +464,7 @@
+  * written back (tmp + rename) 3 s after new pipelines were created. NVMTL_PCACHE=0 turns it off, =1 forces it on. */
+ #include <dispatch/dispatch.h>
+ static VkPipelineCache g_pcache; static char g_pcache_path[PATH_MAX]; static _Atomic int g_pcache_dirty, g_pcache_armed;
+-static PFN_vkGetPipelineCacheData p_pcache_get;
++static PFN_vkGetPipelineCacheData p_pcache_get; static int g_pcache_fd = -1;
+ static void nvmtl_pcache_save(void *ctx)
+ {
+     (void)ctx; g_pcache_armed = 0;
+@@ -472,6 +472,11 @@
+     size_t n = 0; if (p_pcache_get(g_dev, g_pcache, &n, NULL) != VK_SUCCESS || !n || n > (96u << 20)) return;
+     void *buf = malloc(n); if (!buf) return;
+     if (p_pcache_get(g_dev, g_pcache, &n, buf) == VK_SUCCESS) {
++        if (g_pcache_fd >= 0) {   /* access() checks the real uid (root), so loginwindow always writes through its fd */
++            /* loginwindow after login: the dir is root's, but the fd opened as root still writes (in place) */
++            if (ftruncate(g_pcache_fd, 0) == 0 && pwrite(g_pcache_fd, buf, n, 0) == (ssize_t)n) nvlog("gfx-opt: pipeline cache saved %zu KB in place -> %s", n >> 10, g_pcache_path);
++            free(buf); return;
++        }
+         char tmp[PATH_MAX + 16]; snprintf(tmp, sizeof tmp, "%s.%d.tmp", g_pcache_path, (int)getpid());
+         int fd = open(tmp, O_WRONLY | O_CREAT | O_TRUNC, 0600);
+         if (fd >= 0) { ssize_t w = write(fd, buf, n); close(fd);
+@@ -491,7 +496,11 @@
+ {
+     const char *e = getenv("NVMTL_PCACHE");
+     if (e && e[0] == '0') return;
+-    if (!(e && e[0] == '1') && getuid() == geteuid()) return;   /* Mesa's own disk cache covers normal processes */
++    /* gfx-opt 0008: loginwindow too. It creates its device as root, then switches its effective uid to the user at login
++     * (ruid root / euid 501), so Mesa stops caching and cannot write root's cache dir any more; its nvmtl-mesa held only an index.
++     * The login transition's pipelines were compiled cold on every boot. */
++    const char *me = getprogname();
++    if (!(e && e[0] == '1') && getuid() == geteuid() && !(me && !strcmp(me, "loginwindow"))) return;
+     PFN_vkCreatePipelineCache p_create = (PFN_vkCreatePipelineCache)pvkGetDeviceProcAddr(g_dev, "vkCreatePipelineCache");
+     p_pcache_get = (PFN_vkGetPipelineCacheData)pvkGetDeviceProcAddr(g_dev, "vkGetPipelineCacheData");
+     if (!p_create || !p_pcache_get) return;
+@@ -503,6 +512,7 @@
+     if (fd >= 0) { if (fstat(fd, &st) == 0 && st.st_size > 32 && st.st_size < (96 << 20) && (data = malloc((size_t)st.st_size))) {
+                        if (read(fd, data, (size_t)st.st_size) == st.st_size) len = (size_t)st.st_size; else { free(data); data = NULL; } }
+                    close(fd); }
++    if (me && !strcmp(me, "loginwindow")) g_pcache_fd = open(g_pcache_path, O_RDWR | O_CREAT | O_CLOEXEC, 0600);
+     VkPipelineCacheCreateInfo ci = { VK_STRUCTURE_TYPE_PIPELINE_CACHE_CREATE_INFO, NULL, 0, len, data };
+     VkResult r = p_create(g_dev, &ci, NULL, &g_pcache);
+     if (r != VK_SUCCESS && len) { ci.initialDataSize = 0; ci.pInitialData = NULL; r = p_create(g_dev, &ci, NULL, &g_pcache); }
