@@ -1,0 +1,244 @@
+--- src-base/kexts/NVRM/accel/nvrm-accel.cpp	2026-12-13 23:50:21
++++ src-rot/kexts/NVRM/accel/nvrm-accel.cpp	2026-12-14 00:02:07
+@@ -2926,7 +2926,177 @@
+  * hands the surface to a thread call that waits for NMXPublished >= NMXPending, then copies the frame once and flips
+  * it on, and completes the transaction (signalTransactionInterrupt), which paces WindowServer. Meanwhile WindowServer
+  * encodes its next frame. The front-buffer re-copy stays off (it tore with unfinished frames).
++ */
++
++/*
++ * ===== gfx-gpurot (MeowXE3 deep fix #1, kernel half): GPU-rotated scan-out instead of the CPU copy =====
++ * The X2's panel is mounted 270 deg and the desktop runs HiDPI (3840x2400 frames on the 2560x1600 timing), so every
++ * panel frame was resampled + rotated by the CPU here (nmxCopyScaledNT, ~4.1 ms a frame). The Xe3 display plane cannot
++ * rotate 90/270 (display version >= 13: ROTATE_0 / ROTATE_180 only, skl_universal_plane.c), so the GPU does it: with
++ * debug.nmxaccel_gpu_rotate=1 the NVMTL plugin in WindowServer ends each frame's command buffer with a compute pass that
++ * writes the rotated, resampled frame into one of four 1600x2560 IOSurfaces ("companions"), and this path scans the
++ * companion out directly through MeowXE3 1.0.18's GGTT direct scan-out (nmxScanoutSurface: needs NMXGPU's
++ * NMXDirectScanout, boot-arg / NVRAM meowxe3-direct-scanout=1). Handshake (IOSurface values + one sysctl):
++ *   here -> plugin: debug.nmxaccel_gpu_rotate_info "v1 <on> <front companion> <srcW> <srcH> <dstW> <dstH> <rot> <4 panel surface ids>"
++ *   plugin -> here: frame surface NMXRotSurf (companion committed, looked up here in WindowServer's context) and NMXRotDone
++ *                   = (NMXPublished number << 32) | companion, written once the command buffer finished, before NMXPublished.
++ * Only ordered flips (debug.nmxfb_blob_ordered=1) take it: the companion is flipped when NMXRotDone's number equals the
++ * surface's NMXPublished, ie. it holds exactly the frame the copy would have taken. Every miss (no companion, stale,
++ * refused, geometry) is the old copy for that frame; NMXGPU's own fallback turns direct scan-out off for good on a failed
++ * or >100 ms commit. Runtime switch back: sysctl debug.nmxaccel_gpu_rotate=0 (the next frame is copied again).
+  */
++#ifndef NMX_SCANOUT_PREROTATED
++#define NMX_SCANOUT_PREROTATED 0x100u   // NMXScanoutSurface.flags: already in the panel's physical orientation (MeowXE3 gfx-gpurot)
++#endif
++static int gNmxGpuRot = 0;
++static char gNmxGpuRotInfo[192] = "v1 0";
++static SInt64 gCntGpuRotFlips, gCntGpuRotNoComp, gCntGpuRotStale, gCntGpuRotRefused, gCntGpuRotLookups, gCntGpuRotLookupFail,
++              gCntGpuRotFlushUs, gCntGpuRotFlipUs;
++static unsigned gGpuRotLogs;
++struct NmxRotComp { unsigned id; IOSurface *s; IOMemoryDescriptor *md; IOMemoryMap *map; uint64_t used; };
++static constexpr unsigned kNmxRotComp = 8;
++static NmxRotComp gNmxRotComp[kNmxRotComp];
++static unsigned gNmxRotPanel[4];
++static unsigned gNmxRotPanelNext, gNmxRotFront;
++static uint64_t gNmxRotTick;
++static unsigned gNmxRotGeom[5];   // srcW srcH dstW dstH rot
++static IOLock *gNmxRotLock;
++static void nmxGpuRotPublishInfo(void)   // gNmxRotLock held
++{
++    if (!gNmxGpuRot) { strlcpy(gNmxGpuRotInfo, "v1 0", sizeof gNmxGpuRotInfo); return; }
++    snprintf(gNmxGpuRotInfo, sizeof gNmxGpuRotInfo, "v1 1 %u %u %u %u %u %u %u %u %u %u", gNmxRotFront, gNmxRotGeom[0], gNmxRotGeom[1],
++             gNmxRotGeom[2], gNmxRotGeom[3], gNmxRotGeom[4], gNmxRotPanel[0], gNmxRotPanel[1], gNmxRotPanel[2], gNmxRotPanel[3]);
++}
++static void nmxGpuRotDropComp(NmxRotComp *c)
++{
++    if (c->map) c->map->release();
++    if (c->md) { c->md->complete(); c->md->release(); }
++    if (c->s) ((OSObject *)c->s)->release();
++    c->id = 0; c->s = nullptr; c->md = nullptr; c->map = nullptr; c->used = 0;
++}
++static void nmxGpuRotReset(void)
++{
++    if (!gNmxRotLock) return;
++    IOLockLock(gNmxRotLock);
++    for (unsigned i = 0; i < kNmxRotComp; i++) nmxGpuRotDropComp(&gNmxRotComp[i]);
++    for (unsigned i = 0; i < 4; i++) gNmxRotPanel[i] = 0;
++    gNmxRotFront = 0;
++    nmxGpuRotPublishInfo();
++    IOLockUnlock(gNmxRotLock);
++}
++// gNmxRotLock held: the companion's entry, looked up (in the caller's task) and mapped once
++static NmxRotComp *nmxGpuRotComp(unsigned id, bool lookup)
++{
++    if (!id) return nullptr;
++    unsigned lru = 0;
++    for (unsigned i = 0; i < kNmxRotComp; i++) {
++        if (gNmxRotComp[i].id == id && gNmxRotComp[i].s) { gNmxRotComp[i].used = ++gNmxRotTick; return &gNmxRotComp[i]; }
++        if (gNmxRotComp[i].used < gNmxRotComp[lru].used) lru = i;
++    }
++    if (!lookup) return nullptr;
++    if (!gNVSVRoot) {
++        OSDictionary *m = IOService::serviceMatching("IOSurfaceRoot");
++        if (m) { gNVSVRoot = IOService::waitForMatchingService(m, 1ULL * 1000 * 1000 * 1000); m->release(); }
++        if (!gNVSVRoot) return nullptr;
++    }
++    OSAddAtomic64(1, &gCntGpuRotLookups);
++    IOSurface *s = (IOSurface *)_ZN13IOSurfaceRoot13lookupSurfaceEjP4task(gNVSVRoot, id, current_task());
++    if (!s) {
++        if (OSAddAtomic64(1, &gCntGpuRotLookupFail) < 4) ALOG("gpurot: companion surface 0x%x not found from this task: frames copied", id);
++        return nullptr;
++    }
++    IOMemoryDescriptor *md = s->getMemoryDescriptor();
++    const unsigned long long need = (unsigned long long)s->getBytesPerRow() * s->getHeight();
++    IOMemoryMap *map = nullptr;
++    if (md && md->getLength() >= need && md->prepare() == kIOReturnSuccess) {
++        map = md->map(kIOMapReadOnly);
++        if (!map) md->complete();
++    }
++    if (!map) { ((OSObject *)s)->release(); return nullptr; }
++    md->retain();
++    NmxRotComp *c = &gNmxRotComp[lru];
++    nmxGpuRotDropComp(c);
++    c->id = id; c->s = s; c->md = md; c->map = map; c->used = ++gNmxRotTick;
++    if (gGpuRotLogs < 12) { gGpuRotLogs++; ALOG("gpurot: companion 0x%x %ux%u pitch %u mapped (%llu bytes)", id, (unsigned)s->getWidth(),
++                                               (unsigned)s->getHeight(), (unsigned)s->getBytesPerRow(), (unsigned long long)map->getLength()); }
++    return c;
++}
++// at the transaction (WindowServer's context): note the panel surface and its geometry, look its companions up
++static void nmxGpuRotNote(IOService *fb, unsigned head, IOSurface *s)
++{
++    NVAccel *a = NVAccel::gAccel;
++    if (!a || head != 0 || !fb->getProperty("NMXDirectScanout") || !gNmxRotLock) return;
++    struct NVRMVramRequest q;
++    for (unsigned i = 0; i < sizeof q; i++) ((volatile unsigned char *)&q)[i] = 0;
++    q.version = NVRM_VRAM_ABI_VERSION;
++    if (a->askFramebufferForScanout(&q, fb) != kIOReturnSuccess || !q.width || !q.height) return;
++    const unsigned id = s->getSurfaceID();
++    const uint64_t done = nmxSurfaceNumber(s, "NMXRotDone"), want = nmxSurfaceNumber(s, "NMXRotSurf");
++    IOLockLock(gNmxRotLock);
++    bool known = false;
++    for (unsigned i = 0; i < 4; i++) if (gNmxRotPanel[i] == id) known = true;
++    if (!known) { gNmxRotPanel[gNmxRotPanelNext++ & 3u] = id; }
++    const unsigned g[5] = { (unsigned)s->getWidth(), (unsigned)s->getHeight(), q.width, q.height, nmxResolveRotation(q.flags) };
++    bool changed = !known;
++    for (unsigned i = 0; i < 5; i++) if (gNmxRotGeom[i] != g[i]) { gNmxRotGeom[i] = g[i]; changed = true; }
++    (void)nmxGpuRotComp((unsigned)(want & 0xffffffffu), true);
++    (void)nmxGpuRotComp((unsigned)(done & 0xffffffffu), true);
++    if (changed) nmxGpuRotPublishInfo();
++    IOLockUnlock(gNmxRotLock);
++}
++// the frame is published (nmxPanelOrderedRun): scan its companion out; false = copy it as before
++static bool nmxGpuRotFlip(IOService *fb, unsigned head, IOSurface *s, uint64_t target)
++{
++    NVAccel *a = NVAccel::gAccel;
++    if (!a || head != 0 || !gNmxRotLock || !fb->getProperty("NMXDirectScanout") || !fb->metaCast("NMXIntelGPUFB")) return false;
++    const uint64_t pub = nmxPublished(s), done = nmxSurfaceNumber(s, "NMXRotDone");
++    if (!done) { OSAddAtomic64(1, &gCntGpuRotNoComp); return false; }
++    if ((done >> 32) != (pub & 0xffffffffull) || pub < target) { OSAddAtomic64(1, &gCntGpuRotStale); return false; }
++    struct NVRMVramRequest vq;
++    for (unsigned i = 0; i < sizeof vq; i++) ((volatile unsigned char *)&vq)[i] = 0;
++    vq.version = NVRM_VRAM_ABI_VERSION;
++    if (a->askFramebufferForScanout(&vq, fb) != kIOReturnSuccess) return false;
++    IOLockLock(gNmxRotLock);
++    NmxRotComp *c = nmxGpuRotComp((unsigned)(done & 0xffffffffu), false);
++    if (!c || c->s->getWidth() != vq.width || c->s->getHeight() != vq.height || c->s->getPixelFormat() != 0x42475241u ||
++        (c->s->getBytesPerRow() & 63u)) {
++        IOLockUnlock(gNmxRotLock);
++        OSAddAtomic64(1, &gCntGpuRotNoComp);
++        return false;
++    }
++    const unsigned w = (unsigned)c->s->getWidth(), h = (unsigned)c->s->getHeight(), pitch = (unsigned)c->s->getBytesPerRow();
++    const uint64_t t0 = mach_absolute_time();
++    // display reads through an uncached PAT: the GPU's writes must leave the LLC first (as for every direct flip)
++    if (gNmxDirectFlush) nmxFlushLines((const volatile void *)c->map->getVirtualAddress(), (unsigned long long)h * pitch);
++    const uint64_t t1 = mach_absolute_time();
++    struct NMXScanoutSurface q;
++    for (unsigned i = 0; i < sizeof q; i++) ((volatile unsigned char *)&q)[i] = 0;
++    q.version = NMX_SCANOUT_ABI_VERSION; q.surfaceId = c->id; q.md = c->md;
++    q.width = w; q.height = h; q.pitch = pitch; q.format = 0x42475241u; q.flags = NMX_SCANOUT_FINAL | NMX_SCANOUT_PREROTATED;
++    if (!gSymDirect) gSymDirect = OSSymbol::withCStringNoCopy(NMX_SCANOUT_FN_SURFACE);
++    const IOReturn rr = gSymDirect ? fb->callPlatformFunction(gSymDirect, false, &q, nullptr, nullptr, nullptr) : kIOReturnNoMemory;
++    const uint64_t t2 = mach_absolute_time();
++    const bool ok = rr == kIOReturnSuccess;
++    if (ok) { gNmxRotFront = c->id; nmxGpuRotPublishInfo(); }
++    const unsigned cid = c->id;
++    IOLockUnlock(gNmxRotLock);
++    OSAddAtomic64((SInt64)((t1 - t0) / 1000), &gCntGpuRotFlushUs);
++    OSAddAtomic64((SInt64)((t2 - t1) / 1000), &gCntGpuRotFlipUs);
++    if (!ok) {
++        if (OSAddAtomic64(1, &gCntGpuRotRefused) < 4)
++            ALOG("gpurot: direct scan-out of companion 0x%x %ux%u pitch %u refused (0x%x): frame copied", cid, w, h, pitch, (unsigned)rr);
++        return false;
++    }
++    gNmxFront.src = nullptr;
++    const SInt64 n = OSAddAtomic64(1, &gCntGpuRotFlips);
++    OSAddAtomic64(1, &gCntIopSrcSurf); OSAddAtomic64(1, &gCntIopOk); OSAddAtomic64(1, &gCntIopOkHead[0]);
++    if ((n < 3 || n == 600 || n == 36000) && gGpuRotLogs < 24) {
++        gGpuRotLogs++;
++        ALOG("gpurot: frame #%lld of surface 0x%x on the panel from GPU companion 0x%x (flush %llu us, flip %llu us)", (long long)n + 1,
++             s->getSurfaceID(), cid, (unsigned long long)((t1 - t0) / 1000), (unsigned long long)((t2 - t1) / 1000));
++    }
++    return true;
++}
+ struct NMXPanelOrdered { NVDisplayPipe *pipe; IOService *fb; unsigned head; IOSurface *s; volatile SInt32 busy; struct thread_call *call; uint64_t t0; uint64_t target; };
+ static constexpr unsigned kNmxPanelPollUs = 250;   // how often a frame not yet published is looked at again
+ static NMXPanelOrdered gNmxPanelOrd[kNvMaxFB];
+@@ -2967,7 +3137,8 @@
+     // artifacts while Safari opened, MeowXE3 1.0.13 test). The panel keeps the previous frame; the next one replaces it.
+     if (ready) {
+         if (gNmxFrontLock) IOLockLock(gNmxFrontLock);
+-        (void)pipe->iopCopySurface(e->fb, e->head, s);
++        if (!(gNmxGpuRot && nmxGpuRotFlip(e->fb, e->head, s, e->target)))   // gfx-gpurot: else the CPU copy
++            (void)pipe->iopCopySurface(e->fb, e->head, s);
+         if (gNmxFrontLock) IOLockUnlock(gNmxFrontLock);
+     }
+     OSAddAtomic64(1, &gCntNmxPanelOrdered);
+@@ -2988,6 +3159,7 @@
+     if (!e->call) return false;
+     ((OSObject *)s)->retain(); pipe->retain();
+     e->pipe = pipe; e->fb = fb; e->head = head; e->s = s; e->t0 = mach_absolute_time(); e->target = nmxSurfaceNumber(s, "NMXPending");
++    if (gNmxGpuRot) nmxGpuRotNote(fb, head, s);   // gfx-gpurot: WindowServer's context (companion lookups)
+     __atomic_store_n(&e->busy, 1, __ATOMIC_RELEASE);
+     thread_call_enter(e->call);
+     return true;
+@@ -3718,8 +3890,45 @@
+ NVACCEL_CNT(nmxaccel_direct_refused,  gCntNmxDirectRefused, "1.0.18: frames NMXGPU would not scan out directly (copied)");
+ NVACCEL_CNT(nmxaccel_direct_us,       gCntNmxDirectUs,      "1.0.18: total microseconds in direct flips (flush + flip)");
+ NVACCEL_CNT(nmxaccel_direct_flush_us, gCntNmxDirectFlushUs, "1.0.18: total microseconds flushing surfaces for direct flips");
++
++static int nmxaccel_gpu_rotate_sysctl SYSCTL_HANDLER_ARGS
++{
++    int v = gNmxGpuRot;
++    int err = sysctl_handle_int(oidp, &v, 0, req);
++    if (err || req->newptr == 0) return err;
++    if (v != 0 && v != 1) return EINVAL;
++    if (!gNmxRotLock) gNmxRotLock = IOLockAlloc();
++    gNmxGpuRot = v;
++    nmxGpuRotReset();
++    ALOG("gpurot: debug.nmxaccel_gpu_rotate=%d -- %s", v, v ? "GPU-rotated companions scanned out (ordered flips, NMXDirectScanout)" : "CPU copies again");
++    return 0;
++}
++SYSCTL_PROC(_debug, OID_AUTO, nmxaccel_gpu_rotate, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED, nullptr, 0, nmxaccel_gpu_rotate_sysctl, "I",
++            "gfx-gpurot: 1 = scan out the GPU-rotated companion NVMTL writes (needs ordered flips and NMXGPU meowxe3-direct-scanout=1; any "
++            "miss is a copied frame), 0 = copy every frame (default)");
++SYSCTL_STRING(_debug, OID_AUTO, nmxaccel_gpu_rotate_info, CTLFLAG_RD | CTLFLAG_LOCKED, gNmxGpuRotInfo, sizeof gNmxGpuRotInfo,
++              "gfx-gpurot: v1 <on> <front> <srcW> <srcH> <dstW> <dstH> <rot> <panel surface ids> (read by NVMTL)");
++NVACCEL_CNT(nmxaccel_gpu_rotate_flips,    gCntGpuRotFlips,     "gfx-gpurot: frames scanned out of their GPU-rotated companion");
++NVACCEL_CNT(nmxaccel_gpu_rotate_nocomp,   gCntGpuRotNoComp,    "gfx-gpurot: frames copied because no companion was there");
++NVACCEL_CNT(nmxaccel_gpu_rotate_stale,    gCntGpuRotStale,     "gfx-gpurot: frames copied because the companion held an older frame");
++NVACCEL_CNT(nmxaccel_gpu_rotate_refused,  gCntGpuRotRefused,   "gfx-gpurot: companions NMXGPU would not scan out (copied)");
++NVACCEL_CNT(nmxaccel_gpu_rotate_lookups,  gCntGpuRotLookups,   "gfx-gpurot: companion surface lookups");
++NVACCEL_CNT(nmxaccel_gpu_rotate_lookup_fail, gCntGpuRotLookupFail, "gfx-gpurot: companion lookups that failed");
++NVACCEL_CNT(nmxaccel_gpu_rotate_flush_us, gCntGpuRotFlushUs,   "gfx-gpurot: total microseconds flushing companions");
++NVACCEL_CNT(nmxaccel_gpu_rotate_flip_us,  gCntGpuRotFlipUs,    "gfx-gpurot: total microseconds in companion flips (commit, vblank)");
+ static void nmxScanInstallSysctls(void)
+ {
++    {   int g = 0;   // gfx-gpurot: boot-arg meowxe3-gpu-rotate=1 starts with it on
++        if (!gNmxRotLock) gNmxRotLock = IOLockAlloc();
++        if (PE_parse_boot_argn("meowxe3-gpu-rotate", &g, sizeof g)) gNmxGpuRot = (g == 1) ? 1 : 0;
++        IOLockLock(gNmxRotLock); nmxGpuRotPublishInfo(); IOLockUnlock(gNmxRotLock);
++        sysctl_register_oid(&sysctl__debug_nmxaccel_gpu_rotate); sysctl_register_oid(&sysctl__debug_nmxaccel_gpu_rotate_info);
++        sysctl_register_oid(&sysctl__debug_nmxaccel_gpu_rotate_flips); sysctl_register_oid(&sysctl__debug_nmxaccel_gpu_rotate_nocomp);
++        sysctl_register_oid(&sysctl__debug_nmxaccel_gpu_rotate_stale); sysctl_register_oid(&sysctl__debug_nmxaccel_gpu_rotate_refused);
++        sysctl_register_oid(&sysctl__debug_nmxaccel_gpu_rotate_lookups); sysctl_register_oid(&sysctl__debug_nmxaccel_gpu_rotate_lookup_fail);
++        sysctl_register_oid(&sysctl__debug_nmxaccel_gpu_rotate_flush_us); sysctl_register_oid(&sysctl__debug_nmxaccel_gpu_rotate_flip_us);
++        ALOG("gpurot: GPU-rotated scan-out %s (meowxe3-gpu-rotate / debug.nmxaccel_gpu_rotate)", gNmxGpuRot ? "ON" : "off");
++    }
+     int v = 0;
+     if (PE_parse_boot_argn("meowxe3-fast-copy", &v, sizeof v)) gIopNtCopy = v ? 1 : 0;
+     v = 0;

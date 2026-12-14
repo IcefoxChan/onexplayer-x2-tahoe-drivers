@@ -1,0 +1,205 @@
+--- NVMTLEventSync.m.pre-gpurot	2026-12-13 23:54:01
++++ NVMTLEventSync.m	2026-12-13 23:54:02
+@@ -271,6 +271,7 @@
+      * so the fence can never stay unpublished (0009 published only on one of the two last-part paths: panel kept the boot frame). */
+     if (_pubN && !_pubDone && !nvmtl_publish_per_part()) {
+         _pubDone = YES;
++        if (!error) nvmtl_gpurot_done(self);    /* gfx-gpurot: NMXRotDone before NMXPublished */
+         for (NVMTLTexture *t in _surfAll) nvmtl_mark_published(self, t->_parent ? t->_parent : t);
+     }
+     if (!error) {
+--- NVMTLObjects.h.pre-gpurot	2026-12-13 23:54:01
++++ NVMTLObjects.h	2026-12-13 23:54:02
+@@ -120,6 +120,7 @@
+   NSMutableSet *_resources;
+   NSMutableSet *_surfDirty;
+   NSMutableSet *_surfAll;         // every IOSurface-backed texture this command buffer writes (ordered VM-display flips)
++  NSMutableArray *_rotPairs;      // gfx-gpurot: (frame surface, companion sid) written by this command buffer
+   BOOL _pubDone;                  // gfx-opt 0009b: frame published once (nvmtlFinishExecution)
+   long long _pubN;                // its NMXPending/NMXPublished number, 0 = none
+   uint64_t _tCommitNs;            // MeowXE3 diagnostics: when a numbered command buffer was committed
+@@ -320,4 +321,5 @@
+ @end
+ 
+ NSDictionary *nvmtl_index_argument_fields(NSArray *fields);
+-void nvmtl_mark_published(NVMTLCommandBuffer *cb, NVMTLTexture *t);   // ordered VM-display flips (NVMTLObjects.m)
++void nvmtl_mark_published(NVMTLCommandBuffer *cb, NVMTLTexture *t);
++void nvmtl_gpurot_done(NVMTLCommandBuffer *cb);   // gfx-gpurot (NVMTLObjects.m)   // ordered VM-display flips (NVMTLObjects.m)
+--- NVMTLObjects.m.pre-gpurot	2026-12-13 23:54:01
++++ NVMTLObjects.m	2026-12-13 23:57:44
+@@ -4955,7 +4955,174 @@
+     CFNumberRef num = CFNumberCreate(NULL, kCFNumberLongLongType, &cb->_pubN);
+     if (num) { IOSurfaceSetValue(t->_surf, CFSTR("NMXPublished"), num); CFRelease(num); }
+ }
+-- (void)commit { NVS(NVS_COMMIT); nvmtl_apistat_tick(); nvmtl_mark_pending(self); [self nvmtlSubmitWithEvents]; }
++
++/* ===== gfx-gpurot (MeowXE3 deep fix #1, userspace half) =====
++ * NMXAccel copied every composited WindowServer frame on the CPU, rotated 270 deg and resampled from the HiDPI size onto
++ * the panel's 1600x2560 scan-out buffer (~4.1 ms a frame, debug.nvaccel_iop_copy_us). With the kernel half on
++ * (MeowXE3Accel debug.nmxaccel_gpu_rotate=1, ordered flips), the frame's own command buffer ends with one compute pass that
++ * writes the rotated, resampled frame into one of NVROT_N scan-out-sized IOSurfaces ("companions"), and NMXAccel scans
++ * that companion out directly (GGTT, MeowXE3 1.0.18 direct scan-out) instead of copying.
++ * Handshake (all through IOSurface values and one sysctl, nothing new in the kernel ABI):
++ *   kernel -> here: debug.nmxaccel_gpu_rotate_info = "v1 <on> <front sid> <srcW> <srcH> <dstW> <dstH> <rot> <panel sid x4>"
++ *   here -> kernel: on the frame surface, NMXRotSurf = companion sid (at commit, so NMXAccel can look it up in WindowServer's
++ *                   context) and NMXRotDone = (NMXPublished number << 32) | companion sid, set only once the command buffer
++ *                   finished without error, before NMXPublished. NMXAccel flips the companion only when NMXRotDone's
++ *                   number equals the surface's NMXPublished (the companion holds exactly the frame it would have copied).
++ * A companion is never written while it is on the panel (front) or one of the two last written. Any miss = the old copy.
++ * Inert unless the kernel publishes the sysctl with on = 1 (old kexts: no sysctl). NVMTL_GPUROT=0 turns it off here. */
++#include "nvrot_lib.h"
++#define NVROT_N 4
++typedef struct { int on; unsigned front, sw, sh, dw, dh, rot, ids[4]; } nvmtl_rot_info;
++static int nvmtl_gpurot_proc(void) {
++    static int v = -1;
++    if (v < 0) {
++        const char *e = getenv("NVMTL_GPUROT"), *pn = getprogname();
++        v = e ? (e[0] == '1') : (pn && !strcmp(pn, "WindowServer"));
++        if (v) nvlog("gfx-gpurot: GPU rotate into scan-out companions armed in %s (live when debug.nmxaccel_gpu_rotate_info says on; NVMTL_GPUROT=%s)",
++                     pn ? pn : "?", e ? e : "unset");
++    }
++    return v;
++}
++static int nvmtl_gpurot_info(nvmtl_rot_info *ri) {
++    static uint64_t absentUntil;
++    memset(ri, 0, sizeof *ri);
++    char buf[192] = {0}; size_t n = sizeof buf - 1;
++    const char *tst = getenv("NVMTL_GPUROT_INFO");          /* test clients only */
++    if (tst) strlcpy(buf, tst, sizeof buf);
++    else {
++        uint64_t now = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
++        if (now < absentUntil) return 0;
++        if (nvmtl_sysctl_quiet("debug.nmxaccel_gpu_rotate_info", buf, &n) != 0) { absentUntil = now + 1000000000ull; return 0; }
++        buf[n < sizeof buf ? n : sizeof buf - 1] = 0;
++    }
++    int k = sscanf(buf, "v1 %d %u %u %u %u %u %u %u %u %u %u", &ri->on, &ri->front, &ri->sw, &ri->sh, &ri->dw, &ri->dh, &ri->rot,
++                   &ri->ids[0], &ri->ids[1], &ri->ids[2], &ri->ids[3]);
++    if (k < 1 || !ri->on) return 0;
++    if (k < 8 || !ri->dw || !ri->dh || ri->dw > 8192 || ri->dh > 8192 || !ri->sw || !ri->sh || ri->sw > 8192 || ri->sh > 8192 ||
++        (ri->rot != 0 && ri->rot != 90 && ri->rot != 180 && ri->rot != 270)) return 0;
++    return 1;
++}
++static pthread_mutex_t g_rot_lk = PTHREAD_MUTEX_INITIALIZER;
++static id<MTLComputePipelineState> g_rot_ps; static int g_rot_ps_failed;
++static struct { IOSurfaceRef s[NVROT_N]; id<MTLTexture> t[NVROT_N]; unsigned sid[NVROT_N]; unsigned dw, dh; int last0, last1; } g_rot = { .last0 = -1, .last1 = -1 };
++#define NVROT_SRC_N 8
++static struct { IOSurfaceRef s; id<MTLTexture> t; uint64_t use; } g_rot_src[NVROT_SRC_N];
++static uint64_t g_rot_tick;
++static _Atomic unsigned long g_rot_encoded, g_rot_done, g_rot_skipped;
++static id<MTLTexture> nvmtl_gpurot_texture(id<MTLDevice> dev, IOSurfaceRef s, MTLTextureUsage usage) {
++    MTLTextureDescriptor *td = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatBGRA8Unorm
++        width:IOSurfaceGetWidth(s) height:IOSurfaceGetHeight(s) mipmapped:NO];
++    td.usage = usage; td.storageMode = MTLStorageModeShared;
++    return [dev newTextureWithDescriptor:td iosurface:s plane:0];
++}
++static int nvmtl_gpurot_ring(id<MTLDevice> dev, unsigned dw, unsigned dh) {   /* g_rot_lk held */
++    if (g_rot.dw == dw && g_rot.dh == dh && g_rot.t[0]) return 1;
++    for (int i = 0; i < NVROT_N; i++) { g_rot.t[i] = nil; if (g_rot.s[i]) CFRelease(g_rot.s[i]); g_rot.s[i] = NULL; g_rot.sid[i] = 0; }
++    g_rot.dw = g_rot.dh = 0; g_rot.last0 = g_rot.last1 = -1;
++    const size_t bpr = ((size_t)dw * 4 + 63) & ~(size_t)63;
++    for (int i = 0; i < NVROT_N; i++) {
++        NSDictionary *p = @{ (id)kIOSurfaceWidth: @(dw), (id)kIOSurfaceHeight: @(dh), (id)kIOSurfaceBytesPerElement: @4,
++                             (id)kIOSurfaceBytesPerRow: @(bpr), (id)kIOSurfacePixelFormat: @((uint32_t)'BGRA'),
++                             (id)kIOSurfaceAllocSize: @(((bpr * dh) + 4095) & ~(size_t)4095),
++#pragma clang diagnostic push
++#pragma clang diagnostic ignored "-Wdeprecated-declarations"
++                             (id)kIOSurfaceIsGlobal: @YES,
++#pragma clang diagnostic pop
++                             @"IOSurfaceName": @"NVMTL gpurot scan-out" };
++        IOSurfaceRef s = IOSurfaceCreate((__bridge CFDictionaryRef)p);
++        id<MTLTexture> t = s ? nvmtl_gpurot_texture(dev, s, MTLTextureUsageShaderWrite | MTLTextureUsageShaderRead) : nil;
++        if (!s || !t || IOSurfaceGetBytesPerRow(s) & 63) {
++            nvlog("gfx-gpurot: companion %d (%ux%u) could not be made (surface %p texture %p bpr %zu) - copies stay", i, dw, dh, (void *)s, (__bridge void *)t,
++                  s ? IOSurfaceGetBytesPerRow(s) : 0);
++            if (s) CFRelease(s);
++            for (int j = 0; j < i; j++) { g_rot.t[j] = nil; CFRelease(g_rot.s[j]); g_rot.s[j] = NULL; g_rot.sid[j] = 0; }
++            return 0;
++        }
++        g_rot.s[i] = s; g_rot.t[i] = t; g_rot.sid[i] = IOSurfaceGetID(s);
++    }
++    g_rot.dw = dw; g_rot.dh = dh;
++    nvlog("gfx-gpurot: %d scan-out companions %ux%u (bpr %zu): surfaces 0x%x 0x%x 0x%x 0x%x", NVROT_N, dw, dh, bpr,
++          g_rot.sid[0], g_rot.sid[1], g_rot.sid[2], g_rot.sid[3]);
++    return 1;
++}
++static id<MTLTexture> nvmtl_gpurot_src(id<MTLDevice> dev, IOSurfaceRef s) {     /* g_rot_lk held */
++    int lru = 0;
++    for (int i = 0; i < NVROT_SRC_N; i++) {
++        if (g_rot_src[i].s == s && g_rot_src[i].t) { g_rot_src[i].use = ++g_rot_tick; return g_rot_src[i].t; }
++        if (g_rot_src[i].use < g_rot_src[lru].use) lru = i;
++    }
++    id<MTLTexture> t = nvmtl_gpurot_texture(dev, s, MTLTextureUsageShaderRead);
++    if (!t) return nil;
++    if (g_rot_src[lru].s) CFRelease(g_rot_src[lru].s);
++    CFRetain(s); g_rot_src[lru].s = s; g_rot_src[lru].t = t; g_rot_src[lru].use = ++g_rot_tick;
++    return t;
++}
++static void nvmtl_gpurot_encode(NVMTLCommandBuffer *cb) {
++    if (!cb->_surfAll.count || !nvmtl_gpurot_proc() || !nvmtl_flips_ordered()) return;
++    nvmtl_rot_info ri;
++    if (!nvmtl_gpurot_info(&ri)) return;
++    IOSurfaceRef fs = NULL;
++    for (NVMTLTexture *t in cb->_surfAll) {
++        if (!t->_surf || IOSurfaceGetPixelFormat(t->_surf) != 'BGRA' || IOSurfaceGetWidth(t->_surf) != ri.sw || IOSurfaceGetHeight(t->_surf) != ri.sh) continue;
++        const unsigned id = IOSurfaceGetID(t->_surf);
++        for (int k = 0; k < 4; k++) if (ri.ids[k] && ri.ids[k] == id) { fs = t->_surf; break; }
++        if (fs) break;
++    }
++    if (!fs) return;
++    id<MTLDevice> dev = [cb device];
++    pthread_mutex_lock(&g_rot_lk);
++    if (!g_rot_ps && !g_rot_ps_failed) {
++        NSError *err = nil;
++        dispatch_data_t dd = dispatch_data_create(nvrot_metallib, nvrot_metallib_len, NULL, DISPATCH_DATA_DESTRUCTOR_DEFAULT);
++        id<MTLLibrary> lib = [dev newLibraryWithData:dd error:&err];
++        id<MTLFunction> f = [lib newFunctionWithName:@"nvrot"];
++        g_rot_ps = f ? [dev newComputePipelineStateWithFunction:f error:&err] : nil;
++        if (!g_rot_ps) { g_rot_ps_failed = 1; nvlog("gfx-gpurot: nvrot did not build (%s) - copies stay", err.description.UTF8String ?: "?"); }
++    }
++    int c = -1;
++    if (g_rot_ps && nvmtl_gpurot_ring(dev, ri.dw, ri.dh)) {
++        for (int step = 1; step <= NVROT_N && c < 0; step++) {
++            int i = ((g_rot.last0 < 0 ? 0 : g_rot.last0) + step) % NVROT_N;
++            if (i == g_rot.last0 || i == g_rot.last1 || g_rot.sid[i] == ri.front) continue;
++            c = i;
++        }
++    }
++    id<MTLTexture> src = c >= 0 ? nvmtl_gpurot_src(dev, fs) : nil;
++    if (c < 0 || !src) { pthread_mutex_unlock(&g_rot_lk); g_rot_skipped++; return; }
++    const int sw_ = (ri.rot == 90 || ri.rot == 270);   /* logical (upright panel) size lw x lh; the frame is sw x sh */
++    struct { uint32_t dw, dh, rot, lw, lh, sw, sh, pad; } prm = { ri.dw, ri.dh, ri.rot, sw_ ? ri.dh : ri.dw, sw_ ? ri.dw : ri.dh, ri.sw, ri.sh, 0 };
++    id<MTLComputeCommandEncoder> e = [cb computeCommandEncoder];
++    [e setComputePipelineState:g_rot_ps];
++    [e setTexture:src atIndex:0];
++    [e setTexture:g_rot.t[c] atIndex:1];
++    [e setBytes:&prm length:sizeof prm atIndex:0];
++    [e dispatchThreadgroups:MTLSizeMake((ri.dw + 31) / 32, (ri.dh + 31) / 32, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];   /* one 32x32 tile each */
++    [e endEncoding];
++    const unsigned csid = g_rot.sid[c];
++    g_rot.last1 = g_rot.last0; g_rot.last0 = c;
++    pthread_mutex_unlock(&g_rot_lk);
++    if (!cb->_rotPairs) cb->_rotPairs = [NSMutableArray new];
++    [cb->_rotPairs addObject:@[ (__bridge id)fs, @(csid) ]];
++    CFNumberRef num = CFNumberCreate(NULL, kCFNumberSInt32Type, &csid);
++    if (num) { IOSurfaceSetValue(fs, CFSTR("NMXRotSurf"), num); CFRelease(num); }
++    const unsigned long n = ++g_rot_encoded;
++    if (n <= 3 || (n & 4095) == 0)
++        nvlog("gfx-gpurot: frame surface 0x%x %ux%u -> companion 0x%x %ux%u rot %u (encoded %lu, skipped %lu, done %lu)", IOSurfaceGetID(fs),
++              ri.sw, ri.sh, csid, ri.dw, ri.dh, ri.rot, n, (unsigned long)g_rot_skipped, (unsigned long)g_rot_done);
++}
++/* NVMTLEventSync nvmtlFinishExecution (0009b), error == nil, before NMXPublished: the companions now hold the frame */
++void nvmtl_gpurot_done(NVMTLCommandBuffer *cb) {
++    if (!cb->_rotPairs || !cb->_pubN) return;
++    for (NSArray *pr in cb->_rotPairs) {
++        IOSurfaceRef s = (__bridge IOSurfaceRef)pr[0];
++        long long v = (long long)(((unsigned long long)cb->_pubN & 0xffffffffull) << 32 | ([pr[1] unsignedIntValue] & 0xffffffffu));
++        CFNumberRef num = CFNumberCreate(NULL, kCFNumberLongLongType, &v);
++        if (num) { IOSurfaceSetValue(s, CFSTR("NMXRotDone"), num); CFRelease(num); }
++        g_rot_done++;
++    }
++    cb->_rotPairs = nil;
++}
++- (void)commit { NVS(NVS_COMMIT); nvmtl_apistat_tick(); nvmtl_gpurot_encode(self); nvmtl_mark_pending(self); [self nvmtlSubmitWithEvents]; }
+ - (id<MTLComputeCommandEncoder>)computeCommandEncoder { NVS(NVS_CENC);
+     NVMTLComputeCommandEncoder *e = [NVMTLComputeCommandEncoder new]; e->_cb = self; _nEnc++; return e;
+ }

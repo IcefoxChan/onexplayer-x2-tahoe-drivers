@@ -1,0 +1,21 @@
+--- /private/tmp/meow-build-1020/kernel-work/build/gpu-src/xkpi/xnu/nmx_fb.cpp	2026-12-13 01:58:05
++++ /private/tmp/meow-build-gpurot/kw/build/gpu-src/xkpi/xnu/nmx_fb.cpp	2026-12-14 00:02:02
+@@ -85,6 +85,7 @@
+  * Any refusal here is a copied frame, as before.
+  */
+ #define NMX_SCANOUT_ABI_VERSION 2u
++#define NMX_SCANOUT_PREROTATED 0x100u   /* gfx-gpurot: q->flags, the surface is already in the panel's physical orientation */
+ struct NMXScanoutSurface {
+     unsigned int version;
+     unsigned int surfaceId;
+@@ -116,7 +117,9 @@
+ {
+     if (!dev || !q || q->version < NMX_SCANOUT_ABI_VERSION || !q->md) return kIOReturnBadArgument;
+     if (!nmxDirectEnabled()) return kIOReturnUnsupported;
+-    if (head == 0 && (rotFlags & NMX_SCANOUT_ROT_MASK)) return kIOReturnUnsupported;    /* the CPU rotates those */
++    /* the CPU rotates those, unless NMXAccel hands over a surface the GPU already rotated into the panel's physical
++       orientation (gfx-gpurot: NVMTL's scan-out companions, flag NMX_SCANOUT_PREROTATED) */
++    if (head == 0 && (rotFlags & NMX_SCANOUT_ROT_MASK) && !(q->flags & NMX_SCANOUT_PREROTATED)) return kIOReturnUnsupported;
+     if (q->format != 0x42475241u || !q->width || !q->height || q->width > 8192 || q->height > 8192 ||
+         q->pitch < q->width * 4u || (q->pitch & 63u))
+         return kIOReturnUnsupported;
