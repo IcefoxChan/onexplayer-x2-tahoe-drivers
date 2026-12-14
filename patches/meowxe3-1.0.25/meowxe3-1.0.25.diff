@@ -1,0 +1,117 @@
+--- bak125/drm_auth.c	2026-12-14 03:14:28
++++ kw/build/gpu-src/kpi/drm-kmod/drivers/gpu/drm/drm_auth.c	2026-12-14 03:14:28
+@@ -460,14 +460,21 @@
+ EXPORT_SYMBOL(drm_master_put);
+ 
+ /* Used by drm_client and drm_fb_helper */
++/*
++ * MeowXE3 1.0.25: macOS has no userland KMS compositor; the kernel framebuffer (NullMoth) owns the display. A Vulkan
++ * client that opens /dev/dri/card0 first becomes DRM master by Linux rules (drm_master_open), and while it held the
++ * device every in-kernel client commit - direct scan-out flips, panel copy flips and the restore to the copy buffer -
++ * failed with -EBUSY: the panel froze on a stale prerotated frame (2026-12-14, iconservicesagent at the login screen).
++ * In-kernel clients ignore a userland master here; userland KMS ioctls still need master as before.
++ */
++static int nmx_master_override_logged;
+ bool drm_master_internal_acquire(struct drm_device *dev)
+ {
+ 	mutex_lock(&dev->master_mutex);
+-	if (dev->master) {
+-		mutex_unlock(&dev->master_mutex);
+-		return false;
++	if (dev->master && !nmx_master_override_logged) {
++		nmx_master_override_logged = 1;
++		printf("NullMoth display: a userland DRM master holds the device - in-kernel display commits go ahead anyway (MeowXE3 1.0.25)\n");
+ 	}
+-
+ 	return true;
+ }
+ EXPORT_SYMBOL(drm_master_internal_acquire);
+--- bak125/nmx_fb_bridge.c	2026-12-14 03:14:28
++++ kw/build/gpu-src/xkpi/override/src/nmx_fb_bridge.c	2026-12-14 03:14:28
+@@ -14,6 +14,7 @@
+ #include <linux/pci.h>
+ #include <linux/iosys-map.h>
+ #include <linux/ktime.h>
++#include <linux/delay.h>
+ #include <linux/mutex.h>
+ #include <linux/workqueue.h>
+ #include <linux/wait.h>
+@@ -151,7 +152,14 @@
+     int direct_off;
+     unsigned direct_made, direct_fail;
+     uint64_t direct_commits, direct_commit_ns, direct_commit_max;   /* gfx-gpurot 2 */
++    /* 1.0.25: the restore to the copy buffer failed - retried at every later direct/copy call until it lands;
++     * direct_off_ns: when the latch was set (auto re-arm after kDirectRearmNs, up to kDirectRearmMax times) */
++    int home_pending[2];
++    uint64_t direct_off_ns;
++    unsigned direct_auto_rearms;
+ };
++#define kDirectRearmNs  (3ull * 1000000000ull)
++#define kDirectRearmMax 20
+ 
+ enum { SLOT_FREE, SLOT_WRITING, SLOT_QUEUED, SLOT_PENDING, SLOT_FRONT };
+ 
+@@ -1662,17 +1670,31 @@
+                (unsigned long long)fb->direct_commits, (unsigned long long)(dt / 1000),
+                (unsigned long long)(fb->direct_commit_ns / fb->direct_commits / 1000), (unsigned long long)(fb->direct_commit_max / 1000));
+     if (err || dt > kFlipMaxNs) {
+-        /* back on the output's own buffer for good: the copy path takes every frame from now on */
++        /* back on the output's own buffer: the copy path takes every frame until the latch re-arms */
+         direct_point(fb, head, to, home);
+         if (prev != NULL)
+             direct_point(fb, head, prev, home);
+-        int err2 = fb->dpms_on ? -drm_client_modeset_commit(&fb->client) : 0;
++        /* 1.0.25: the restore must land, or the panel keeps scanning out a stale direct frame while the copy path
++         * fills a buffer nobody shows (the 2026-12-14 freeze: commit and restore both -EBUSY) */
++        int err2 = 0, tries = 0;
++        if (fb->dpms_on) {
++            for (tries = 1; tries <= 5; tries++) {
++                err2 = -drm_client_modeset_commit(&fb->client);
++                if (!err2) break;
++                usleep_range(2000, 3000);
++            }
++        }
++        fb->home_pending[head] = err2 != 0;
+         mutex_lock(&fb->flip_lock);
+         fb->direct_cur[head] = NULL;
+         mutex_unlock(&fb->flip_lock);
+         fb->direct_off = 1;
+-        printf("NullMoth display: direct scan-out on head %d failed (%d, %llu ms; restore %d): off until restart, "
+-               "frames are copied\n", head, err, (unsigned long long)(dt / 1000000), err2);
++        fb->direct_off_ns = (uint64_t)ktime_get_ns();
++        printf("NullMoth display: direct scan-out on head %d failed (%d%s, %llu ms; restore %d after %d tries%s): "
++               "frames are copied, re-arms in %llu s\n", head, err,
++               err == EBUSY ? " EBUSY: commit refused (DRM master / busy CRTC)" : err == ETIMEDOUT || (!err && dt > kFlipMaxNs) ? " slow commit" : "",
++               (unsigned long long)(dt / 1000000), err2, tries, err2 ? ", restore retried on later frames" : "",
++               kDirectRearmNs / 1000000000ull);
+         return err ? err : ETIMEDOUT;
+     }
+     mutex_lock(&fb->flip_lock);
+@@ -1696,6 +1718,27 @@
+         goto out_unlocked;
+     }
+     mutex_lock(&fb->direct_lock);
++    if (fb->direct_off && (fb->home_pending[0] || fb->home_pending[1])) {
++        /* 1.0.25: a restore that failed is retried until the outputs show their copy buffers again */
++        mutex_lock(&fb->hp_lock);
++        if (fb->dpms_on) {
++            flips_hold(fb);
++            int e2 = -drm_client_modeset_commit(&fb->client);
++            flips_release(fb);
++            if (!e2) {
++                fb->home_pending[0] = fb->home_pending[1] = 0;
++                printf("NullMoth display: outputs back on their copy buffers (late restore)\n");
++            }
++        }
++        mutex_unlock(&fb->hp_lock);
++    }
++    if (fb->direct_off && !fb->home_pending[0] && !fb->home_pending[1] && fb->direct_auto_rearms < kDirectRearmMax &&
++        (uint64_t)ktime_get_ns() - fb->direct_off_ns > kDirectRearmNs) {
++        fb->direct_off = 0;
++        fb->direct_fail = 0;
++        fb->direct_auto_rearms++;
++        printf("NullMoth display: direct scan-out re-armed automatically (%u of %u)\n", fb->direct_auto_rearms, kDirectRearmMax);
++    }
+     if (fb->direct_off) {
+         err = EPERM;
+         goto out;
