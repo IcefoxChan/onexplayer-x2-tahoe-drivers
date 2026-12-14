@@ -1,0 +1,462 @@
+--- a/xnu/nmx_fb.cpp	2026-12-14 11:22:16
++++ b/xnu/nmx_fb.cpp	2026-12-14 12:14:57
+@@ -96,6 +96,112 @@
+     unsigned long long ns;
+     unsigned int flags;
+ };
++/*
++ * MeowXE3 1.0.28 gfx-freq: the render GT's clock and RC6 sampled every gNmxGs.periodMs (10 ms) instead of the 5-second
++ * snapshot (which read 0 MHz whenever it fell into RC6). Each ~1 s window: samples awake (clock > 0), their mean / max /
++ * min clock and a clock histogram, the mean over all samples (0 in RC6), RC6 residency from the hardware counter and
++ * from the sampled RC state. NMXAccel exposes them as debug.nmxgpu_* (nmxGfxStats). Also carries the gfx-async switch.
++ */
++extern "C" int nmx_fb_gpusample(void *dev, uint32_t *act, uint32_t *cst, uint32_t *rc6);
++extern "C" void nmx_fb_async_stats(uint64_t o[10]);
++extern "C" int nmx_fb_async_set(int v);
++struct NmxGfxStats { uint32_t version; int32_t setAsync; int32_t setSampleMs; uint32_t n; uint64_t v[40]; };
++#define NMX_GFXSTATS_VERSION 1u
++static struct {
++    void *dev; thread_call_t call; volatile bool stop; volatile uint32_t periodMs;
++    bool have; uint32_t n, busy, c6, actMax, actMinBusy, rc6Start; uint64_t actSum, actSumAll, tStart; uint32_t hist[6];
++    volatile uint64_t pub[16]; volatile uint32_t lastAct, lastCst; volatile uint64_t samples, errors, windows;
++    volatile uint32_t freq[7];
++} gNmxGs = { nullptr, nullptr, false, 10 };
++static void nmxGsArm()
++{
++    const uint32_t ms = gNmxGs.periodMs;
++    if (!ms || gNmxGs.stop || !gNmxGs.call) return;
++    uint64_t d;
++    clock_interval_to_deadline(ms, kMillisecondScale, &d);
++    thread_call_enter_delayed(gNmxGs.call, d);
++}
++static void nmxGsFire(thread_call_param_t, thread_call_param_t)
++{
++    if (gNmxGs.stop || !gNmxGs.dev) return;
++    uint32_t act = 0, cst = 0, rc6 = 0;
++    const uint64_t now = mach_absolute_time();          /* x86: the timebase is ns */
++    if (nmx_fb_gpusample(gNmxGs.dev, &act, &cst, &rc6) == 0) {
++        gNmxGs.samples++; gNmxGs.lastAct = act; gNmxGs.lastCst = cst;
++        if (!gNmxGs.have) {
++            gNmxGs.have = true; gNmxGs.tStart = now; gNmxGs.rc6Start = rc6;
++            gNmxGs.n = gNmxGs.busy = gNmxGs.c6 = gNmxGs.actMax = 0; gNmxGs.actMinBusy = ~0u; gNmxGs.actSum = gNmxGs.actSumAll = 0;
++            for (unsigned i = 0; i < 6; i++) gNmxGs.hist[i] = 0;
++        } else {
++            gNmxGs.n++; gNmxGs.actSumAll += act;
++            if (act) {
++                gNmxGs.busy++; gNmxGs.actSum += act;
++                if (act > gNmxGs.actMax) gNmxGs.actMax = act;
++                if (act < gNmxGs.actMinBusy) gNmxGs.actMinBusy = act;
++                gNmxGs.hist[act < 600 ? 0 : act < 1000 ? 1 : act < 1400 ? 2 : act < 1800 ? 3 : act < 2200 ? 4 : 5]++;
++            }
++            if (cst == 3) gNmxGs.c6++;
++            const uint64_t dt = now - gNmxGs.tStart;
++            if (dt >= 1000000000ull && gNmxGs.n) {
++                const uint64_t rc6ns = (uint64_t)(uint32_t)(rc6 - gNmxGs.rc6Start) * 1280ull;
++                uint64_t p[16];
++                p[0] = dt / 1000000; p[1] = gNmxGs.n; p[2] = gNmxGs.busy;
++                p[3] = gNmxGs.busy ? gNmxGs.actSum / gNmxGs.busy : 0; p[4] = gNmxGs.actSumAll / gNmxGs.n;
++                p[5] = gNmxGs.actMax; p[6] = gNmxGs.busy ? gNmxGs.actMinBusy : 0;
++                p[7] = rc6ns >= dt ? 1000 : rc6ns * 1000 / dt; p[8] = (uint64_t)gNmxGs.c6 * 1000 / gNmxGs.n;
++                for (unsigned i = 0; i < 6; i++) p[9 + i] = gNmxGs.hist[i];
++                p[15] = ++gNmxGs.windows;
++                for (unsigned i = 0; i < 16; i++) gNmxGs.pub[i] = p[i];
++                gNmxGs.tStart = now; gNmxGs.rc6Start = rc6;
++                gNmxGs.n = gNmxGs.busy = gNmxGs.c6 = gNmxGs.actMax = 0; gNmxGs.actMinBusy = ~0u; gNmxGs.actSum = gNmxGs.actSumAll = 0;
++                for (unsigned i = 0; i < 6; i++) gNmxGs.hist[i] = 0;
++            }
++        }
++    } else {
++        gNmxGs.errors++;
++    }
++    nmxGsArm();
++}
++static void nmxGsStart(void *dev)
++{
++    if (gNmxGs.dev || !dev) return;
++    gNmxGs.call = thread_call_allocate(nmxGsFire, nullptr);
++    if (!gNmxGs.call) return;
++    gNmxGs.dev = dev;
++    nmxGsArm();
++}
++static void nmxGsStop(void *dev)
++{
++    if (!gNmxGs.dev || gNmxGs.dev != dev) return;
++    gNmxGs.stop = true;
++    if (gNmxGs.call) {
++        thread_call_cancel(gNmxGs.call);
++        while (!thread_call_free(gNmxGs.call)) { thread_call_cancel(gNmxGs.call); IOSleep(5); }
++        gNmxGs.call = nullptr;
++    }
++    gNmxGs.dev = nullptr;
++}
++static IOReturn nmxGfxStats(NmxGfxStats *q)
++{
++    if (!q || q->version != NMX_GFXSTATS_VERSION) return kIOReturnBadArgument;
++    if (q->setAsync == 0 || q->setAsync == 1) nmx_fb_async_set(q->setAsync);
++    if (q->setSampleMs >= 0 && q->setSampleMs <= 1000) {
++        const uint32_t was = gNmxGs.periodMs;
++        gNmxGs.periodMs = (uint32_t)q->setSampleMs;
++        gNmxGs.have = false;
++        if (!was && gNmxGs.periodMs) nmxGsArm();
++    }
++    uint64_t a[10];
++    nmx_fb_async_stats(a);
++    for (unsigned i = 0; i < 10; i++) q->v[i] = a[i];
++    q->v[10] = gNmxGs.periodMs; q->v[11] = gNmxGs.lastAct; q->v[12] = gNmxGs.lastCst; q->v[13] = gNmxGs.samples;
++    q->v[14] = gNmxGs.errors; q->v[15] = gNmxGs.dev ? 1 : 0;
++    for (unsigned i = 0; i < 16; i++) q->v[16 + i] = gNmxGs.pub[i];
++    for (unsigned i = 0; i < 7; i++) q->v[32 + i] = gNmxGs.freq[i];
++    q->n = 39;
++    return kIOReturnSuccess;
++}
++
+ static int gNmxDirectCap = -1;
+ static bool nmxDirectEnabled()
+ {
+@@ -709,6 +815,7 @@
+                 me->setProperty("MeowXE3GPUMemory", summary);
+                 uint32_t f[7];
+                 if (nmx_fb_gpufreq(me->fDev, f) == 0) {
++                    for (unsigned i = 0; i < 7; i++) gNmxGs.freq[i] = f[i];    /* 1.0.28: for debug.nmxgpu_freq */
+                     char fs[160];
+                     snprintf(fs, sizeof(fs), "actual %u MHz, requested %u MHz; hardware RP0 %u, RPe %u, RPn %u MHz",
+                              f[0], f[1], f[4], f[5], f[6]);
+@@ -918,6 +1025,7 @@
+             fVblNext = d;
+             thread_call_enter_delayed(fVblTimer, d);
+         }
++        if (fFlags & kFbAccelHead) nmxGsStart(fDev);    /* 1.0.28 gfx-freq */
+         if ((fMemTimer = thread_call_allocate(memFire, this)) != nullptr) {
+             uint64_t d;
+             clock_interval_to_deadline(5, kSecondScale, &d);
+@@ -961,6 +1069,7 @@
+             while (!thread_call_free(fMemTimer)) { thread_call_cancel(fMemTimer); IOSleep(5); }
+             fMemTimer = nullptr;
+         }
++        nmxGsStop(fDev);                /* 1.0.28 */
+         OSSafeReleaseNULL(fAccel);
+         IOFramebuffer::stop(provider);
+     }
+@@ -991,6 +1100,8 @@
+     IOReturn callPlatformFunction(const OSSymbol *fn, bool wait, void *p1, void *p2, void *p3, void *p4) override {
+         if (!(fFlags & kFbAccelHead) || fn == nullptr)
+             return IOFramebuffer::callPlatformFunction(fn, wait, p1, p2, p3, p4);
++        if (fn->isEqualTo("nmxGfxStats"))                   /* 1.0.28: gfx-async switch + counters, gfx-freq sampler */
++            return nmxGfxStats((NmxGfxStats *)p1);
+         if (fn->isEqualTo("nmxDisplayReady")) {             /* NMXAccel armed this head (its phase 1) */
+             IOService *a = OSDynamicCast(IOService, (OSObject *)p1);
+             if (!a) return kIOReturnBadArgument;
+--- a/override/src/nmx_fb_bridge.c	2026-12-14 08:33:10
++++ b/override/src/nmx_fb_bridge.c	2026-12-14 12:14:57
+@@ -30,6 +30,9 @@
+ #include <drm/drm_gem.h>
+ #include <linux/idr.h>
+ #include <drm/drm_drv.h>
++#include <drm/drm_atomic.h>
++#include <drm/drm_atomic_uapi.h>
++#include <linux/completion.h>
+ #include <linux/dma-buf.h>
+ #include <linux/dma-mapping.h>
+ #include <linux/scatterlist.h>
+@@ -148,6 +151,7 @@
+     struct mutex direct_lock;
+     struct nmx_direct_ent dent[NMX_DIRECT_MAX];
+     struct drm_framebuffer *direct_cur[2];
++    struct drm_framebuffer *direct_prev[2];     /* 1.0.28: still shown until direct_cur's nonblocking flip latches */
+     uint64_t direct_tick;
+     int direct_off;
+     unsigned direct_made, direct_fail;
+@@ -1114,6 +1118,7 @@
+             fb->slot_state[q] = SLOT_FRONT;
+             fb->front = q;
+             fb->direct_cur[0] = NULL;       /* 1.0.18: a copied frame replaced a direct one on the panel */
++            fb->direct_prev[0] = NULL;
+             fb->buffer = fb->slot[q];
+             fb->map = fb->slot_map[q];
+         }
+@@ -1220,6 +1225,16 @@
+ }
+ 
+ int (*nmx_xe_gpufreq_hook)(struct drm_device *dev, uint32_t freq[7]);   /* set by xe's module init */
++
++/* MeowXE3 1.0.28 gfx-freq: one cheap sample (no forcewake, no GuC request): actual clock, RC state, RC6 counter */
++int (*nmx_xe_gpusample_hook)(struct drm_device *dev, uint32_t *act, uint32_t *cst, uint32_t *rc6);
++int nmx_fb_gpusample(void *devp, uint32_t *act, uint32_t *cst, uint32_t *rc6)
++{
++    struct nmx_fb *fb = fb_of(devp);
++    if (fb == NULL || fb->client.dev == NULL || nmx_xe_gpusample_hook == NULL)
++        return ENODEV;
++    return nmx_xe_gpusample_hook(fb->client.dev, act, cst, rc6);
++}
+ 
+ int nmx_fb_gpufreq(void *devp, uint32_t freq[7])
+ {
+@@ -1502,7 +1517,8 @@
+ {
+     int on;
+     mutex_lock(&fb->flip_lock);
+-    on = e->dfb != NULL && (fb->direct_cur[0] == e->dfb || fb->direct_cur[1] == e->dfb);
++    on = e->dfb != NULL && (fb->direct_cur[0] == e->dfb || fb->direct_cur[1] == e->dfb ||
++                            fb->direct_prev[0] == e->dfb || fb->direct_prev[1] == e->dfb);
+     mutex_unlock(&fb->flip_lock);
+     return on;
+ }
+@@ -1646,10 +1662,139 @@
+                              : (fb->next > 0 && fb->ext[0].buf != NULL && ms->fb == fb->ext[0].buf->fb);
+         if (mine || (also != NULL && ms->fb == also))
+             ms->fb = to;
++    }
++    mutex_unlock(&fb->client.modeset_mutex);
++}
++
++/*
++ * MeowXE3 1.0.28 gfx-async: a direct flip of the panel (head 0) as a nonblocking atomic page flip of its primary plane
++ * only, instead of drm_client_modeset_commit (every plane and the CRTC, blocking until the flip latched at vertical
++ * blank: ~3.5-5.5 ms of every frame, in series with the frame's GPU time, so heavy frames missed every other vblank).
++ * The commit returns once queued; the next flip first waits for this one's flip_done (one flip in flight, as the DRM
++ * core requires of nonblocking commits). NMXAccel completes WindowServer's transaction when the call returns, so the
++ * next frame renders while this one waits for vertical blank. Switch nmx_fb_async_flip (NMXAccel
++ * debug.nmxfb_async_flip, default 0). An error falls back to the blocking commit for that frame; 3 in a row turn it off.
++ */
++int nmx_fb_async_flip;
++static uint64_t g_af_flips, g_af_fallbacks, g_af_waits, g_af_wait_ns, g_af_submit_ns, g_af_timeouts, g_af_wait_max, g_af_offs;
++static int g_af_last_err, g_af_err_run;
++
++/* the one CRTC showing head 0's buffers (a slot buffer or the direct buffer prev); *n = how many show them */
++static struct drm_crtc *direct_head0_crtc(struct nmx_fb *fb, const struct drm_framebuffer *prev, int *n)
++{
++    struct drm_mode_set *ms;
++    struct drm_crtc *c = NULL;
++    int k = 0;
++    mutex_lock(&fb->client.modeset_mutex);
++    drm_client_for_each_modeset(ms, &fb->client) {
++        if (ms->mode == NULL || ms->fb == NULL || ms->crtc == NULL)
++            continue;
++        if (fb_is_slot(fb, ms->fb) || (prev != NULL && ms->fb == prev)) {
++            c = ms->crtc;
++            k++;
++        }
+     }
+     mutex_unlock(&fb->client.modeset_mutex);
++    *n = k;
++    return c;
+ }
+ 
++static int direct_async(struct nmx_fb *fb, struct drm_crtc *crtc, struct drm_framebuffer *to)
++{
++    struct drm_device *dev = fb->client.dev;
++    struct drm_modeset_acquire_ctx ctx;
++    struct drm_atomic_state *state;
++    struct drm_crtc_commit *pc;
++    struct drm_crtc_state *cs;
++    struct drm_plane_state *ps;
++    uint64_t t0 = (uint64_t)ktime_get_ns(), t1, dt;
++    int ret;
++
++    /* one flip in flight: the previous commit on this CRTC must have latched (a nonblocking commit is -EBUSY otherwise) */
++    spin_lock(&crtc->commit_lock);
++    pc = list_first_entry_or_null(&crtc->commit_list, struct drm_crtc_commit, commit_entry);
++    if (pc != NULL)
++        drm_crtc_commit_get(pc);
++    spin_unlock(&crtc->commit_lock);
++    if (pc != NULL) {
++        if (!try_wait_for_completion(&pc->flip_done)) {
++            g_af_waits++;
++            if (wait_for_completion_timeout(&pc->flip_done, msecs_to_jiffies(100)) == 0) {
++                drm_crtc_commit_put(pc);
++                g_af_timeouts++;
++                return -ETIMEDOUT;
++            }
++        }
++        drm_crtc_commit_put(pc);
++    }
++    t1 = (uint64_t)ktime_get_ns();
++    dt = t1 - t0;
++    g_af_wait_ns += dt;
++    if (dt > g_af_wait_max)
++        g_af_wait_max = dt;
++
++    drm_modeset_acquire_init(&ctx, 0);
++    state = drm_atomic_state_alloc(dev);
++    if (state == NULL) {
++        ret = -ENOMEM;
++        goto out_ctx;
++    }
++    state->acquire_ctx = &ctx;
++retry:
++    cs = drm_atomic_get_crtc_state(state, crtc);
++    if (IS_ERR(cs)) {
++        ret = PTR_ERR(cs);
++        goto out;
++    }
++    if (!cs->active) {
++        ret = -EINVAL;
++        goto out;
++    }
++    cs->event = NULL;
++    ps = drm_atomic_get_plane_state(state, crtc->primary);
++    if (IS_ERR(ps)) {
++        ret = PTR_ERR(ps);
++        goto out;
++    }
++    if (ps->crtc != crtc || ps->fb == NULL || ps->fb->width != to->width || ps->fb->height != to->height) {
++        ret = -ERANGE;
++        goto out;
++    }
++    drm_atomic_set_fb_for_plane(ps, to);
++    state->allow_modeset = false;
++    ret = drm_atomic_nonblocking_commit(state);
++out:
++    if (ret == -EDEADLK) {
++        drm_atomic_state_clear(state);
++        drm_modeset_backoff(&ctx);
++        goto retry;
++    }
++    drm_atomic_state_put(state);
++out_ctx:
++    drm_modeset_drop_locks(&ctx);
++    drm_modeset_acquire_fini(&ctx);
++    g_af_submit_ns += (uint64_t)ktime_get_ns() - t1;
++    return ret;
++}
++
++void nmx_fb_async_stats(uint64_t o[10])
++{
++    o[0] = g_af_flips; o[1] = g_af_fallbacks; o[2] = g_af_waits; o[3] = g_af_wait_ns / 1000; o[4] = g_af_submit_ns / 1000;
++    o[5] = g_af_timeouts; o[6] = g_af_wait_max / 1000; o[7] = (uint64_t)(int64_t)g_af_last_err; o[8] = g_af_offs;
++    o[9] = (uint64_t)nmx_fb_async_flip;
++}
++
++int nmx_fb_async_set(int v)
++{
++    if (v == 0 || v == 1) {
++        if (v != nmx_fb_async_flip)
++            printf("NullMoth display: nonblocking direct flips %s\n", v ? "on" : "off");
++        nmx_fb_async_flip = v;
++        g_af_err_run = 0;
++    }
++    return nmx_fb_async_flip;
++}
++
+ /* the outputs of head on 'to' (a direct buffer); hp_lock held, and for head 0 flips held, for head 1 ext_lock held */
+ static int direct_commit(struct nmx_fb *fb, int head, struct drm_framebuffer *to)
+ {
+@@ -1660,9 +1805,32 @@
+     if (prev == to)
+         return 0;       /* the same surface again: it is on the output already, and the display reads its pages */
+     home = head == 0 ? fb->slot[fb->front]->fb : fb->ext[0].buf->fb;
++    int an = 0, async = 0;
++    struct drm_crtc *acrtc = (head == 0 && nmx_fb_async_flip == 1) ? direct_head0_crtc(fb, prev, &an) : NULL;
+     direct_point(fb, head, prev, to);
+     uint64_t t0 = (uint64_t)ktime_get_ns();
+-    int err = -drm_client_modeset_commit(&fb->client);
++    int err;
++    if (acrtc != NULL && an == 1) {      /* 1.0.28 gfx-async */
++        int ae = direct_async(fb, acrtc, to);
++        if (ae == 0) {
++            async = 1;
++            g_af_flips++;
++            g_af_err_run = 0;
++        } else {
++            g_af_fallbacks++;
++            g_af_last_err = ae;
++            if (++g_af_err_run >= 3) {
++                nmx_fb_async_flip = 0;
++                g_af_offs++;
++                printf("NullMoth display: nonblocking direct flip failed 3 times (last %d): blocking flips from now on\n", ae);
++            } else if (g_af_fallbacks <= 8) {
++                printf("NullMoth display: nonblocking direct flip failed (%d): blocking commit for this frame\n", ae);
++            }
++        }
++    } else if (head == 0 && nmx_fb_async_flip == 1) {
++        g_af_fallbacks++;
++    }
++    err = async ? 0 : -drm_client_modeset_commit(&fb->client);
+     uint64_t dt = (uint64_t)ktime_get_ns() - t0;
+     fb->direct_commits++;
+     fb->direct_commit_ns += dt;
+@@ -1688,7 +1856,7 @@
+         }
+         fb->home_pending[head] = err2 != 0;
+         mutex_lock(&fb->flip_lock);
+-        fb->direct_cur[head] = NULL;
++        fb->direct_cur[head] = NULL; fb->direct_prev[head] = NULL;
+         mutex_unlock(&fb->flip_lock);
+         fb->direct_off = 1;
+         fb->direct_off_ns = (uint64_t)ktime_get_ns();
+@@ -1701,6 +1869,7 @@
+     }
+     mutex_lock(&fb->flip_lock);
+     fb->direct_cur[head] = to;
++    fb->direct_prev[head] = async ? prev : NULL;
+     mutex_unlock(&fb->flip_lock);
+     return 0;
+ }
+@@ -1853,7 +2022,7 @@
+         }
+         if (!err) {
+             mutex_lock(&fb->flip_lock);
+-            fb->direct_cur[head] = NULL;
++            fb->direct_cur[head] = NULL; fb->direct_prev[head] = NULL;
+             mutex_unlock(&fb->flip_lock);
+         }
+     }
+--- a/override/xe/nmx_xe_module.c	2026-12-14 00:50:48
++++ b/override/xe/nmx_xe_module.c	2026-12-14 12:14:57
+@@ -28,6 +28,8 @@
+ #include "intel_display_types.h"
+ #include "xe_guc_pc.h"
+ #include "xe_pm.h"
++#include "xe_mmio.h"
++#include "regs/xe_gt_regs.h"
+ #include "xe_ggtt.h"
+ #include "xe_res_cursor.h"
+ #include <drm/drm_framebuffer.h>
+@@ -41,7 +43,8 @@
+ extern uint64_t (*nmx_xe_tt_usage_hook)(struct drm_device *dev, uint64_t *size);   /* override/src/nmx_fb_bridge.c */
+ extern int (*nmx_xe_backlight_hook)(struct drm_device *dev, int set, int *cur);     /* override/src/nmx_fb_bridge.c */
+ extern int (*nmx_xe_gpufreq_hook)(struct drm_device *dev, uint32_t freq[7]);        /* override/src/nmx_fb_bridge.c */
+-extern int (*nmx_xe_fb_persist_hook)(struct drm_framebuffer *f, int pin);          /* override/src/nmx_fb_bridge.c */
++extern int (*nmx_xe_fb_persist_hook)(struct drm_framebuffer *f, int pin);
++extern int (*nmx_xe_gpusample_hook)(struct drm_device *dev, uint32_t *act, uint32_t *cst, uint32_t *rc6);   /* 1.0.28 */          /* override/src/nmx_fb_bridge.c */
+ 
+ int nmx_xnu_nvram_int(const char *key);	/* xnu/nmx_kext.cpp */
+ 
+@@ -102,6 +105,29 @@
+ }
+ 
+ /*
++ * MeowXE3 1.0.28 gfx-freq: one sample for NMXGPUFB's 10 ms sampler. Register reads only: the actual clock
++ * (MTL_MIRROR_TARGET_WP1, 0 while the GT sleeps in RC6), the GT's RC state (GT_CORE_STATUS, 3 = C6) and the RC6
++ * residency counter (GT_GFX_RC6, 1.28 us units, 32 bits). No forcewake (it would wake the GT and spoil RC6) and no
++ * GuC request; nothing when the device is runtime-suspended.
++ */
++static int nmx_xe_gpusample(struct drm_device *dev, uint32_t *act, uint32_t *cst, uint32_t *rc6)
++{
++    if (dev == NULL || dev->driver == NULL || dev->driver->name == NULL || strcmp(dev->driver->name, "xe") != 0)
++        return ENODEV;
++    struct xe_device *xe = to_xe_device(dev);
++    struct xe_gt *gt = xe_root_mmio_gt(xe);
++    if (gt == NULL)
++        return ENODEV;
++    if (!xe_pm_runtime_get_if_active(xe))
++        return EAGAIN;
++    *act = xe_guc_pc_get_act_freq(&gt->uc.guc.pc);
++    *cst = REG_FIELD_GET(RCN_MASK, xe_mmio_read32(&gt->mmio, GT_CORE_STATUS));
++    *rc6 = (uint32_t)xe_guc_pc_rc6_residency(&gt->uc.guc.pc);
++    xe_pm_runtime_put(xe);
++    return 0;
++}
++
++/*
+  * MeowXE3: the eDP panel's backlight for macOS's brightness keys and slider (NMXIntelGPUFB's backlight handler). The
+  * level goes through intel_backlight_set_acpi, the display driver's entry for firmware (ACPI) brightness requests: a
+  * 0..100 level scaled into the panel's PWM range, above its minimum, applied while the backlight is on.
+@@ -279,6 +305,7 @@
+     nmx_xe_tt_usage_hook = nmx_xe_tt_usage;
+     nmx_xe_backlight_hook = nmx_xe_backlight;
+     nmx_xe_gpufreq_hook = nmx_xe_gpufreq;
++    nmx_xe_gpusample_hook = nmx_xe_gpusample;
+ 	for (nmx_xe_done = 0; nmx_xe_done < (int)ARRAY_SIZE(nmx_xe_steps); nmx_xe_done++) {
+ 		int err = nmx_xe_steps[nmx_xe_done].init();
+ 		if (err) {

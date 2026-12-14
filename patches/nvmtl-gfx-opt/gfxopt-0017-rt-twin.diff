@@ -1,0 +1,179 @@
+--- /Users/chen/sbtest/venc/plugin/NVMTLObjects.m	2026-12-14 12:27:04
++++ plugin/NVMTLObjects.m	2026-12-14 13:04:17
+@@ -930,10 +930,23 @@
+ #include <fcntl.h>
+ #include <unistd.h>
+ #include <errno.h>
++
++/* gfx-opt 0017: per-surface write generation (this process): every GPU write NVMTL records on an IOSurface bumps it,
++   so a render twin knows whether the surface changed since the twin was copied back (then it must be copied in again). */
++static NSMutableDictionary *g_rtt_gen;
++static int nvmtl_rt_twin_on(void);
++static uint64_t nvmtl_rtt_gen(uint32_t sid, int bump) {
++    @synchronized ([NSNumber class]) {
++        if (!g_rtt_gen) g_rtt_gen = [NSMutableDictionary new];
++        NSNumber *k = @(sid); uint64_t g = [g_rtt_gen[k] unsignedLongLongValue];
++        if (bump) { g++; g_rtt_gen[k] = @(g); if (g_rtt_gen.count > 4096) [g_rtt_gen removeAllObjects]; }
++        return g; }
++}
+ static void nvmtl_surf_dirty(NVMTLCommandBuffer *cb, NVMTLTexture *t) {
+     if (!cb || !t) return;
+     NVMTLTexture *r = t->_parent ? t->_parent : t;
+     if (!r->_surf) return;
++    if (r->_hostOn && nvmtl_rt_twin_on()) (void)nvmtl_rtt_gen((uint32_t)IOSurfaceGetID(r->_surf), 1);
+     if (!cb->_surfDirty) cb->_surfDirty = [NSMutableSet new];
+     [cb->_surfDirty addObject:r];
+     if (!cb->_surfAll) cb->_surfAll = [NSMutableSet new];
+@@ -2598,6 +2611,79 @@
+ unsigned nvmtl_apps1_resolve_miss, nvmtl_apps1_resolve_extra, nvmtl_apps1_ds_resolve_miss;
+ @interface NVMTLRenderCommandEncoder () { @public NSData *_sampKey; } @end   // MeowXE3 ui-perf: memoised pixel-sampler key
+ static int nvmtl_sampkey_memo_off(void) { static int off = -1; if (off < 0) off = getenv("NVMTL_NO_SAMPKEY_MEMO") != NULL; return off; }
++/* gfx-opt 0017: render twins. On Intel an IOSurface texture is a LINEAR image over the surface's own pages
++   (nvmtl_surface_host_image), and Xe3 fills a linear colour attachment ~8x slower than an optimal-tiled one
++   (vkb on X2: 6.7 vs 57 Gpix/s at 2048x2048, every memory type alike; mtlb: IOSurface 7.2 vs private 55).
++   So a render pass on such a surface draws into an optimal-tiled scratch image of the same size and format:
++   copied in from the surface when the pass loads it, copied back when the pass ends - all in the same command
++   buffer, so what other processes and the CPU see is unchanged. The scratch is kept per surface (small LRU,
++   retained by every command buffer that uses it). On: /var/db/nvmtl-rt-twin or NVMTL_RT_TWIN=1; NVMTL_RT_TWIN=0 off.
++   Surfaces under NVMTL_RT_TWIN_MIN pixels (default 512x512) are left alone. */
++@interface NVMTLRtTwin : NSObject { @public nvk_image _img; uint32_t _sid, _w, _h, _fmt; uint64_t _used; uint64_t _validGen; uint32_t _validSeed, _pendSeed; BOOL _valid; } @end
++@implementation NVMTLRtTwin
++- (void)dealloc { if (_img.img) nvmtl_vk_image_destroy(&_img); }
++@end
++static int nvmtl_rt_twin_on(void) {
++    static int on = -1;
++    if (on < 0) { const char *e = getenv("NVMTL_RT_TWIN");
++        on = e && *e ? (e[0] != '0') : access("/var/db/nvmtl-rt-twin", F_OK) == 0;
++        nvlog("gfx-opt 0017: render twins %s (IOSurface colour attachments drawn optimal-tiled, copied in/out; /var/db/nvmtl-rt-twin, NVMTL_RT_TWIN)", on ? "ON" : "off"); }
++    return on;
++}
++static uint64_t nvmtl_rt_twin_min(void) {
++    static long long v = -1; if (v < 0) { const char *e = getenv("NVMTL_RT_TWIN_MIN"); v = e && *e ? atoll(e) : 512 * 512; } return (uint64_t)v;
++}
++static unsigned long long g_rtt_made, g_rtt_used, g_rtt_fail;
++static unsigned long long g_rtt_in, g_rtt_skip, g_rtt_out_full, g_rtt_out_bb;
++/* skipping the copy-in when the twin still matches the surface is only done where no OTHER process draws into the
++   surfaces this one renders to (GPU writes do not move an IOSurface's seed): WindowServer. NVMTL_RT_TWIN_KEEP=1/0 overrides. */
++static int nvmtl_rt_twin_keep(void) {
++    static int k = -1;
++    if (k < 0) { const char *e = getenv("NVMTL_RT_TWIN_KEEP"); const char *me = getprogname();
++        k = e && *e ? e[0] != '0' : (me && !strcmp(me, "WindowServer")); }
++    return k;
++}
++static NVMTLRtTwin *nvmtl_rt_twin_get(uint32_t sid, const nvk_image *ri) {
++    static NSMutableArray *cache; static uint64_t tick;
++    @synchronized ([NVMTLRtTwin class]) {
++        if (!cache) cache = [NSMutableArray new];
++        tick++;
++        for (NVMTLRtTwin *t in cache) if (t->_sid == sid && t->_w == ri->w && t->_h == ri->h && t->_fmt == ri->fmt) { t->_used = tick; g_rtt_used++; return t; }
++        NVMTLRtTwin *t = [NVMTLRtTwin new];
++        if (nvmtl_vk_image_create_typed(ri->w, ri->h, ri->fmt, ri->bpp, 0, 1, 0, 2, 1, &t->_img) || !t->_img.img) {
++            g_rtt_fail++; if (g_rtt_fail <= 4) nvlog("gfx-opt 0017: render twin %ux%u VkFormat %u could not be made - the surface is drawn linear", ri->w, ri->h, ri->fmt);
++            memset(&t->_img, 0, sizeof t->_img); return nil; }
++        t->_sid = sid; t->_w = ri->w; t->_h = ri->h; t->_fmt = ri->fmt; t->_used = tick; g_rtt_made++;
++        if (cache.count >= 6) { NSUInteger o = 0; for (NSUInteger k = 1; k < cache.count; k++) if (((NVMTLRtTwin *)cache[k])->_used < ((NVMTLRtTwin *)cache[o])->_used) o = k; [cache removeObjectAtIndex:o]; }
++        [cache addObject:t];
++        if (g_rtt_made <= 8 || !(g_rtt_made & (g_rtt_made - 1)))
++            nvlog("gfx-opt 0017: render twin for surface %u %ux%u VkFormat %u (%llu made, %llu reused, %llu failed)", sid, ri->w, ri->h, ri->fmt, g_rtt_made, g_rtt_used, g_rtt_fail);
++        return t;
++    }
++}
++static void nvmtl_rt_twins_out(NVMTLRenderCommandEncoder *e) {
++    for (int i = 0; i < NVMTL_NCOL; i++) {
++        if (!e->_rtTwinSrc[i]) continue;
++        nvk_image *s = e->_rtTwinSrc[i], *d = e->_rtTwinDst[i];
++        NVMTLRtTwin *tw = (__bridge NVMTLRtTwin *)e->_rtTwinObj[i];
++        uint32_t x = 0, y = 0, w = d->w, h = d->h;
++        if (e->_rtTwinLoad[i] && e->_rtScSet && !e->_rtFull) {
++            uint32_t x1 = e->_rtBB[2] < d->w ? e->_rtBB[2] : d->w, y1 = e->_rtBB[3] < d->h ? e->_rtBB[3] : d->h;
++            x = e->_rtBB[0] < x1 ? e->_rtBB[0] : x1; y = e->_rtBB[1] < y1 ? e->_rtBB[1] : y1; w = x1 - x; h = y1 - y;
++        }
++        int bad = 0;
++        if (w && h) bad = nvmtl_vk_cmd_copy_image_sub(&e->_cb->_c, s, 0, 0, x, y, d, 0, 0, x, y, w, h);
++        if (bad) { static int said; if (said++ < 4) nvlog("gfx-opt 0017: render twin copy back to the %ux%u surface FAILED - that pass is lost", d->w, d->h); }
++        if (w == d->w && h == d->h) g_rtt_out_full++; else g_rtt_out_bb++;
++        /* the twin now matches the surface: inside the box it was copied back, outside it the pass could not draw
++           (scissor) and the twin held what the surface held (copied in, or still valid) */
++        if (tw && !bad) { tw->_valid = YES; tw->_validGen = nvmtl_rtt_gen(tw->_sid, 0); tw->_validSeed = tw->_pendSeed; }
++        e->_rtTwinSrc[i] = e->_rtTwinDst[i] = NULL; e->_rtTwinObj[i] = NULL;
++    }
++    if (g_rtt_made) { static unsigned long long n; if (!(++n & 0x3ff)) nvlog("gfx-opt 0017: render twins: %llu made, %llu reused, copy-in %llu, copy-in skipped %llu, copy-out full %llu, scissor-box %llu", g_rtt_made, g_rtt_used, g_rtt_in, g_rtt_skip, g_rtt_out_full, g_rtt_out_bb); }
++    e->_rtScSet = e->_rtFull = NO;
++}
++
+ @implementation NVMTLRenderCommandEncoder
+ - (NSUInteger)tileWidth { return 0; }
+ - (NSUInteger)tileHeight { return 0; }
+@@ -2704,6 +2790,7 @@
+         code:MTLCommandBufferErrorInternal userInfo:@{NSLocalizedDescriptionKey:message}]];
+     return NO;
+ }
++
+ - (BOOL)nvmtlBuildPass:(MTLRenderPassDescriptor *)d {
+     NVMTLCommandBuffer *cb = _cb;
+     memset(&_pass, 0, sizeof _pass); cb->_c.depth_view = NULL;
+@@ -2740,8 +2827,25 @@
+         if (ca.depthPlane && [t nvi]->mtl_type != 7) { static int said;
+             if (said++ < 4) nvlog("encoder: apps2 colour %u sets depthPlane %lu on a texture of type %u, which is not 3D — depthPlane IGNORED, its slice %lu is used", i, (unsigned long)ca.depthPlane, [t nvi]->mtl_type, (unsigned long)ca.slice); }
+         int ta8 = 0; uint32_t tvk = nvmtl_tex_attach_vkfmt(t, &ta8);
+-        if (nvmtl_vk_cmd_attachment_view_n(&cb->_c, [t nvi], 0, t->_baseLevel + (uint32_t)ca.level, t->_baseSlice + zslice, NL, tvk, ta8, &_pass.colview[i], &cw, &ch)) return NO;
+-        _pass.col[i] = [t nvi]; _pass.colw[i] = cw; _pass.colh[i] = ch;
++        nvk_image *cimg = [t nvi];
++        _rtTwinSrc[i] = _rtTwinDst[i] = NULL;
++        { NVMTLTexture *rr = t->_parent ? t->_parent : t; nvk_image *ri = [rr nvi];
++          if (rr->_hostOn && rr->_surf && nvmtl_rt_twin_on() && ri->mtl_type == 2 && ri->mips <= 1 && ri->layers <= 1 && NL == 1
++              && t->_baseLevel + (uint32_t)ca.level == 0 && t->_baseSlice + zslice == 0 && !ta8 && tvk == ri->fmt
++              && (uint64_t)ri->w * ri->h >= nvmtl_rt_twin_min()) {
++              NVMTLRtTwin *tw = nvmtl_rt_twin_get((uint32_t)IOSurfaceGetID(rr->_surf), ri);
++              const uint32_t sid = (uint32_t)IOSurfaceGetID(rr->_surf);
++              const int keeps = nvmtl_load_keeps(ca.loadAction);
++              int skip = 0;
++              if (tw && keeps && tw->_valid && nvmtl_rt_twin_keep() && tw->_validSeed == IOSurfaceGetSeed(rr->_surf)
++                  && nvmtl_rtt_gen(sid, 0) == tw->_validGen + (i == 0 ? 1u : 0u)) skip = 1;
++              if (tw) { tw->_valid = NO; tw->_pendSeed = IOSurfaceGetSeed(rr->_surf); }
++              if (tw && (!keeps || skip || !nvmtl_vk_cmd_copy_image_sub(&cb->_c, ri, 0, 0, 0, 0, &tw->_img, 0, 0, 0, 0, ri->w, ri->h))) {
++                  if (keeps) { if (skip) g_rtt_skip++; else g_rtt_in++; }
++                  [cb->_resources addObject:tw];
++                  cimg = &tw->_img; _rtTwinSrc[i] = &tw->_img; _rtTwinDst[i] = ri; _rtTwinObj[i] = (__bridge void *)tw; _rtTwinLoad[i] = keeps ? YES : NO; } } }
++        if (nvmtl_vk_cmd_attachment_view_n(&cb->_c, cimg, 0, t->_baseLevel + (uint32_t)ca.level, t->_baseSlice + zslice, NL, tvk, ta8, &_pass.colview[i], &cw, &ch)) return NO;
++        _pass.col[i] = cimg; _pass.colw[i] = cw; _pass.colh[i] = ch;
+         _pass.col_level[i] = t->_baseLevel + (uint32_t)ca.level; _pass.col_layer[i] = t->_baseSlice + zslice;
+         _pass.colfmt[i] = tvk;
+         MTLClearColor cc = ca.clearColor;
+@@ -3141,6 +3245,7 @@
+     _cb->_nEnd++;
+     [self nvmtlCloseVisibility];
+     if (_begun) nvmtl_vk_cmd_end_render(&_cb->_c);
++    if (_begun) nvmtl_rt_twins_out(self);
+     NSMutableDictionary *groups = [NSMutableDictionary new];
+     BOOL needScratch = NO;
+     for (NSArray *record in _visRecords) {
+@@ -3188,6 +3293,7 @@
+         case 2:
+             if (nvmtl_vk_cmd_empty_pass(&_cb->_c, &_pass)) nvlog("encoder: apps2 empty pass FAILED — its clears and resolves are NOT applied");
+             else { static int said; if (said++ < 4) nvlog("encoder: apps2 empty pass (the clears/resolves of a pass with no draws)"); }
++            _rtFull = YES; nvmtl_rt_twins_out(self);
+             if (_resolve) { NVMTLTexture *rs = _resolve->_parent ? _resolve->_parent : _resolve; if (rs->_surf) nvmtl_surf_dirty(_cb, rs); }
+             return;
+         default: break;
+@@ -3207,6 +3313,9 @@
+ - (void)setScissorRects:(const MTLScissorRect *)r count:(NSUInteger)n { if (r && n) [self setScissorRect:r[0]]; }
+ - (void)setScissorRect:(MTLScissorRect)r {
+     nvtrace("SC %lu %lu %lu %lu", (unsigned long)r.x, (unsigned long)r.y, (unsigned long)r.width, (unsigned long)r.height);
++    { const uint32_t x0 = (uint32_t)r.x, y0 = (uint32_t)r.y, x1 = (uint32_t)(r.x + r.width), y1 = (uint32_t)(r.y + r.height);
++      if (!_rtScSet) { _rtScSet = YES; _rtFull = _begun; _rtBB[0] = x0; _rtBB[1] = y0; _rtBB[2] = x1; _rtBB[3] = y1; }
++      else { if (x0 < _rtBB[0]) _rtBB[0] = x0; if (y0 < _rtBB[1]) _rtBB[1] = y0; if (x1 > _rtBB[2]) _rtBB[2] = x1; if (y1 > _rtBB[3]) _rtBB[3] = y1; } }
+     _sc[0] = (uint32_t)r.x; _sc[1] = (uint32_t)r.y; _sc[2] = (uint32_t)r.width; _sc[3] = (uint32_t)r.height; _hasSC = YES;
+     if (!_begun) return;
+     nvmtl_vk_cmd_set_scissor(&_cb->_c, (int32_t)r.x, (int32_t)r.y, (uint32_t)r.width, (uint32_t)r.height);
+--- /Users/chen/sbtest/venc/plugin/NVMTLObjects.h	2026-12-14 12:27:04
++++ plugin/NVMTLObjects.h	2026-12-14 12:56:50
+@@ -260,6 +260,8 @@
+ @interface NVMTLCommandBuffer () { @public NSString *_label; uint64_t _rep; } @end
+ @interface NVMTLCommandBuffer () { @public NSMutableSet *_stTwins; } @end
+ @interface NVMTLTexture () { @public nvk_image _stTwin; BOOL _stTwinTried; } @end
++// gfx-opt 0017 render twin: an IOSurface host image (linear) drawn through an optimal-tiled scratch image (NVMTLObjects.m)
++@interface NVMTLRenderCommandEncoder () { @public nvk_image *_rtTwinSrc[NVMTL_NCOL]; nvk_image *_rtTwinDst[NVMTL_NCOL]; void *_rtTwinObj[NVMTL_NCOL]; BOOL _rtTwinLoad[NVMTL_NCOL]; BOOL _rtScSet, _rtFull; uint32_t _rtBB[4]; } @end
+ @interface NVMTLDepthStencilState () { @public NSString *_label; } @end
+ @interface NVMTLSamplerState () { @public NSString *_label; } @end
+ @interface NVMTLComputePipelineState () { @public NSString *_label; } @end
