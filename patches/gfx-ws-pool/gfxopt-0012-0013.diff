@@ -1,0 +1,165 @@
+--- plugin/nvmtl_vk.c	2026-12-14 01:58:27
++++ /Users/chen/sbtest/build-gfxopt/plugin-unified/plugin/nvmtl_vk.c	2026-12-14 01:52:43
+@@ -500,7 +500,10 @@
+      * (ruid root / euid 501), so Mesa stops caching and cannot write root's cache dir any more; its nvmtl-mesa held only an index.
+      * The login transition's pipelines were compiled cold on every boot. */
+     const char *me = getprogname();
+-    if (!(e && e[0] == '1') && getuid() == geteuid() && !(me && !strcmp(me, "loginwindow"))) return;
++    /* gfx-opt 0013: every app, not only the ruid != euid ones: one file read at device start instead of a disk-cache lookup per
++     * shader, and pipelines Mesa's disk cache misses (it keys shaders, not whole pipelines). Off: /var/db/nvmtl-pcache-apps-off. */
++    if (!(e && e[0] == '1') && getuid() == geteuid() && !(me && !strcmp(me, "loginwindow"))
++        && access("/var/db/nvmtl-pcache-apps-off", F_OK) == 0) return;
+     PFN_vkCreatePipelineCache p_create = (PFN_vkCreatePipelineCache)pvkGetDeviceProcAddr(g_dev, "vkCreatePipelineCache");
+     p_pcache_get = (PFN_vkGetPipelineCacheData)pvkGetDeviceProcAddr(g_dev, "vkGetPipelineCacheData");
+     if (!p_create || !p_pcache_get) return;
+@@ -1885,8 +1888,17 @@
+ /* gfx-opt 0005: WindowServer is left out unless NVMTL_MEM_POOL=1. Its fresh image memory always came from the kernel
+  * zeroed (__GFP_ZERO) and its compositor surfaces evidently rely on that (partial redraws over a texture it never
+  * cleared): with reused memory holding a previous image, stale cursor / window pixels could be shown. Apps keep the pool. */
++/* gfx-opt 0012: WindowServer takes the pool again, colour images only, and every reused block is cleared to zero on the GPU
++ * (vkCmdClearColorImage in the pre-submit prologue of the next submit), so it reads exactly like the kernel's zeroed fresh
++ * memory 0005 relied on. A fresh 2560x1600 colour image costs ~5 ms of kernel BO create + zeroing on WindowServer's main
++ * thread; the fullscreen-enter transition makes dozens. Off: /var/db/nvmtl-ws-pool-off (or NVMTL_MEM_POOL=0) - 0005 again. */
++static int nvmtl_ws_proc(void) { static int v = -1; if (v < 0) { const char *me = getprogname(); v = me && !strcmp(me, "WindowServer"); } return v; }
++static int nvmtl_prologue_on(void);
++static int nvmtl_ws_pool_on(void) { static int v = -1; if (v < 0) { v = nvmtl_ws_proc() && access("/var/db/nvmtl-ws-pool-off", F_OK) != 0 && nvmtl_prologue_on();
++    if (nvmtl_ws_proc()) nvlog("gfx-opt 0012: WindowServer image memory pool %s (colour images, reused blocks GPU-cleared to zero; /var/db/nvmtl-ws-pool-off turns it off)", v ? "ON" : "off"); } return v; }
++static __thread int g_mpool_colour_tls, g_mpool_reused_tls;
+ static int nvmtl_mpool_on(void) { static int v = -1; if (v < 0) { const char *e = getenv("NVMTL_MEM_POOL"); const char *me = getprogname();
+-    v = !(e && e[0] == '0') && nvmtl_mpool_cap() > 0 && (!(me && !strcmp(me, "WindowServer")) || (e && e[0] == '1'));
++    v = !(e && e[0] == '0') && nvmtl_mpool_cap() > 0 && (!(me && !strcmp(me, "WindowServer")) || (e && e[0] == '1') || nvmtl_ws_pool_on());
+     nvlog("gfx-opt: image memory reuse pool %s (cap %llu MB, age %llu ms; NVMTL_MEM_POOL=%s)", v ? "ON" : "off", (unsigned long long)(nvmtl_mpool_cap() >> 20), (unsigned long long)(nvmtl_mpool_age_ns() / 1000000ull), e ? e : "unset"); } return v; }
+ static void nvmtl_mpool_census(const char *why) {
+     static _Atomic uint64_t n; const uint64_t k = atomic_fetch_add(&n, 1) + 1;
+@@ -1915,7 +1927,9 @@
+     pthread_mutex_unlock(&g_mpool_mx);
+ }
+ static VkDeviceMemory nvmtl_mpool_take(uint32_t mt, uint64_t need, uint64_t align, uint64_t *got, uint64_t *galign) {
++    g_mpool_reused_tls = 0;
+     if (!nvmtl_mpool_on() || need < 16384) return VK_NULL_HANDLE;
++    if (nvmtl_ws_proc() && !(g_mpool_colour_tls && nvmtl_ws_pool_on())) return VK_NULL_HANDLE;
+     const uint64_t done = atomic_load(&g_done_seq), slack = need / 8 > 65536 ? need / 8 : 65536;
+     int best = -1, busy = 0;
+     pthread_mutex_lock(&g_mpool_mx);
+@@ -1928,7 +1942,7 @@
+     VkDeviceMemory m = VK_NULL_HANDLE;
+     if (best >= 0) { m = g_mpool[best].mem; *got = g_mpool[best].size; *galign = g_mpool[best].align; g_mpool_bytes -= g_mpool[best].size; g_mpool[best] = g_mpool[--g_mpool_n]; }
+     pthread_mutex_unlock(&g_mpool_mx);
+-    if (m) atomic_fetch_add(&g_mpool_hit, 1); else { atomic_fetch_add(&g_mpool_miss, 1); if (busy) atomic_fetch_add(&g_mpool_busy, 1); }
++    if (m) { atomic_fetch_add(&g_mpool_hit, 1); g_mpool_reused_tls = 1; } else { atomic_fetch_add(&g_mpool_miss, 1); if (busy) atomic_fetch_add(&g_mpool_busy, 1); }
+     nvmtl_mpool_census(m ? "reuse" : "fresh");
+     return m;
+ }
+@@ -2083,12 +2097,63 @@
+     return 0;
+ }
+ static int nvmtl_vk_image_create_typed_lifetime_body(uint32_t w, uint32_t h, uint32_t vkfmt, uint32_t bpp, int a8, uint32_t mips, int storage, uint32_t mtl_type, uint32_t layers, nvk_image *out);
++/* gfx-opt 0012: colour images that got reused pool memory in WindowServer, cleared at the head of the next submit */
++#define NVMTL_WSCLR_MAX 256
++typedef struct { void *img; uint32_t mips, layers; } nvmtl_wsclr_ent;
++static nvmtl_wsclr_ent g_wsclr[NVMTL_WSCLR_MAX]; static unsigned g_wsclr_n; static pthread_mutex_t g_wsclr_mx = PTHREAD_MUTEX_INITIALIZER;
++static _Atomic unsigned long long g_wsclr_queued, g_wsclr_done, g_wsclr_dropped, g_wsclr_full;
++static int nvmtl_wsclr_add(nvk_image *i) {
++    pthread_mutex_lock(&g_wsclr_mx);
++    int ok = g_wsclr_n < NVMTL_WSCLR_MAX;
++    if (ok) g_wsclr[g_wsclr_n++] = (nvmtl_wsclr_ent){ i->img, i->mips ? i->mips : 1, i->mtl_type == 7 ? 1 : (i->layers ? i->layers : 1) };
++    pthread_mutex_unlock(&g_wsclr_mx);
++    if (ok) atomic_fetch_add(&g_wsclr_queued, 1); else atomic_fetch_add(&g_wsclr_full, 1);
++    return ok;
++}
++static void nvmtl_wsclr_forget(void *img) {   /* destroyed before its clear was recorded */
++    if (!g_wsclr_n) return;
++    pthread_mutex_lock(&g_wsclr_mx);
++    for (unsigned k = 0; k < g_wsclr_n; k++) if (g_wsclr[k].img == img) { g_wsclr[k] = g_wsclr[--g_wsclr_n]; atomic_fetch_add(&g_wsclr_dropped, 1); break; }
++    pthread_mutex_unlock(&g_wsclr_mx);
++}
++int nvmtl_vk_pre_open(void);
++static void nvmtl_wsclr_emit(void *cbv) {   /* nvmtl_submit_mutex held, g_pre_cur = this submit's prologue */
++    VkCommandBuffer cb = (VkCommandBuffer)cbv;
++    VkClearColorValue zero; memset(&zero, 0, sizeof zero);
++    pthread_mutex_lock(&g_wsclr_mx);
++    for (unsigned k = 0; k < g_wsclr_n; k++) {
++        VkImageSubresourceRange r = { VK_IMAGE_ASPECT_COLOR_BIT, 0, g_wsclr[k].mips, 0, g_wsclr[k].layers };
++        VkImageMemoryBarrier a = { VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER, NULL, 0, VK_ACCESS_TRANSFER_WRITE_BIT, VK_IMAGE_LAYOUT_UNDEFINED,
++            VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_QUEUE_FAMILY_IGNORED, VK_QUEUE_FAMILY_IGNORED, (VkImage)g_wsclr[k].img, r };
++        pvkCmdPipelineBarrier(cb, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 0, NULL, 0, NULL, 1, &a);
++        pvkCmdClearColorImage(cb, (VkImage)g_wsclr[k].img, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, &zero, 1, &r);
++        VkImageMemoryBarrier b = { VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER, NULL, VK_ACCESS_TRANSFER_WRITE_BIT, VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT,
++            VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_IMAGE_LAYOUT_GENERAL, VK_QUEUE_FAMILY_IGNORED, VK_QUEUE_FAMILY_IGNORED, (VkImage)g_wsclr[k].img, r };
++        pvkCmdPipelineBarrier(cb, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, 0, 0, NULL, 0, NULL, 1, &b);
++    }
++    const unsigned n = g_wsclr_n; g_wsclr_n = 0;
++    pthread_mutex_unlock(&g_wsclr_mx);
++    const unsigned long long d = atomic_fetch_add(&g_wsclr_done, n) + n;
++    if (n && (d <= 3 || !((d >> 8) & ((d >> 8) - 1)) ))
++        { static unsigned long long last; if (d - last >= 256 || d <= 3) { last = d; nvlog("gfx-opt 0012: %u reused WindowServer image(s) GPU-cleared in this submit (%llu cleared, %llu queued, %llu destroyed first, %llu over the queue cap)",
++          n, d, (unsigned long long)g_wsclr_queued, (unsigned long long)g_wsclr_dropped, (unsigned long long)g_wsclr_full); } }
++}
+ int nvmtl_vk_image_create_typed(uint32_t w, uint32_t h, uint32_t vkfmt, uint32_t bpp, int a8, uint32_t mips, int storage, uint32_t mtl_type, uint32_t layers, nvk_image *out)
+ {
+     nvk_image pending = {0};
++    g_mpool_colour_tls = 1; g_mpool_reused_tls = 0;
+     int result = nvmtl_vk_image_create_typed_lifetime_body(w, h, vkfmt, bpp, a8, mips, storage, mtl_type, layers, &pending);
++    const int reused = g_mpool_reused_tls; g_mpool_colour_tls = 0; g_mpool_reused_tls = 0;
+     if (result) { nvmtl_failed_image(&pending); memset(out, 0, sizeof *out); }
+-    else { nvmtl_commit_image(&pending); *out = pending; }
++    else {
++        nvmtl_commit_image(&pending);
++        /* a block another image used: cleared before anything reads it; one the queue cannot take is not handed out */
++        if (reused && nvmtl_ws_proc() && !(nvmtl_wsclr_add(&pending) && (pending.layout = VK_IMAGE_LAYOUT_GENERAL, 1))) {
++            nvmtl_failed_image(&pending); memset(out, 0, sizeof *out);
++            g_mpool_colour_tls = 0; return nvmtl_vk_image_create_typed_lifetime_body(w, h, vkfmt, bpp, a8, mips, storage, mtl_type, layers, out) ? -1 : (nvmtl_commit_image(out), 0);
++        }
++        *out = pending;
++    }
+     return result;
+ }
+ static int nvmtl_vk_image_create_typed_lifetime_body(uint32_t w, uint32_t h, uint32_t vkfmt, uint32_t bpp, int a8, uint32_t mips, int storage, uint32_t mtl_type, uint32_t layers, nvk_image *out)
+@@ -5713,6 +5778,12 @@
+     if (result != VK_SUCCESS) { nvmtl_cmd_retire(c); return -1; }
+     nvmtl_prologue *const pre = &f->pre;
+     pthread_mutex_lock(&nvmtl_submit_mutex);
++    if (g_wsclr_n) {   /* gfx-opt 0012: reused WindowServer images are cleared before this submit's work (and its uploads) */
++        nvmtl_prologue *const up = g_pre_cur; g_pre_cur = pre;
++        if (pro && nvmtl_vk_pre_open()) { nvmtl_wsclr_emit(pre->cb.cb); pre->n++; pre->fills++; }
++        else { static unsigned nf; if (nf++ < 8) nvlog("gfx-opt 0012: no pre-submit prologue for this submit - %u pending clear(s) wait for the next one", g_wsclr_n); }
++        g_pre_cur = up;
++    }
+     if (pro && nvmtl_pre_submit_hook) {
+         nvmtl_prologue *const up = g_pre_cur; g_pre_cur = pre;
+         const int k0 = g_perf_kind; g_perf_kind |= 1; nvmtl_pre_submit_hook(); g_perf_kind = k0;
+@@ -5884,9 +5955,23 @@
+     nvmtl_perf_note(NVP_BUFDEL, t0, n);
+ }
+ 
++/* gfx-opt 0013: the first small Shared buffer maps a whole pool block (kernel BO create + zero + VM bind + mmap: ~60 ms, up to
++ * 450 ms at login) inside the app's first newBuffer. Device init makes and drops one on a utility thread so that block is
++ * already there (empty blocks are kept). Off: /var/db/nvmtl-prewarm-off or NVMTL_PREWARM=0. */
++void nvmtl_vk_pool_prewarm(void)
++{
++    const char *e = getenv("NVMTL_PREWARM");
++    if ((e && e[0] == '0') || access("/var/db/nvmtl-prewarm-off", F_OK) == 0 || nvmtl_vk_init()) return;
++    const uint64_t t0 = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
++    nvk_buffer b; memset(&b, 0, sizeof b);
++    int r = nvmtl_vk_buffer_create(1032, 2, &b);
++    if (!r) nvmtl_vk_buffer_destroy(&b);
++    nvlog("gfx-opt 0013: buffer pool block prewarmed off the main thread in %.1f ms (%s)", (clock_gettime_nsec_np(CLOCK_UPTIME_RAW) - t0) / 1e6, r ? "failed" : "ok");
++}
+ void nvmtl_vk_image_destroy(nvk_image *i)
+ {
+     if (g_state != 1 || !i || !i->img) return;
++    nvmtl_wsclr_forget(i->img);   // gfx-opt 0012
+     nvmtl_vk_image_upload_barrier(i);   // an async upload must finish before we free this image's memory (#96)
+     g_img_gone++;
+     if (i->view) pvkDestroyImageView(g_dev, (VkImageView)i->view, NULL);
+--- plugin/NVMTLDevice.m	2026-12-14 01:58:17
++++ /Users/chen/sbtest/build-gfxopt/plugin-unified/plugin/NVMTLDevice.m	2026-12-14 01:52:43
+@@ -452,6 +452,8 @@
+         nvlog("  NVK did not come up in this process - refusing to be the Metal device for %s", getprogname());
+         return nil;
+     }
++    { extern void nvmtl_vk_pool_prewarm(void);   /* gfx-opt 0013 */
++      dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{ nvmtl_vk_pool_prewarm(); }); }
+     if (nvmtl_vk_vendor() == 0x10de) {   /* NVDEC/NVENC are NVIDIA engines reached through NVRM */
+         nvmtl_nvdec_register();
+         nvmtl_nvenc_register();
