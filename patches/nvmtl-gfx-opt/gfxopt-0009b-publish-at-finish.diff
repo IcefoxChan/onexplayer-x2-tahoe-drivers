@@ -1,0 +1,70 @@
+diff -ru a/NVMTLEventSync.m b/NVMTLEventSync.m
+--- a/NVMTLEventSync.m	2026-12-13 23:31:03
++++ b/NVMTLEventSync.m	2026-12-13 23:31:03
+@@ -132,6 +132,8 @@
+     return on;
+ }
+ 
++int nvmtl_publish_per_part(void) { static int v = -1; if (v < 0) { const char *e = getenv("NVMTL_PUBLISH_PER_PART"); v = e && e[0] == '1';
++    nvlog("gfx-opt 0009b: panel frames published %s (NVMTL_PUBLISH_PER_PART=%s)", v ? "after each part (old)" : "when the command buffer finishes (all parts, or error)", e ? e : "unset"); } return v; }
+ @implementation NVMTLCommandBuffer (EventSubmission)
+ - (void)nvmtlReserveQueue {
+     if (_reservation) return;
+@@ -263,6 +265,14 @@
+             [nvmtl_quarantined_parts addObject:p];
+         }
+     }
++    /* gfx-opt 0009b: the single exit of every command buffer (last part done, error, abandon) publishes the frame for every
++     * surface it wrote (_surfAll = the NMXPending set at commit). Publishing after the first part that wrote a surface let NMXAccel
++     * copy frames whose later parts (cursor / AccessComplete passes) were still drawing: cursor trails. Done here, even on error,
++     * so the fence can never stay unpublished (0009 published only on one of the two last-part paths: panel kept the boot frame). */
++    if (_pubN && !_pubDone && !nvmtl_publish_per_part()) {
++        _pubDone = YES;
++        for (NVMTLTexture *t in _surfAll) nvmtl_mark_published(self, t->_parent ? t->_parent : t);
++    }
+     if (!error) {
+         for (dispatch_block_t action in _presentations) action();
+     }
+@@ -610,7 +620,7 @@
+         if (published) {
+             for (NVMTLTexture *texture in part->surfaces) {
+                 if (![texture nvmtlSurfaceOut]) published = NO;
+-                else nvmtl_mark_published(self, texture->_parent ? texture->_parent : texture);
++                else if (nvmtl_publish_per_part()) nvmtl_mark_published(self, texture->_parent ? texture->_parent : texture);
+             }
+             for (NVMTLBuffer *buffer in nvmtl_submission_copies(part->resources, YES)) nvmtl_buffer_sync_out(buffer);
+         }
+diff -ru a/NVMTLObjects.h b/NVMTLObjects.h
+--- a/NVMTLObjects.h	2026-12-13 23:31:03
++++ b/NVMTLObjects.h	2026-12-13 23:31:03
+@@ -120,6 +120,7 @@
+   NSMutableSet *_resources;
+   NSMutableSet *_surfDirty;
+   NSMutableSet *_surfAll;         // every IOSurface-backed texture this command buffer writes (ordered VM-display flips)
++  BOOL _pubDone;                  // gfx-opt 0009b: frame published once (nvmtlFinishExecution)
+   long long _pubN;                // its NMXPending/NMXPublished number, 0 = none
+   uint64_t _tCommitNs;            // MeowXE3 diagnostics: when a numbered command buffer was committed
+   NSMutableSet *_surfOverwrites; // contents defined by writes recorded in this command buffer
+diff -ru a/NVMTLObjects.m b/NVMTLObjects.m
+--- a/NVMTLObjects.m	2026-12-13 23:31:03
++++ b/NVMTLObjects.m	2026-12-13 23:31:03
+@@ -4908,6 +4908,8 @@
+ // then prepares the next frame while the GPU draws this one.
+ static int nvmtl_flips_ordered(void) {
+     int v = 0; size_t n = sizeof v;
++    static int test = -1; if (test < 0) { const char *e = getenv("NVMTL_TEST_ORDERED"); test = e && e[0] == '1'; }
++    if (test) return 1;   /* gfx-opt 0009b: a test client takes the ordered-flip path without touching the live sysctl */
+     return nvmtl_sysctl_quiet("debug.nmxfb_blob_ordered", &v, &n) == 0 && v == 1;
+ }
+ // MeowXE3: with ordered flips WindowServer does not wait at all. Here a command buffer counts as scheduled only when
+@@ -4946,6 +4948,10 @@
+           nvmtl_diag("panel: #%lld (surface %u, %lu parts, label %s) published %llu ms after its commit", cb->_pubN,
+                      (unsigned)IOSurfaceGetID(t->_surf), (unsigned long)cb->_parts.count, cb->_label.UTF8String ?: "-",
+                      (unsigned long long)ms); }
++    /* gfx-opt 0009b: never move NMXPublished backwards (a command buffer finishing after a later one on the surface) */
++    CFTypeRef cur = IOSurfaceCopyValue(t->_surf, CFSTR("NMXPublished")); long long have = 0;
++    if (cur) { if (CFGetTypeID(cur) == CFNumberGetTypeID()) CFNumberGetValue((CFNumberRef)cur, kCFNumberLongLongType, &have); CFRelease(cur); }
++    if (have >= cb->_pubN) return;
+     CFNumberRef num = CFNumberCreate(NULL, kCFNumberLongLongType, &cb->_pubN);
+     if (num) { IOSurfaceSetValue(t->_surf, CFSTR("NMXPublished"), num); CFRelease(num); }
+ }

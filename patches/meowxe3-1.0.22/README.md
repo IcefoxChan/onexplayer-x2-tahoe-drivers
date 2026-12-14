@@ -116,8 +116,37 @@ Each pane visit starts a new extension process (4 Sound.appex instances were see
   command buffer. So the copy could catch a frame whose later parts (the cursor / AccessComplete passes) were still drawing.
   That leaves old cursor arrows not yet erased, or half-drawn cursor fragments, on the panel until the next present. A full
   recomposite (dragging a window over the area) repairs it. This matches the user's report.
-- 0009: publish only when every part of the command buffer is done, for all of _surfAll (NVMTL_PUBLISH_PER_PART=1 = old behaviour).
+- 0009 (BROKEN, superseded by 0009b below): publish only when every part of the command buffer is done, for all of _surfAll (NVMTL_PUBLISH_PER_PART=1 = old behaviour).
   Deployed; WindowServer loads it on its next start (logout/reboot). Rollback: ~/meowxe3-backups/nvmtl-pre-20261213-230933 (= 0008).
 - Live diagnostic until then: sudo sysctl debug.nmxfb_blob_ordered=0 (WindowServer waits for the whole command buffer before presenting,
   so no early copies; costs some fps). Set at ~02:09 ET. Revert with =1 after 0009 is live.
 
+
+
+## 0009 broke the panel; 0009b fixes it (2026-12-14 ~02:35 ET)
+- 0009 was WRONG. After a reboot the panel stayed on the boot progress bar. NMXAccel logged "panel frame of surface 0x1/0x2 NOT published ...
+  NMXPublished 0". A command buffer has two last-part success paths in NVMTLEventSync.m: nvmtlAdvancePart's "_nextPart >= _parts.count" branch,
+  and the end of the per-part completion ("if (_nextPart == _parts.count) [self nvmtlFinishExecution:nil]"). 0009 published only on the first.
+  WindowServer's frames finish on the second, so they were never published. Rolled back to 0008 at ~02:20 ET.
+- 0009b (gfxopt-0009b-publish-at-finish.diff, which replaces 0009) publishes in nvmtlFinishExecution. That is the single exit of every command buffer:
+  the status becomes Completed or Error only there. It runs after any still-in-flight parts are finished, publishes every _surfAll surface once
+  (_pubDone), and does so on error paths too, so a fence can never stay unpublished. NMXPublished never moves backwards. NVMTL_TEST_ORDERED=1 lets a
+  test process take the ordered path without the live sysctl. NVMTL_PUBLISH_PER_PART=1 restores the old per-part publish.
+- Tested without touching WindowServer: ~/sbtest/pubtest/pt.m (IOSurface render target with 1-, 2- and 3-part command buffers, 50 each, a completed-handler
+  check, and 40 pipelined command buffers). NMXPublished == NMXPending after every one. RESULT PASS, 0 failures. Deployed at 23:26 PST (backup nvmtl-pre-20261213-232646 = 0008).
+  WindowServer still runs 0008 until its next start. With debug.nmxfb_blob_ordered=0 (live now), 0009b behaves exactly like 0008.
+
+## Login animation (02:23 ET login)
+- The login screen runs in the system display mode (/Library/Preferences/com.apple.windowserver.plist: 1280x800@2x = 2560x1600, mode 0x1).
+  User chen's mode (ByHost) is 1920x1200@2x scaled = 3840x2400 (mode 0x80001003). So at sessionDidLogin WindowServer does a full display
+  reconfigure (23:23:06.415 -> 07.058). loginwindow times out twice on the 0.25 s will/did-reconfigure replies, and loginwindow has to rebuild its
+  snapshot window for the new mode (07.138). The kext side is cheap (MeowXE3 just retargets the HiDPI scaling, 2 ms; no timing change). The mode really
+  differs, so "skip the modeset when unchanged" does not apply.
+- loginwindow's own GPU use is nil: it only creates the device (pcache "loaded 0 KB", never saved, because it builds no pipelines). The 0.57 s fade
+  (hideSnapshotWindows 09.976 -> closeSnapshotWindows 10.546) is WindowServer compositing while the Dock, Finder and wallpaper start, so very few frames reach the panel.
+- Proposed fix (not installed): ~/sbtest/loginmode/install.sh copies chen's display set into the system plist's DisplayAnyUserSets, so the
+  login screen already runs 1920x1200@2x and no reconfigure happens at login. Rollback: rollback.sh. Takes effect at the next WindowServer start.
+
+## Re-measured with ordered=0 live (02:29 ET, ds, 2 rounds)
+- Finder fullscreen 33/25 and 24/22 fps; genie 18/20 and 17/26; Mission Control 19/16 and 23/(none). This is lower than in ordered mode (44/31, 20-21/26-34,
+  16-22/18), which is the cost of WindowServer waiting for the whole command buffer.
