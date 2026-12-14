@@ -1,0 +1,370 @@
+--- src-rot/kexts/NVRM/accel/nvrm-accel.cpp	2026-12-14 01:06:44
++++ src-tr/kexts/NVRM/accel/nvrm-accel.cpp	2026-12-14 03:54:10
+@@ -2300,6 +2300,10 @@
+ SYSCTL_INT(_debug, OID_AUTO, nmxfb_ord_trace, CTLFLAG_RW | CTLFLAG_LOCKED, &gNmxOrdTrace, 0,
+            "VM display: log the next N ordered flips (surface, NMXPublished at transaction/flip, the front surface)");
+ NVACCEL_CNT(nmxfb_front_written, gCntNmxFrontWritten, "VM display: surfaces that got a new frame (NMXPublished) while on the panel");
++static void nmxTrRegister(void);
++static void nmxTrRegister3(void);
++static int nmxTrComps(char *o, size_t ol, const uint32_t *S, unsigned sw, unsigned sh);
++static void nmxTrRegister2(void);
+ static void nmxInstallVmSysctls(void)
+ {
+     if (gVmSysctlInstalled) return;
+@@ -2319,6 +2323,7 @@
+     sysctl_register_oid(&sysctl__debug_nmxfb_panel_slow);
+     sysctl_register_oid(&sysctl__debug_nmxfb_ord_timeout);   sysctl_register_oid(&sysctl__debug_nmxfb_ord_wait_us);
+     sysctl_register_oid(&sysctl__debug_nmxfb_front_written);  sysctl_register_oid(&sysctl__debug_nmxfb_ord_trace);
++    nmxTrRegister();
+ #else
+     sysctl_register_oid(&sysctl__debug_nvaccel_headless);
+     nmxWdInstallSysctls();   // logout watchdog (debug.nvaccel_logout_watchdog*)
+@@ -3177,6 +3182,7 @@
+ // Runs when the transaction comes in and again every kNmxPanelPollUs until the frame is published (re-armed, not
+ // sleeping: IOSleep's 1 ms steps cost up to a millisecond of every frame, and nearly every frame waits ~4 ms)
+ // gfx-trails: the idle re-check of the surface an ordered copy put on the panel (see debug.nmxfb_settle_ms)
++static bool nmxTrRepair(IOSurface *s, NVDisplayPipe *pipe, IOService *fb, unsigned head);
+ struct NMXSettle { IOLock *lk; thread_call_t call; NVDisplayPipe *pipe; IOService *fb; unsigned head; IOSurface *s;
+                    uint64_t sum, gen, armedGen; };
+ static NMXSettle gNmxSettle;
+@@ -3212,6 +3218,7 @@
+                       !__atomic_load_n(&gNmxPanelOrd[gNmxSettle.head].busy, __ATOMIC_ACQUIRE);
+     if (idle) {
+         OSAddAtomic64(1, &gCntNmxSettleChecks);
++        if (nmxTrRepair(s, pipe, gNmxSettle.fb, gNmxSettle.head)) { nmxSettleDrop(); IOLockUnlock(gNmxSettle.lk); return; }   // gfx-trails 2
+         if (gNmxFrontLock) IOLockLock(gNmxFrontLock);
+         const uint64_t now = gNmxSettle.sum ? nmxSettleSum(s, pipe) : 0;
+         // a frame whose transaction came in meanwhile is copied under the same lock: never put this older one over it
+@@ -3250,6 +3257,315 @@
+     uint64_t d; clock_interval_to_deadline((unsigned)(ms < 1000 ? ms : 1000), kMillisecondScale, &d);
+     thread_call_enter_delayed(gNmxSettle.call, d);   // re-armed by every frame: fires only after the last one
+ }
++
++/*
++ * gfx-trails 2 (MeowXE3Accel 1.0.22): diagnostic. Where do stale (enlarged) cursor pixels live -- in WindowServer's
++ * composited panel surface, or only in the GPU-rotated companion the panel scans out? debug.nmxfb_trail_snap:
++ *   1 = baseline: copy the last presented panel surface (S) and the companion on the panel (C) aside
++ *   2 = compare now against the baseline (S vs S0, C vs C0) and S against C through the rotation
++ *   3 = only S against C through the rotation (no baseline needed)     0 = free the buffers
++ * Result string in debug.nmxfb_trail_result. Read-only on every display buffer; nothing is copied to the panel.
++ */
++static IOLock *gNmxTrLock;
++static IOSurface *gNmxTrSurf; static NVDisplayPipe *gNmxTrPipe;
++static uint32_t *gNmxTrS0, *gNmxTrC0; static vm_size_t gNmxTrS0Len, gNmxTrC0Len;
++static unsigned gNmxTrS0W, gNmxTrS0H, gNmxTrC0W, gNmxTrC0H;
++static char gNmxTrResult[1024] = "none";
++static int gNmxTrSnap;
++static void nmxTrNote(NVDisplayPipe *pipe, unsigned head, IOSurface *s)
++{
++    if (head != 0 || !gNmxTrLock) return;
++    IOLockLock(gNmxTrLock);
++    if (gNmxTrSurf != s) { ((OSObject *)s)->retain(); if (gNmxTrSurf) ((OSObject *)gNmxTrSurf)->release(); gNmxTrSurf = s; }
++    if (gNmxTrPipe != pipe) { pipe->retain(); if (gNmxTrPipe) gNmxTrPipe->release(); gNmxTrPipe = pipe; }
++    IOLockUnlock(gNmxTrLock);
++}
++static uint32_t *nmxTrGrabS(vm_size_t *len, unsigned *W, unsigned *H, unsigned *sid)   // gNmxTrLock held
++{
++    IOSurface *s = gNmxTrSurf; NVDisplayPipe *p = gNmxTrPipe;
++    if (!s || !p) return nullptr;
++    const unsigned w = (unsigned)s->getWidth(), h = (unsigned)s->getHeight(), P = (unsigned)s->getBytesPerRow();
++    IOMemoryDescriptor *md = s->getMemoryDescriptor();
++    if (!md || !w || !h || P < 4 * w || w > 8192 || h > 8192) return nullptr;
++    uint32_t *b = (uint32_t *)IOMalloc((vm_size_t)w * h * 4);
++    if (!b) return nullptr;
++    bool ok = false;
++    if (gNmxFrontLock) IOLockLock(gNmxFrontLock);
++    const char *src = (const char *)p->iopMapSurface(s->getSurfaceID(), md, (unsigned long long)h * P);
++    if (src) { for (unsigned y = 0; y < h; y++) memcpy(b + (unsigned long)y * w, src + (unsigned long)y * P, (size_t)w * 4); ok = true; }
++    if (gNmxFrontLock) IOLockUnlock(gNmxFrontLock);
++    if (!ok) { IOFree(b, (vm_size_t)w * h * 4); return nullptr; }
++    *len = (vm_size_t)w * h * 4; *W = w; *H = h; *sid = s->getSurfaceID();
++    return b;
++}
++static uint32_t *nmxTrGrabC(vm_size_t *len, unsigned *W, unsigned *H, unsigned *cid)
++{
++    if (!gNmxRotLock) return nullptr;
++    uint32_t *b = nullptr;
++    IOLockLock(gNmxRotLock);
++    NmxRotComp *c = gNmxRotFront ? nmxGpuRotComp(gNmxRotFront, false) : nullptr;
++    if (c && c->map) {
++        const unsigned w = (unsigned)c->s->getWidth(), h = (unsigned)c->s->getHeight(), P = (unsigned)c->s->getBytesPerRow();
++        if (w && h && P >= 4 * w && w <= 8192 && h <= 8192 && (b = (uint32_t *)IOMalloc((vm_size_t)w * h * 4))) {
++            const char *src = (const char *)c->map->getVirtualAddress();
++            for (unsigned y = 0; y < h; y++) memcpy(b + (unsigned long)y * w, src + (unsigned long)y * P, (size_t)w * 4);
++            *len = (vm_size_t)w * h * 4; *W = w; *H = h; *cid = c->id;
++        }
++    }
++    IOLockUnlock(gNmxRotLock);
++    return b;
++}
++// exact RGB difference of two same-size images: count, box, and the 4 busiest cells of a 16x16 grid
++static int nmxTrDiff(char *o, size_t ol, const char *what, const uint32_t *a, const uint32_t *b, unsigned w, unsigned h)
++{
++    unsigned long n = 0; unsigned x0 = ~0u, y0 = ~0u, x1 = 0, y1 = 0; static unsigned grid[16][16];
++    for (unsigned i = 0; i < 16; i++) for (unsigned j = 0; j < 16; j++) grid[i][j] = 0;
++    for (unsigned y = 0; y < h; y++) { const uint32_t *ra = a + (unsigned long)y * w, *rb = b + (unsigned long)y * w;
++        for (unsigned x = 0; x < w; x++) if ((ra[x] ^ rb[x]) & 0x00ffffffu) { n++; if (x < x0) x0 = x; if (x > x1) x1 = x; if (y < y0) y0 = y; if (y > y1) y1 = y; grid[y * 16 / h][x * 16 / w]++; } }
++    int k = snprintf(o, ol, "%s %lu px", what, n);
++    if (n) {
++        k += snprintf(o + k, ol - k, " box (%u,%u)-(%u,%u) cells", x0, y0, x1, y1);
++        for (int t = 0; t < 4; t++) { unsigned bi = 0, bj = 0, bv = 0;
++            for (unsigned i = 0; i < 16; i++) for (unsigned j = 0; j < 16; j++) if (grid[i][j] > bv) { bv = grid[i][j]; bi = i; bj = j; }
++            if (!bv) break; k += snprintf(o + k, ol - k, " [r%u c%u %u]", bi, bj, bv); grid[bi][bj] = 0; }
++    }
++    return k;
++}
++// S (sw x sh) against the companion C (sh x sw) through a 90/270 rotation; both candidate mappings, the better wins
++static int nmxTrRot(char *o, size_t ol, const uint32_t *s, unsigned sw, unsigned sh, const uint32_t *c, unsigned cw, unsigned ch)
++{
++    if (cw != sh || ch != sw) return snprintf(o, ol, "rot: geometry %ux%u vs %ux%u (scaled, not compared)", sw, sh, cw, ch);
++    unsigned long n[2] = { 0, 0 }; unsigned bx0[2] = { ~0u, ~0u }, by0[2] = { ~0u, ~0u }, bx1[2] = { 0, 0 }, by1[2] = { 0, 0 };
++    for (unsigned y = 0; y < sh; y++) for (unsigned x = 0; x < sw; x++) {
++        const uint32_t p = s[(unsigned long)y * sw + x];
++        const uint32_t q[2] = { c[(unsigned long)(sw - 1 - x) * cw + y], c[(unsigned long)x * cw + (sh - 1 - y)] };
++        for (int m = 0; m < 2; m++) {
++            int d = 0;
++            for (int sh8 = 0; sh8 < 24; sh8 += 8) { int dv = (int)((p >> sh8) & 255u) - (int)((q[m] >> sh8) & 255u); if (dv < 0) dv = -dv; if (dv > d) d = dv; }
++            if (d > 6) { n[m]++; if (x < bx0[m]) bx0[m] = x; if (x > bx1[m]) bx1[m] = x; if (y < by0[m]) by0[m] = y; if (y > by1[m]) by1[m] = y; }
++        }
++    }
++    const int m = n[1] < n[0] ? 1 : 0;
++    if (!n[m]) return snprintf(o, ol, "rot(map%d): S==C (other map %lu)", m, n[1 - m]);
++    return snprintf(o, ol, "rot(map%d): %lu px of S differ from C, S box (%u,%u)-(%u,%u) (other map %lu)", m, n[m], bx0[m], by0[m], bx1[m], by1[m], n[1 - m]);
++}
++static void nmxTrFree(void)   // gNmxTrLock held
++{
++    if (gNmxTrS0) IOFree(gNmxTrS0, gNmxTrS0Len); if (gNmxTrC0) IOFree(gNmxTrC0, gNmxTrC0Len);
++    gNmxTrS0 = gNmxTrC0 = nullptr; gNmxTrS0Len = gNmxTrC0Len = 0;
++}
++static int nmxfb_trail_snap_sysctl(struct sysctl_oid *oidp, void *arg1, int arg2, struct sysctl_req *req)
++{
++    int v = gNmxTrSnap;
++    const int err = sysctl_handle_int(oidp, &v, 0, req);
++    if (err || !req->newptr) return err;
++    if (!gNmxTrLock) return ENXIO;
++    gNmxTrSnap = v;
++    IOLockLock(gNmxTrLock);
++    vm_size_t sl = 0, cl = 0; unsigned sw = 0, sh = 0, cw = 0, ch = 0, sid = 0, cid = 0;
++    uint32_t *S = nullptr, *C = nullptr;
++    if (v >= 1 && v <= 3) { S = nmxTrGrabS(&sl, &sw, &sh, &sid); C = nmxTrGrabC(&cl, &cw, &ch, &cid); }
++    char *o = gNmxTrResult; const size_t ol = sizeof gNmxTrResult; int k = 0;
++    if (v == 1) {
++        nmxTrFree();
++        gNmxTrS0 = S; gNmxTrS0Len = sl; gNmxTrS0W = sw; gNmxTrS0H = sh; gNmxTrC0 = C; gNmxTrC0Len = cl; gNmxTrC0W = cw; gNmxTrC0H = ch;
++        S = C = nullptr;
++        k = snprintf(o, ol, "baseline: S 0x%x %ux%u%s, C 0x%x %ux%u%s", sid, sw, sh, gNmxTrS0 ? "" : " (none)", cid, cw, ch, gNmxTrC0 ? "" : " (none)");
++    } else if (v == 2 || v == 3) {
++        k = snprintf(o, ol, "S 0x%x C 0x%x | ", sid, cid);
++        if (v == 2) {
++            if (S && gNmxTrS0 && sw == gNmxTrS0W && sh == gNmxTrS0H) k += nmxTrDiff(o + k, ol - k, "S-S0", gNmxTrS0, S, sw, sh);
++            else k += snprintf(o + k, ol - k, "S-S0 n/a");
++            k += snprintf(o + k, ol - k, " | ");
++            if (C && gNmxTrC0 && cw == gNmxTrC0W && ch == gNmxTrC0H) k += nmxTrDiff(o + k, ol - k, "C-C0", gNmxTrC0, C, cw, ch);
++            else k += snprintf(o + k, ol - k, "C-C0 n/a");
++            k += snprintf(o + k, ol - k, " | ");
++        }
++        if (S && C) k += nmxTrRot(o + k, ol - k, S, sw, sh, C, cw, ch); else k += snprintf(o + k, ol - k, "rot n/a");
++        if (S && k < (int)ol - 80) k += nmxTrComps(o + k, ol - k, S, sw, sh);
++    } else { nmxTrFree(); snprintf(o, ol, "freed"); }
++    if (S) IOFree(S, sl); if (C) IOFree(C, cl);
++    IOLockUnlock(gNmxTrLock);
++    return 0;
++}
++SYSCTL_PROC(_debug, OID_AUTO, nmxfb_trail_snap, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED, nullptr, 0, nmxfb_trail_snap_sysctl, "I",
++            "gfx-trails 2: 1 = baseline the presented panel surface and companion, 2 = compare with it, 3 = surface vs companion, 0 = free");
++SYSCTL_STRING(_debug, OID_AUTO, nmxfb_trail_result, CTLFLAG_RD | CTLFLAG_LOCKED, gNmxTrResult, sizeof gNmxTrResult,
++              "gfx-trails 2: result of the last debug.nmxfb_trail_snap");
++static void nmxTrRegister(void)
++{
++    if (!gNmxTrLock) gNmxTrLock = IOLockAlloc();
++    sysctl_register_oid(&sysctl__debug_nmxfb_trail_snap); sysctl_register_oid(&sysctl__debug_nmxfb_trail_result);
++    nmxTrRegister2();
++    nmxTrRegister3();
++}
++
++/* gfx-trails 2 repair (switch debug.nmxfb_rot_repair, default 0 = off): once the panel is idle, compare the presented
++ * surface with the GPU-rotated companion on the panel; if they differ, copy the surface (CPU path) so the panel shows
++ * exactly what WindowServer composited. */
++static int gNmxRotRepair = 0;
++static SInt64 gCntNmxRotRepairChecks, gCntNmxRotRepairs;
++SYSCTL_INT(_debug, OID_AUTO, nmxfb_rot_repair, CTLFLAG_RW | CTLFLAG_LOCKED, &gNmxRotRepair, 0,
++           "gfx-trails 2: 1 = at idle, re-copy the panel surface when the GPU-rotated companion on the panel differs from it");
++NVACCEL_CNT(nmxfb_rot_repair_checks, gCntNmxRotRepairChecks, "gfx-trails 2: idle companion checks");
++NVACCEL_CNT(nmxfb_rot_repairs, gCntNmxRotRepairs, "gfx-trails 2: idle companions that differed from their surface (re-copied)");
++static bool nmxTrRepair(IOSurface *s, NVDisplayPipe *pipe, IOService *fb, unsigned head)
++{
++    if (gNmxRotRepair != 1 || !gNmxGpuRot || !gNmxRotLock || head != 0) return false;
++    const unsigned sw = (unsigned)s->getWidth(), sh = (unsigned)s->getHeight(), P = (unsigned)s->getBytesPerRow();
++    IOMemoryDescriptor *md = s->getMemoryDescriptor();
++    if (!md || !sw || !sh || P < 4 * sw) return false;
++    bool copied = false;
++    if (gNmxFrontLock) IOLockLock(gNmxFrontLock);
++    const char *S = (const char *)pipe->iopMapSurface(s->getSurfaceID(), md, (unsigned long long)sh * P);
++    unsigned long n[2] = { 0, 0 }; unsigned bx0 = ~0u, by0 = ~0u, bx1 = 0, by1 = 0; bool cmp = false; unsigned cid = 0;
++    IOLockLock(gNmxRotLock);
++    NmxRotComp *c = gNmxRotFront ? nmxGpuRotComp(gNmxRotFront, false) : nullptr;
++    if (S && c && c->map && (unsigned)c->s->getWidth() == sh && (unsigned)c->s->getHeight() == sw) {
++        const unsigned cP = (unsigned)c->s->getBytesPerRow(); const char *C = (const char *)c->map->getVirtualAddress(); cid = c->id;
++        cmp = true;
++        for (unsigned y = 0; y < sh; y++) { const uint32_t *rs = (const uint32_t *)(S + (unsigned long)y * P);
++            for (unsigned x = 0; x < sw; x++) {
++                const uint32_t p = rs[x];
++                const uint32_t q0 = *(const uint32_t *)(C + (unsigned long)(sw - 1 - x) * cP + 4ul * y);
++                const uint32_t q1 = *(const uint32_t *)(C + (unsigned long)x * cP + 4ul * (sh - 1 - y));
++                int d0 = 0, d1 = 0;
++                for (int b = 0; b < 24; b += 8) { int a = (int)((p >> b) & 255u);
++                    int e0 = a - (int)((q0 >> b) & 255u), e1 = a - (int)((q1 >> b) & 255u);
++                    if (e0 < 0) e0 = -e0; if (e1 < 0) e1 = -e1; if (e0 > d0) d0 = e0; if (e1 > d1) d1 = e1; }
++                if (d0 > 6) n[0]++;
++                if (d1 > 6) { n[1]++; if (x < bx0) bx0 = x; if (x > bx1) bx1 = x; if (y < by0) by0 = y; if (y > by1) by1 = y; }
++            } }
++    }
++    IOLockUnlock(gNmxRotLock);
++    const unsigned long bad = n[0] < n[1] ? n[0] : n[1];
++    if (cmp) {
++        OSAddAtomic64(1, &gCntNmxRotRepairChecks);
++        if (bad) {
++            (void)pipe->iopCopySurface(fb, head, s);
++            copied = true;
++            const SInt64 k = OSAddAtomic64(1, &gCntNmxRotRepairs);
++            if (k < 10 || k == 100 || k == 1000)
++                ALOG("trails: companion 0x%x on the panel differed from surface 0x%x at idle (%lu/%lu px, map1 box (%u,%u)-(%u,%u)) -- surface re-copied (#%lld)",
++                     cid, s->getSurfaceID(), n[0], n[1], bx0, by0, bx1, by1, (long long)k + 1);
++        }
++    }
++    if (gNmxFrontLock) IOLockUnlock(gNmxFrontLock);
++    return copied;
++}
++static void nmxTrRegister2(void)
++{
++    sysctl_register_oid(&sysctl__debug_nmxfb_rot_repair); sysctl_register_oid(&sysctl__debug_nmxfb_rot_repair_checks); sysctl_register_oid(&sysctl__debug_nmxfb_rot_repairs);
++}
++
++/*
++ * gfx-trails 3 (MeowXE3Accel 1.0.23): front follow. WindowServer can write into the surface that is already on the panel
++ * after its transaction (work committed past the transaction's NMXPending, cursor-only updates). On a real scan-out that
++ * shows at once; here the panel shows a GPU-rotated companion (or a CPU copy) taken at the transaction, so those pixels
++ * stayed off the panel until the next frame: stale cursor images ("trails") while the pointer moves, which only the idle
++ * settle copy cleaned up. Follow: for up to kNmxFollowMs after each panel frame, every kNmxFollowUs the surface on the
++ * panel is checked; once newer work in it is published (and nothing newer is queued), its newer companion is flipped
++ * (or the surface copied). debug.nmxfb_front_follow = 0 turns it off.
++ */
++static int gNmxFollow = 1;
++static SInt64 gCntNmxFollowFlips, gCntNmxFollowCopies, gCntNmxFollowTicks;
++SYSCTL_INT(_debug, OID_AUTO, nmxfb_front_follow, CTLFLAG_RW | CTLFLAG_LOCKED, &gNmxFollow, 0,
++           "gfx-trails 3: 1 = put work published into the surface on the panel after its transaction on the panel too");
++NVACCEL_CNT(nmxfb_follow_flips, gCntNmxFollowFlips, "gfx-trails 3: late work in the panel surface shown by flipping its newer companion");
++NVACCEL_CNT(nmxfb_follow_copies, gCntNmxFollowCopies, "gfx-trails 3: late work in the panel surface shown by copying it");
++NVACCEL_CNT(nmxfb_follow_ticks, gCntNmxFollowTicks, "gfx-trails 3: follow checks");
++static constexpr unsigned kNmxFollowUs = 2000, kNmxFollowMs = 600;
++struct NMXFollow { IOLock *lk; thread_call_t call; NVDisplayPipe *pipe; IOService *fb; IOSurface *s; uint64_t shown, gen, last; };
++static NMXFollow gNmxFol;
++static void nmxFollowDrop()   // lk held
++{
++    if (gNmxFol.s) ((OSObject *)gNmxFol.s)->release();
++    if (gNmxFol.pipe) gNmxFol.pipe->release();
++    gNmxFol.s = nullptr; gNmxFol.pipe = nullptr; gNmxFol.fb = nullptr;
++}
++static void nmxFollowRun(thread_call_param_t, thread_call_param_t)
++{
++    if (!gNmxFol.lk) return;
++    IOLockLock(gNmxFol.lk);
++    IOSurface *s = gNmxFol.s; NVDisplayPipe *pipe = gNmxFol.pipe;
++    bool again = false;
++    if (s && pipe && gNmxFollow == 1 && gNmxBlobOrdered == 1 && gNmxFol.gen == __atomic_load_n(&gNmxSettleGen, __ATOMIC_ACQUIRE)) {
++        OSAddAtomic64(1, &gCntNmxFollowTicks);
++        const uint64_t now = mach_absolute_time();
++        if (!__atomic_load_n(&gNmxPanelOrd[0].busy, __ATOMIC_ACQUIRE)) {
++            const uint64_t pub = nmxPublished(s);
++            if (pub > gNmxFol.shown && pub >= nmxSurfaceNumber(s, "NMXPending")) {
++                bool flipped = false, copied = false;
++                if (gNmxFrontLock) IOLockLock(gNmxFrontLock);
++                if (gNmxFol.gen == __atomic_load_n(&gNmxSettleGen, __ATOMIC_ACQUIRE)) {   // nothing newer came in meanwhile
++                    flipped = gNmxGpuRot && nmxGpuRotFlip(gNmxFol.fb, 0, s, pub);
++                    if (!flipped) { (void)pipe->iopCopySurface(gNmxFol.fb, 0, s); copied = true; }
++                    gNmxFol.shown = pub;
++                }
++                if (gNmxFrontLock) IOLockUnlock(gNmxFrontLock);
++                if (flipped || copied) {
++                    gNmxFol.last = now;
++                    const SInt64 n = OSAddAtomic64(1, flipped ? &gCntNmxFollowFlips : &gCntNmxFollowCopies);
++                    if (n < 5 || n == 100 || n == 10000)
++                        ALOG("trails: late work in panel surface 0x%x (NMXPublished %llu) put on the panel by %s (#%lld)",
++                             s->getSurfaceID(), (unsigned long long)pub, flipped ? "its newer companion" : "a copy", (long long)n + 1);
++                }
++            }
++        }
++        again = (now - gNmxFol.last) < (uint64_t)kNmxFollowMs * 1000000ull;   // x86: the timebase is ns
++    }
++    if (!again) nmxFollowDrop();
++    IOLockUnlock(gNmxFol.lk);
++    if (again) { uint64_t d; clock_interval_to_deadline(kNmxFollowUs, kMicrosecondScale, &d); thread_call_enter_delayed(gNmxFol.call, d); }
++}
++// after an ordered frame of s went on the panel (head 0); shown = the NMXPublished it was taken at
++static void nmxFollowArm(NVDisplayPipe *pipe, IOService *fb, unsigned head, IOSurface *s, uint64_t shown, uint64_t gen)
++{
++    if (gNmxFollow != 1 || head != 0) return;
++    if (!gNmxFol.lk && !(gNmxFol.lk = IOLockAlloc())) return;
++    if (!gNmxFol.call && !(gNmxFol.call = thread_call_allocate(nmxFollowRun, nullptr))) return;
++    IOLockLock(gNmxFol.lk);
++    if (gNmxFol.s != s) { nmxFollowDrop(); ((OSObject *)s)->retain(); pipe->retain(); gNmxFol.s = s; gNmxFol.pipe = pipe; }
++    gNmxFol.fb = fb; gNmxFol.shown = shown; gNmxFol.gen = gen; gNmxFol.last = mach_absolute_time();
++    IOLockUnlock(gNmxFol.lk);
++    uint64_t d; clock_interval_to_deadline(kNmxFollowUs, kMicrosecondScale, &d);
++    thread_call_enter_delayed(gNmxFol.call, d);
++}
++static void nmxTrRegister3(void)
++{
++    sysctl_register_oid(&sysctl__debug_nmxfb_front_follow); sysctl_register_oid(&sysctl__debug_nmxfb_follow_flips);
++    sysctl_register_oid(&sysctl__debug_nmxfb_follow_copies); sysctl_register_oid(&sysctl__debug_nmxfb_follow_ticks);
++}
++
++// gfx-trails 3 diagnostic: S's handshake numbers, and S against every companion still mapped (map0 rotation)
++static int nmxTrComps(char *o, size_t ol, const uint32_t *S, unsigned sw, unsigned sh)
++{
++    IOSurface *s = gNmxTrSurf;
++    int k = 0;
++    if (s) {
++        const uint64_t rd = nmxSurfaceNumber(s, "NMXRotDone");
++        k += snprintf(o + k, ol - k, " | pub %llu pend %llu rotdone %llu:0x%x rotsurf 0x%x front 0x%x | comps",
++                      (unsigned long long)nmxPublished(s), (unsigned long long)nmxSurfaceNumber(s, "NMXPending"),
++                      (unsigned long long)(rd >> 32), (unsigned)(rd & 0xffffffffu), (unsigned)nmxSurfaceNumber(s, "NMXRotSurf"), gNmxRotFront);
++    }
++    if (!gNmxRotLock || !S) return k;
++    IOLockLock(gNmxRotLock);
++    for (unsigned i = 0; i < kNmxRotComp && k < (int)ol - 40; i++) {
++        NmxRotComp *c = &gNmxRotComp[i];
++        if (!c->s || !c->map || (unsigned)c->s->getWidth() != sh || (unsigned)c->s->getHeight() != sw) continue;
++        const unsigned cw = sh, cP = (unsigned)c->s->getBytesPerRow(); const char *C = (const char *)c->map->getVirtualAddress();
++        unsigned long n = 0;
++        for (unsigned y = 0; y < sh; y++) for (unsigned x = 0; x < sw; x++) {
++            const uint32_t p = S[(unsigned long)y * sw + x], q = *(const uint32_t *)(C + (unsigned long)(sw - 1 - x) * cP + 4ul * y);
++            int d = 0; for (int b = 0; b < 24; b += 8) { int e = (int)((p >> b) & 255u) - (int)((q >> b) & 255u); if (e < 0) e = -e; if (e > d) d = e; }
++            if (d > 6) n++;
++        }
++        (void)cw;
++        k += snprintf(o + k, ol - k, " 0x%x:%lu", c->id, n);
++    }
++    IOLockUnlock(gNmxRotLock);
++    return k;
++}
+ static void nmxPanelOrderedRun(void *p0, void *)
+ {
+     NMXPanelOrdered *e = (NMXPanelOrdered *)p0;
+@@ -3287,6 +3603,7 @@
+     // artifacts while Safari opened, MeowXE3 1.0.13 test). The panel keeps the previous frame; the next one replaces it.
+     if (ready) {
+         if (gNmxFrontLock) IOLockLock(gNmxFrontLock);
++        const uint64_t folPub = nmxPublished(s);   // gfx-trails 3
+         if (!(gNmxGpuRot && nmxGpuRotFlip(e->fb, e->head, s, e->target))) {   // gfx-gpurot: else the CPU copy
+             // gfx-pipe: WindowServer may already be drawing a later frame into a mailbox frame's surface: copy it only
+             // when nothing is in flight in it
+@@ -3295,6 +3612,8 @@
+         }
+         if (gNmxFrontLock) IOLockUnlock(gNmxFrontLock);
+         nmxSettleArm(pipe, e->fb, e->head, s, e->gen);   // gfx-trails
++        nmxTrNote(pipe, e->head, s);   // gfx-trails 2
++        nmxFollowArm(pipe, e->fb, e->head, s, folPub, e->gen);   // gfx-trails 3
+     }
+     OSAddAtomic64(1, &gCntNmxPanelOrdered);
+     ((OSObject *)s)->release();
