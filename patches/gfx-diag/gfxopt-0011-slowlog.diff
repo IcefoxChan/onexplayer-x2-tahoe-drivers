@@ -1,0 +1,250 @@
+--- ../../src-pre0011/NVMTLDevice.m	2026-12-14 01:23:01
++++ NVMTLDevice.m	2026-12-14 01:23:01
+@@ -23,6 +23,7 @@
+ #include "nvmtl_sample_positions.h"
+ #include "nvmtl_log_failure.h"
+ #include "nvmtl_gpu_root.h"
++#include "nvmtl_slow.h"
+ #include <sys/sysctl.h>
+ #ifndef NVMTL_RELEASE
+ #define NVMTL_RELEASE 0
+@@ -547,7 +548,7 @@
+ 
+ static void nvmtl_zero_new_buffer(NVMTLBuffer *b, NSUInteger len);
+ static __thread int gZeroSkip;
+-- (id<MTLBuffer>)newBufferWithLength:(NSUInteger)len options:(MTLResourceOptions)opt { NVS(NVS_NEWBUF); NVSN(NVS_NEWBUFBYTES, len);
++- (id<MTLBuffer>)newBufferWithLength:(NSUInteger)len options:(MTLResourceOptions)opt { NVSLOW("newBuffer", len, 0) NVS(NVS_NEWBUF); NVSN(NVS_NEWBUFBYTES, len);
+     if (nvmtl_vk_init()) return nil;
+     if (nvmtl_alloc_blocked()) return nil;
+     NVMTLBuffer *b = [NVMTLBuffer new];
+@@ -568,7 +569,7 @@
+     if (!gZeroSkip) nvmtl_zero_new_buffer(b, len);
+     nvlog("newBufferWithLength:%lu storage %d -> %p%s", (unsigned long)len, (int)b->_storage, (__bridge void *)b, b->_b.map ? "" : " VRAM"); return b; }
+ 
+-- (id<MTLBuffer>)newBufferWithBytes:(const void *)bytes length:(NSUInteger)len options:(MTLResourceOptions)opt { NVS(NVS_NEWBUF); NVSN(NVS_NEWBUFBYTES, len);
++- (id<MTLBuffer>)newBufferWithBytes:(const void *)bytes length:(NSUInteger)len options:(MTLResourceOptions)opt { NVSLOW("newBufferWithBytes", len, 0) NVS(NVS_NEWBUF); NVSN(NVS_NEWBUFBYTES, len);
+     int priv = (((opt >> MTLResourceStorageModeShift) & 0xF) == MTLStorageModePrivate);
+     MTLResourceOptions o2 = priv ? ((opt & ~(MTLResourceOptions)(0xF << MTLResourceStorageModeShift)) | MTLResourceStorageModeShared) : opt;
+     gZeroSkip = bytes != NULL;
+@@ -726,7 +727,7 @@
+     SEL s = sel_registerName("framebufferOnly");
+     return d && [d respondsToSelector:s] && ((BOOL (*)(id, SEL))objc_msgSend)(d, s);
+ }
+-- (id<MTLTexture>)newTextureWithDescriptor:(MTLTextureDescriptor *)d {
++- (id<MTLTexture>)newTextureWithDescriptor:(MTLTextureDescriptor *)d { NVSLOW("newTexture", d.width, d.height)
+     if (nvmtl_vk_init()) return nil;
+     if (d.textureType == MTLTextureTypeTextureBuffer) {
+         extern int nvmtl_pixfmt_public(MTLPixelFormat f, uint32_t *vk, uint32_t *bpp, int *a8);
+@@ -989,7 +990,7 @@
+         NVMTLTexture *old = keep.firstObject; bytes -= old->_hostBuf.size; [keep removeObjectAtIndex:0];
+     }
+ }
+-- (id<MTLTexture>)newTextureWithDescriptor:(MTLTextureDescriptor *)d iosurface:(IOSurfaceRef)surf plane:(NSUInteger)plane {
++- (id<MTLTexture>)newTextureWithDescriptor:(MTLTextureDescriptor *)d iosurface:(IOSurfaceRef)surf plane:(NSUInteger)plane { NVSLOW("newTexture:iosurface", d.width, d.height)
+     @synchronized(self) {
+         NSMapTable *cache = objc_getAssociatedObject(self, &nvmtl_surface_cache_key);
+         if (!cache) { cache = [NSMapTable strongToWeakObjectsMapTable];
+@@ -1149,7 +1150,7 @@
+     BOOL okc = [c isKindOfClass:[NSData class]] && [c writeToFile:[base stringByAppendingString:@".mtlb"] atomically:YES];
+     nvlog("stitch dump %d (%s): %s, container %s", n, what, ok ? base.UTF8String : "text FAILED to write", okc ? "written" : "NOT written");
+ }
+-- (id<MTLLibrary>)newLibraryWithStitchedDescriptor:(id)desc error:(NSError **)err {
++- (id<MTLLibrary>)newLibraryWithStitchedDescriptor:(id)desc error:(NSError **)err { NVSLOW("newLibrary", 0, 0)
+     if (err) *err = nil;
+     NSArray *graphs = [desc respondsToSelector:@selector(functionGraphs)]
+                     ? [desc performSelector:@selector(functionGraphs)] : nil;
+@@ -1252,7 +1253,7 @@
+     return subbed;
+ }
+ 
+-- (id<MTLLibrary>)newLibraryWithDAG:(NSString *)dag functions:(NSArray *)fns error:(NSError **)err {
++- (id<MTLLibrary>)newLibraryWithDAG:(NSString *)dag functions:(NSArray *)fns error:(NSError **)err { NVSLOW("newLibrary", 0, 0)
+     if (err) *err = nil;
+     Class base = class_getSuperclass(object_getClass(self));
+     if (!base || !class_respondsToSelector(base, @selector(newLibraryWithDAG:functions:error:))) {
+@@ -1282,16 +1283,16 @@
+     id<MTLLibrary> lib = [self newLibraryWithStitchedDescriptor:desc error:&e];
+     if (handler) handler(lib, lib ? nil : e);
+ }
+-- (id<MTLLibrary>)newLibraryWithStitchedDescriptorSPI:(id)desc error:(NSError **)err {
++- (id<MTLLibrary>)newLibraryWithStitchedDescriptorSPI:(id)desc error:(NSError **)err { NVSLOW("newLibrary", 0, 0)
+     nvlog("newLibraryWithStitchedDescriptorSPI: routed through the public stitcher bridge");
+     return [self newLibraryWithStitchedDescriptor:desc error:err];
+ }
+-- (id<MTLLibrary>)newLibraryWithStitchedDescriptor:(id)desc destinationBinaryArchive:(id)archive error:(NSError **)err {
++- (id<MTLLibrary>)newLibraryWithStitchedDescriptor:(id)desc destinationBinaryArchive:(id)archive error:(NSError **)err { NVSLOW("newLibrary", 0, 0)
+     nvlog("newLibraryWithStitchedDescriptor:destinationBinaryArchive: archive %p NOT written (no binary archive support)", archive);
+     return [self newLibraryWithStitchedDescriptor:desc error:err];
+ }
+ 
+-- (id<MTLLibrary>)newLibraryWithData:(dispatch_data_t)data error:(NSError **)err {
++- (id<MTLLibrary>)newLibraryWithData:(dispatch_data_t)data error:(NSError **)err { NVSLOW("newLibrary", 0, 0)
+     if (err) *err = nil;
+     NSData *bytes = [NSData dataWithData:(NSData *)data];
+     NSDictionary *stages = nil, *airs = nil;
+@@ -1329,7 +1330,7 @@
+ - (id)newLibraryWithCIFilters:(id)fns imageFilterFunctionInfo:(const void *)info error:(NSError **)err {
+     return [self nvmtlLinkCI:_cmd functions:fns info:info error:err];
+ }
+-- (id<MTLLibrary>)newLibraryWithSource:(NSString *)src options:(MTLCompileOptions *)opt error:(NSError **)err {
++- (id<MTLLibrary>)newLibraryWithSource:(NSString *)src options:(MTLCompileOptions *)opt error:(NSError **)err { NVSLOW("newLibrary", 0, 0)
+     struct objc_super sup = { self, class_getSuperclass(object_getClass(self)) };
+     id apple = ((id (*)(struct objc_super *, SEL, id, id, NSError **))objc_msgSendSuper)(&sup, @selector(newLibraryWithSource:options:error:), src, opt, err);
+     id<MTLLibrary> mine = [self nvmtlBridgeAppleLibrary:apple what:"newLibraryWithSource" error:err];
+@@ -1351,17 +1352,17 @@
+     });
+     return arch;
+ }
+-- (id<MTLLibrary>)newDefaultLibrary {
++- (id<MTLLibrary>)newDefaultLibrary { NVSLOW("newDefaultLibrary", 0, 0)
+     NSURL *u = [[NSBundle mainBundle] URLForResource:@"default" withExtension:@"metallib"];
+     if (!u) { nvlog("newDefaultLibrary: the main bundle has no default.metallib"); return nil; }
+     return [self newLibraryWithURL:u error:NULL];
+ }
+-- (id<MTLLibrary>)newDefaultLibraryWithBundle:(NSBundle *)b error:(NSError **)err {
++- (id<MTLLibrary>)newDefaultLibraryWithBundle:(NSBundle *)b error:(NSError **)err { NVSLOW("newDefaultLibrary", 0, 0)
+     NSURL *u = [b URLForResource:@"default" withExtension:@"metallib"];
+     if (!u) return nvmtl_fail(err, [NSString stringWithFormat:@"newDefaultLibraryWithBundle: %@ has no default.metallib", b.bundlePath]);
+     return [self newLibraryWithURL:u error:err];
+ }
+-- (id<MTLLibrary>)newLibraryWithURL:(NSURL *)url error:(NSError **)err {
++- (id<MTLLibrary>)newLibraryWithURL:(NSURL *)url error:(NSError **)err { NVSLOW("newLibrary", 0, 0)
+     if (err) *err = nil;
+     NSString *fp = url.isFileURL ? url.absoluteURL.path : nil; struct stat s0; int st0 = fp ? stat(fp.fileSystemRepresentation, &s0) : -1;
+     NSData *d = [NSData dataWithContentsOfURL:url];
+@@ -1399,7 +1400,7 @@
+     if (st0 == 0) objc_setAssociatedObject(lib, &gNVMTLLibFileAssoc, @[lib->_rawPath, [NSData dataWithBytes:&s0 length:sizeof s0]], OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+     return lib; }
+ 
+-- (id<MTLLibrary>)newLibraryWithFile:(NSString *)path error:(NSError **)err {
++- (id<MTLLibrary>)newLibraryWithFile:(NSString *)path error:(NSError **)err { NVSLOW("newLibrary", 0, 0)
+     return [self nvmtlLibraryFromPath:path error:err]; }
+ 
+ enum { NVMTL_MTLBlendFactorUnspecialized = 19, NVMTL_MTLBlendOperationUnspecialized = 5 };
+@@ -1481,7 +1482,7 @@
+ }
+ MTLRenderPipelineDescriptor *nvmtl_gl_rewrite_descriptor(MTLRenderPipelineDescriptor *d, NSError **err);
+ void nvmtl_gl_tag_reflection(id refl, MTLRenderPipelineDescriptor *d);
+-- (id<MTLRenderPipelineState>)newRenderPipelineStateWithDescriptor:(MTLRenderPipelineDescriptor *)d error:(NSError **)err {
++- (id<MTLRenderPipelineState>)newRenderPipelineStateWithDescriptor:(MTLRenderPipelineDescriptor *)d error:(NSError **)err { NVSLOW("newRenderPipeline", 0, 0)
+     if (err) *err = nil;
+     d = nvmtl_gl_rewrite_descriptor(d, err); if (!d) return nil;
+     if (nvmtl_vk_init()) return nvmtl_fail(err, @"pipeline: Vulkan is not up in this process");
+@@ -1597,7 +1598,7 @@
+           (__bridge void *)ps, (unsigned long)vf->_spirv.length, (unsigned long)ff->_spirv.length); nvmtl_render_keep_linked(ps, vf, ff); return ps; }
+ 
+ - (id<MTLRenderPipelineState>)newRenderPipelineStateWithDescriptor:(MTLRenderPipelineDescriptor *)d options:(MTLPipelineOption)o
+-                                                          reflection:(MTLAutoreleasedRenderPipelineReflection *)r error:(NSError **)err {
++                                                          reflection:(MTLAutoreleasedRenderPipelineReflection *)r error:(NSError **)err { NVSLOW("newRenderPipeline+reflection", 0, 0)
+     d = nvmtl_gl_rewrite_descriptor(d, err); if (!d) { if (r) *r = nil; return nil; }
+     if (o & MTLPipelineOptionFailOnBinaryArchiveMiss) {
+         NSString *why = nvmtl_archive_refusal(d.binaryArchives, nvmtl_archive_key_render(d));
+@@ -1657,7 +1658,7 @@
+     }}];
+ }
+ - (id<MTLComputePipelineState>)newComputePipelineStateWithFunction:(id<MTLFunction>)fn options:(MTLPipelineOption)o
+-                                                        reflection:(MTLAutoreleasedComputePipelineReflection *)r error:(NSError **)err {
++                                                        reflection:(MTLAutoreleasedComputePipelineReflection *)r error:(NSError **)err { NVSLOW("newComputePipeline", 0, 0)
+     id<MTLComputePipelineState> ps = [self newComputePipelineStateWithFunction:fn error:err];
+     if (r) *r = ps ? (MTLComputePipelineReflection *)nvmtl_compute_reflection(fn) : nil;
+     return ps;
+@@ -1701,7 +1702,7 @@
+           (int)d.threadGroupSizeIsMultipleOfThreadExecutionWidth);
+ }
+ - (id<MTLComputePipelineState>)newComputePipelineStateWithDescriptor:(MTLComputePipelineDescriptor *)d options:(MTLPipelineOption)o
+-                                                          reflection:(MTLAutoreleasedComputePipelineReflection *)r error:(NSError **)err {
++                                                          reflection:(MTLAutoreleasedComputePipelineReflection *)r error:(NSError **)err { NVSLOW("newComputePipeline", 0, 0)
+     nvmtl_log_compute_descriptor(d);
+     if (o & MTLPipelineOptionFailOnBinaryArchiveMiss) {
+         NSString *why = nvmtl_archive_refusal(d.binaryArchives, nvmtl_archive_key_compute(d.computeFunction));
+@@ -1727,7 +1728,7 @@
+         if (h) dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{ h(ps, reflection, e); });
+     }}];
+ }
+-- (id<MTLComputePipelineState>)newComputePipelineStateWithDescriptor:(MTLComputePipelineDescriptor *)d error:(NSError **)err {
++- (id<MTLComputePipelineState>)newComputePipelineStateWithDescriptor:(MTLComputePipelineDescriptor *)d error:(NSError **)err { NVSLOW("newComputePipeline", 0, 0)
+     nvlog("cpdesc: withDescriptor:error: -> options route");
+     return [self newComputePipelineStateWithDescriptor:d options:MTLPipelineOptionNone reflection:nil error:err];
+ }
+@@ -1772,7 +1773,7 @@
+     nvlog("copyIOSurfaceSharedTextureProperties: fmt %lu %lux%lu -> %zu B/row, %zu B (apps1)", (unsigned long)f, (unsigned long)d.width, (unsigned long)d.height, row, alloc);
+     return p;
+ }
+-- (id<MTLTexture>)newSharedTextureWithHandle:(MTLSharedTextureHandle *)h {
++- (id<MTLTexture>)newSharedTextureWithHandle:(MTLSharedTextureHandle *)h { NVSLOW("newSharedTexture", 0, 0)
+     id<MTLTexture> t = [super newSharedTextureWithHandle:h];
+     BOOL ours = [(id)t isKindOfClass:[NVMTLTexture class]];
+     if (ours) ((NVMTLTexture *)t)->_shareable = YES;
+@@ -1840,7 +1841,7 @@
+           linear ? "linear" : "nearest", repeat ? "repeat" : "clamp");
+     return s; }
+ 
+-- (id<MTLComputePipelineState>)newComputePipelineStateWithFunction:(id<MTLFunction>)fn error:(NSError **)err {
++- (id<MTLComputePipelineState>)newComputePipelineStateWithFunction:(id<MTLFunction>)fn error:(NSError **)err { NVSLOW("newComputePipeline", 0, 0)
+     if (err) *err = nil;
+     if (nvmtl_vk_init()) return nvmtl_fail(err, @"newComputePipelineState: Vulkan is not up in this process");
+     if (fn && ![(id)fn isKindOfClass:[NVMTLFunction class]])
+--- ../../src-pre0011/NVMTLObjects.m	2026-12-14 01:23:01
++++ NVMTLObjects.m	2026-12-14 01:23:01
+@@ -6,6 +6,7 @@
+ 
+ #include <sys/sysctl.h>
+ #import <QuartzCore/QuartzCore.h>
++#include "nvmtl_slow.h"
+ #import <Foundation/Foundation.h>
+ #import <Metal/Metal.h>
+ 
+@@ -2277,7 +2278,7 @@
+     return spv;
+ }
+ - (id<MTLDevice>)device { return (id<MTLDevice>)gNVMTLMainDevice; }
+-- (id<MTLFunction>)newFunctionWithName:(NSString *)name {
++- (id<MTLFunction>)newFunctionWithName:(NSString *)name { NVSLOW("newFunction", 0, 0)
+     NSData *spv = [_fns objectForKey:name];
+     if (!spv && !_airs[name]) { nvlog("library: no function \"%s\" (this library holds %lu, externs %lu)", name.UTF8String, (unsigned long)(_fns.count + _airs.count), (unsigned long)_externs.count); return nil; }
+     if (spv && ([_stages[name] isEqualToString:@"mesh"] || [_stages[name] isEqualToString:@"object"])) {
+@@ -2326,7 +2327,7 @@
+         default: return 0;
+     }
+ }
+-- (id<MTLFunction>)newFunctionWithName:(NSString *)name constantValues:(MTLFunctionConstantValues *)cv error:(NSError **)error {
++- (id<MTLFunction>)newFunctionWithName:(NSString *)name constantValues:(MTLFunctionConstantValues *)cv error:(NSError **)error { NVSLOW("newFunction", 0, 0)
+     if (error) *error = nil;
+     NSData *spv = [_fns objectForKey:name];
+     if (!spv && _airs[name]) {
+@@ -3678,7 +3679,7 @@
+     NSUInteger left = _size > _used ? _size - _used : 0;
+     return (a > 1 && left % a) ? left - (left % a) : left;
+ }
+-- (id<MTLBuffer>)newBufferWithLength:(NSUInteger)len options:(MTLResourceOptions)opt { NVS(NVS_NEWBUF); NVSN(NVS_NEWBUFBYTES, len);
++- (id<MTLBuffer>)newBufferWithLength:(NSUInteger)len options:(MTLResourceOptions)opt { NVSLOW("heap.newBuffer", len, 0) NVS(NVS_NEWBUF); NVSN(NVS_NEWBUFBYTES, len);
+     NSUInteger charge = [_dev heapBufferSizeAndAlignWithLength:len options:opt].size;
+     if (charge < len) charge = len;
+     if (charge > [self maxAvailableSizeWithAlignment:0]) { nvlog("heap newBufferWithLength:%lu (charge %lu) — only %lu left of %lu", (unsigned long)len, (unsigned long)charge, (unsigned long)(_size > _used ? _size - _used : 0), (unsigned long)_size); return nil; }
+@@ -3776,7 +3777,7 @@
+     nvmtl_texture_desc_swizzle(t, d);
+     return t;
+ }
+-- (id<MTLTexture>)newTextureWithDescriptor:(MTLTextureDescriptor *)d {
++- (id<MTLTexture>)newTextureWithDescriptor:(MTLTextureDescriptor *)d { NVSLOW("heap.newTexture", d.width, d.height)
+     { static int n; if (n++ < 40) nvlog("TRACE heap %p (%lu bytes, type %ld) newTextureWithDescriptor: %lux%lu fmt %lu usage 0x%lx storage %lu", (__bridge void *)self,
+           (unsigned long)_size, (long)_type, (unsigned long)d.width, (unsigned long)d.height, (unsigned long)d.pixelFormat, (unsigned long)d.usage, (unsigned long)d.storageMode); }
+     if (!d) return nil;
+@@ -5192,7 +5193,7 @@
+ }
+ - (CFTimeInterval)kernelStartTime { return _legacyKernelStart; }
+ - (CFTimeInterval)kernelEndTime { return _legacyKernelEnd; }
+-- (void)waitUntilCompleted {
++- (void)waitUntilCompleted { NVSLOWT("waitUntilCompleted", 0, 0, 20)
+     const unsigned long long t0 = clock_gettime_nsec_np(CLOCK_MONOTONIC_RAW);
+     _nWait++; [_completionCondition lock];
+     while (!_completionReady) [_completionCondition wait];
+@@ -5200,7 +5201,7 @@
+     dispatch_group_wait(_callbackGroup, DISPATCH_TIME_FOREVER);
+     NVS(NVS_WAIT); NVSN(NVS_WAITNS, clock_gettime_nsec_np(CLOCK_MONOTONIC_RAW) - t0);
+ }
+-- (void)waitUntilScheduled {
++- (void)waitUntilScheduled { NVSLOWT("waitUntilScheduled", 0, 0, 20)
+     _nWait++; [_completionCondition lock];
+     while (!_wasScheduled && !_executionDone) [_completionCondition wait];
+     [_completionCondition unlock];
