@@ -1,0 +1,545 @@
+--- bak126/fb-nmx_fb.cpp	2026-12-14 00:50:48
++++ kw/build/gpu-src/xkpi/xnu/nmx_fb.cpp	2026-12-14 08:33:10
+@@ -354,6 +354,256 @@
+     NMXBacklightHandler *fBacklight = nullptr;  /* MeowXE3: the panel's brightness control (NMXBacklightHandler) */
+     volatile bool fStopping = false;
+     int fFlags = 0;
++
++    /* MeowXE3 1.0.26: hardware cursor on the panel pipe's cursor plane (x2-ci/hwcursor-plan.md). Off unless NVRAM
++       meowxe3-hwcursor=1. WindowServer's image is converted, premultiplied, scaled from the mode to the panel surface
++       (2/3 at the 3840x2400 HiDPI mode), rotated to the panel and staged; a thread call hands it and every move to
++       the bridge (nmx_fb_cursor_update), so setCursorState never waits on a commit. */
++    static constexpr uint32_t kHcDim = 256;
++    static constexpr uint32_t kHcBytes = kHcDim * kHcDim * 4;
++    bool fHwCursor = false;
++    thread_call_t fHcCall = nullptr;
++    IOSimpleLock *fHcLock = nullptr;   /* held only for copies: setCursorState may run with preemption off */
++    uint32_t *fHcConv = nullptr;          /* convertCursorImage's output, kHcConvMax^2 */
++    static constexpr uint32_t kHcConvMax = 512;
++    uint32_t *fHcPend = nullptr, *fHcWork = nullptr, *fHcTmp = nullptr;
++    volatile SInt32 fHcSeq = 0;
++    bool fHcDirty = false, fHcHave = false, fHcVis = false;
++    SInt32 fHcX = 0, fHcY = 0;
++    uint32_t fHcHotX = 0, fHcHotY = 0, fHcSW = 0, fHcSH = 0, fHcSHotX = 0, fHcSHotY = 0, fHcNum = 1, fHcDen = 1;
++    uint64_t fHcImages = 0, fHcStates = 0, fHcDeclined = 0, fHcRuns = 0, fHcErrs = 0;
++    uint32_t fHcMaxW = 0, fHcMaxH = 0, fHcLastW = 0, fHcLastH = 0;
++    int fHcLastErr = 0;
++    unsigned fHcLogs = 0, fHcDeclLogs = 0;
++
++    void hcKick() {
++        OSIncrementAtomic(&fHcSeq);
++        if (fHcCall && !fStopping) thread_call_enter(fHcCall);
++    }
++    static void hcFire(thread_call_param_t p0, thread_call_param_t) { ((NMXGPUFB *)p0)->hcWorkLoop(); }
++    void hcPanelPos(SInt32 x, SInt32 y, uint32_t hx, uint32_t hy, uint32_t num, uint32_t den, uint32_t sw, uint32_t sh,
++                    uint32_t shx, uint32_t shy, int *px, int *py) const {
++        const int64_t sx0 = ((int64_t)(x + (SInt32)hx) * num) / den - shx;
++        const int64_t sy0 = ((int64_t)(y + (SInt32)hy) * num) / den - shy;
++        const int64_t W = fLogWidth, H = fLogHeight;
++        switch (fRotateDeg) {
++        case 270: *px = (int)sy0;           *py = (int)(W - sx0 - sw); break;   /* S(x,y) = panel(col y, row W-1-x) */
++        case 90:  *px = (int)(H - sy0 - sh); *py = (int)sx0;           break;
++        case 180: *px = (int)(W - sx0 - sw); *py = (int)(H - sy0 - sh); break;
++        default:  *px = (int)sx0;           *py = (int)sy0;           break;
++        }
++    }
++    void hcPublish() {
++        uint64_t b[8] = {};
++        if (fDev) nmx_fb_cursor_stats(fDev, b);
++        OSDictionary *d = OSDictionary::withCapacity(20);
++        if (!d) return;
++        struct { const char *k; uint64_t v; } kv[] = {
++            {"enabled", fHwCursor}, {"images", fHcImages}, {"states", fHcStates}, {"declined", fHcDeclined},
++            {"worker-runs", fHcRuns}, {"errors", fHcErrs}, {"last-error", (uint64_t)fHcLastErr},
++            {"max-w", fHcMaxW}, {"max-h", fHcMaxH}, {"last-w", fHcLastW}, {"last-h", fHcLastH},
++            {"scale-num", fHcNum}, {"scale-den", fHcDen},
++            {"plane-calls", b[0]}, {"plane-images", b[1]}, {"plane-moves", b[2]}, {"plane-applied", b[3]},
++            {"plane-hides", b[4]}, {"plane-fails", b[5]}, {"plane-last-err", b[6]}, {"plane-skipped", b[7]},
++        };
++        for (auto &e : kv) {
++            OSNumber *n = OSNumber::withNumber((unsigned long long)e.v, 64);
++            if (n) { d->setObject(e.k, n); n->release(); }
++        }
++        setProperty("MeowXE3HWCursor", d);
++        d->release();
++    }
++    void hcWorkLoop() {
++        if (!fHwCursor || !fHcLock || fStopping) return;
++        bool img = false;
++        for (int loop = 0; loop < 8 && !fStopping; loop++) {
++            IOSimpleLockLock(fHcLock);
++            const SInt32 seq = fHcSeq;
++            const bool newImg = fHcDirty;
++            if (newImg) { memcpy(fHcWork, fHcPend, kHcBytes); fHcDirty = false; img = true; }
++            const bool vis = fHcVis && fHcHave;
++            const SInt32 x = fHcX, y = fHcY;
++            const uint32_t hx = fHcHotX, hy = fHcHotY, num = fHcNum, den = fHcDen, sw = fHcSW, sh = fHcSH;
++            const uint32_t shx = fHcSHotX, shy = fHcSHotY;
++            IOSimpleLockUnlock(fHcLock);
++            int px = 0, py = 0;
++            if (vis) hcPanelPos(x, y, hx, hy, num, den, sw, sh, shx, shy, &px, &py);
++            const int err = fDev ? nmx_fb_cursor_update(fDev, newImg ? fHcWork : nullptr, px, py, vis) : ENODEV;
++            fHcRuns++;
++            if (err && err != EAGAIN) {
++                fHcErrs++;
++                fHcLastErr = err;
++                if (fHcErrs <= 8) FBLOG("hwcursor: plane update failed (%d) at %d,%d vis %d", err, px, py, vis);
++            }
++            if (fHcSeq == seq) break;
++        }
++        if (img || fHcRuns <= 4 || (fHcRuns & 511) == 0) hcPublish();
++    }
++
++    /* the image as the plane takes it: straight ARGB w x h (rows of w) -> premultiplied, scaled num/den, rotated, 256x256 */
++    bool hcStage(const uint32_t *src, uint32_t w, uint32_t h, uint32_t num, uint32_t den, uint32_t *out,
++                 uint32_t *sw_out, uint32_t *sh_out) const {
++        const uint32_t sw = (uint32_t)(((uint64_t)w * num + den - 1) / den), sh = (uint32_t)(((uint64_t)h * num + den - 1) / den);
++        if (!sw || !sh || sw > kHcDim || sh > kHcDim) return false;
++        bzero(out, kHcBytes);
++        for (uint32_t dy = 0; dy < sh; dy++) {
++            uint32_t y0 = (uint32_t)(((uint64_t)dy * den) / num), y1 = (uint32_t)(((uint64_t)(dy + 1) * den) / num);
++            if (y0 >= h) y0 = h - 1;
++            if (y1 <= y0) y1 = y0 + 1;
++            if (y1 > h) y1 = h;
++            for (uint32_t dx = 0; dx < sw; dx++) {
++                uint32_t x0 = (uint32_t)(((uint64_t)dx * den) / num), x1 = (uint32_t)(((uint64_t)(dx + 1) * den) / num);
++                if (x0 >= w) x0 = w - 1;
++                if (x1 <= x0) x1 = x0 + 1;
++                if (x1 > w) x1 = w;
++                uint32_t sa = 0, sr = 0, sg = 0, sb = 0, n = 0;
++                for (uint32_t yy = y0; yy < y1; yy++)
++                    for (uint32_t xx = x0; xx < x1; xx++) {
++                        const uint32_t p = src[yy * w + xx];
++                        const uint32_t a = p >> 24;
++                        sa += a;
++                        sr += (((p >> 16) & 0xFF) * a + 127) / 255;
++                        sg += (((p >> 8) & 0xFF) * a + 127) / 255;
++                        sb += ((p & 0xFF) * a + 127) / 255;
++                        n++;
++                    }
++                if (!n || !sa) continue;
++                const uint32_t q = ((sa / n) << 24) | ((sr / n) << 16) | ((sg / n) << 8) | (sb / n);
++                uint32_t u, v;
++                switch (fRotateDeg) {
++                case 270: u = dy;          v = sw - 1 - dx; break;
++                case 90:  u = sh - 1 - dy; v = dx;          break;
++                case 180: u = sw - 1 - dx; v = sh - 1 - dy; break;
++                default:  u = dx;          v = dy;          break;
++                }
++                out[v * kHcDim + u] = q;
++            }
++        }
++        *sw_out = sw;
++        *sh_out = sh;
++        return true;
++    }
++    void hcHide() {
++        if (!fHcLock) return;
++        IOSimpleLockLock(fHcLock);
++        const bool was = fHcHave;
++        fHcHave = false;
++        IOSimpleLockUnlock(fHcLock);
++        if (was) hcKick();
++    }
++
++public:
++    bool hcInit() {
++        fHwCursor = nmx_xnu_nvram_int("meowxe3-hwcursor") == 1;
++        if (!fHwCursor) {
++            FBLOG("hwcursor: off (software cursor; NVRAM meowxe3-hwcursor=1 turns the cursor plane on)");
++            return true;
++        }
++        fHcLock = IOSimpleLockAlloc();
++        fHcConv = (uint32_t *)IOMalloc(kHcConvMax * kHcConvMax * 4);
++        fHcPend = (uint32_t *)IOMalloc(kHcBytes);
++        fHcWork = (uint32_t *)IOMalloc(kHcBytes);
++        fHcTmp = (uint32_t *)IOMalloc(kHcBytes);
++        fHcCall = thread_call_allocate(hcFire, this);
++        if (!fHcLock || !fHcPend || !fHcWork || !fHcTmp || !fHcConv || !fHcCall) {
++            FBLOG("hwcursor: no memory - staying with the software cursor");
++            fHwCursor = false;
++            return true;
++        }
++        bzero(fHcPend, kHcBytes);
++        bzero(fHcWork, kHcBytes);
++        FBLOG("hwcursor: ON (NVRAM meowxe3-hwcursor=1): cursor plane %ux%u ARGB, rot %u deg", kHcDim, kHcDim, fRotateDeg);
++        return true;
++    }
++    void hcFini() {
++        fHwCursor = false;
++        if (fHcCall) {
++            thread_call_cancel(fHcCall);
++            while (!thread_call_free(fHcCall)) { thread_call_cancel(fHcCall); IOSleep(5); }
++            fHcCall = nullptr;
++        }
++    }
++    void free() override {
++        hcFini();
++        if (fHcPend) { IOFree(fHcPend, kHcBytes); fHcPend = nullptr; }
++        if (fHcWork) { IOFree(fHcWork, kHcBytes); fHcWork = nullptr; }
++        if (fHcTmp) { IOFree(fHcTmp, kHcBytes); fHcTmp = nullptr; }
++        if (fHcConv) { IOFree(fHcConv, kHcConvMax * kHcConvMax * 4); fHcConv = nullptr; }
++        if (fHcLock) { IOSimpleLockFree(fHcLock); fHcLock = nullptr; }
++        IOFramebuffer::free();
++    }
++
++    IOReturn setCursorImage(void *cursorImage) override {
++        if (!fHwCursor || !fHcLock) return kIOReturnUnsupported;
++        uint32_t mw = 0, mh = 0;
++        uint32_t num = 1, den = 1;
++        if (modeGeometry(fCurMode, &mw, &mh, nullptr, nullptr) && mw && mw != fLogWidth) { num = fLogWidth; den = mw; }
++        uint32_t D = (uint32_t)(((uint64_t)kHcDim * den) / num);   /* the largest image that still fits the plane */
++        if (D > kHcConvMax) D = kHcConvMax;
++        if (D < 32) D = 32;
++        const uint32_t bytes = D * D * 4;
++        uint32_t *staging = fHcConv;
++        bzero(staging, bytes);
++        IOHardwareCursorDescriptor d; bzero(&d, sizeof d);
++        d.majorVersion = kHardwareCursorDescriptorMajorVersion;
++        d.minorVersion = kHardwareCursorDescriptorMinorVersion;
++        d.width = D; d.height = D;
++        d.bitDepth = 32;
++        d.supportedSpecialEncodings = kTransparentEncodedPixel;
++        IOHardwareCursorInfo ci; bzero(&ci, sizeof ci);
++        ci.majorVersion = kHardwareCursorInfoMajorVersion;
++        ci.minorVersion = kHardwareCursorInfoMinorVersion;
++        ci.hardwareCursorData = (UInt8 *)staging;
++        const bool conv = convertCursorImage(cursorImage, &d, &ci);
++        uint32_t sw = 0, sh = 0;
++        const bool ok = conv && ci.cursorWidth && ci.cursorHeight && ci.cursorWidth <= D && ci.cursorHeight <= D &&
++                        hcStage(staging, ci.cursorWidth, ci.cursorHeight, num, den, fHcTmp, &sw, &sh);
++        if (!ok) {
++            /* the discovery call (nothing converted), or larger than the plane (an enlarged cursor): software */
++            if (conv) {
++                fHcDeclined++;
++                if (fHcDeclLogs++ < 16)
++                    FBLOG("hwcursor: image %ux%u (mode %ux%u, scale %u/%u, limit %u) too large: software cursor",
++                          (unsigned)ci.cursorWidth, (unsigned)ci.cursorHeight, mw, mh, num, den, D);
++            }
++            hcHide();
++            return kIOReturnUnsupported;
++        }
++        const bool newMax = ci.cursorWidth > fHcMaxW || ci.cursorHeight > fHcMaxH;
++        if (ci.cursorWidth > fHcMaxW) fHcMaxW = ci.cursorWidth;
++        if (ci.cursorHeight > fHcMaxH) fHcMaxH = ci.cursorHeight;
++        fHcLastW = ci.cursorWidth; fHcLastH = ci.cursorHeight;
++        fHcImages++;
++        if (fHcLogs < 16 || newMax) {
++            fHcLogs++;
++            FBLOG("hwcursor: image %llu: %ux%u hot %u,%u (mode %ux%u, scale %u/%u) -> %ux%u on the plane", fHcImages,
++                  (unsigned)ci.cursorWidth, (unsigned)ci.cursorHeight, (unsigned)ci.cursorHotSpotX,
++                  (unsigned)ci.cursorHotSpotY, mw, mh, num, den, sw, sh);
++        }
++        IOSimpleLockLock(fHcLock);
++        memcpy(fHcPend, fHcTmp, kHcBytes);
++        fHcDirty = true;
++        fHcHave = true;
++        fHcHotX = ci.cursorHotSpotX; fHcHotY = ci.cursorHotSpotY;
++        fHcNum = num; fHcDen = den; fHcSW = sw; fHcSH = sh;
++        fHcSHotX = (uint32_t)(((uint64_t)ci.cursorHotSpotX * num) / den);
++        fHcSHotY = (uint32_t)(((uint64_t)ci.cursorHotSpotY * num) / den);
++        IOSimpleLockUnlock(fHcLock);
++        hcKick();
++        return kIOReturnSuccess;
++    }
++
++    IOReturn setCursorState(SInt32 x, SInt32 y, bool visible) override {
++        if (!fHwCursor || !fHcLock) return kIOReturnUnsupported;
++        IOSimpleLockLock(fHcLock);
++        fHcX = x; fHcY = y; fHcVis = visible;
++        IOSimpleLockUnlock(fHcLock);
++        fHcStates++;
++        hcKick();
++        return kIOReturnSuccess;
++    }
++private:
++
+     uint32_t fRotateDeg = 0;                /* Layer C: NVRAM meowxe3-rotate (0, 90, 180, 270; X2 = 270) */
+     uint32_t fLogWidth = 0;                 /* logical width presented to macOS (swapped when 90/270) */
+     uint32_t fLogHeight = 0;                /* logical height presented to macOS (swapped when 90/270) */
+@@ -508,6 +758,7 @@
+         else
+             FBLOG("HiDPI: no panel size in the EDID (%u bytes): imageWidth/imageHeight stay 0, no Retina flags",
+                   fInfo.edid_len);
++        hcInit();                       /* MeowXE3 1.0.26 */
+         fCurMode = 1;
+         fScaledCount = 0;
+         bzero(&fCur, sizeof(fCur));
+@@ -673,6 +924,7 @@
+         OSSafeReleaseNULL(fApShadow);
+         fApShadowPhys = fApShadowLen = 0;
+         fStopping = true;
++        hcFini();                       /* MeowXE3 1.0.26 */
+         if (fBacklight) { fBacklight->detach(this); OSSafeReleaseNULL(fBacklight); }
+         /* thread_call_cancel_wait is not exported to kexts: cancel and retry the free until the callback is out */
+         if (fVblTimer) {
+@@ -1143,6 +1395,7 @@
+             if (fDev) nmx_fb_power(fDev, on);
+             IOReturn r = IOFramebuffer::setAttribute(attribute, value);
+             if (on) pipePowerEvent(true);
++            if (on && fHwCursor) hcKick();   /* MeowXE3 1.0.26: the plane again after the outputs are lit */
+             return r == kIOReturnUnsupported ? kIOReturnSuccess : r;
+         }
+         return IOFramebuffer::setAttribute(attribute, value);
+@@ -1168,6 +1421,10 @@
+     }
+     IOReturn getAttribute(IOSelect attribute, uintptr_t *value) override {
+         if (attribute == kIOWindowServerActiveAttribute) { if (value) *value = 1; return kIOReturnSuccess; }
++        if (attribute == kIOHardwareCursorAttribute) {   /* MeowXE3 1.0.26 */
++            if (value) *value = fHwCursor ? 1 : 0;
++            return kIOReturnSuccess;
++        }
+         return IOFramebuffer::getAttribute(attribute, value);
+     }
+     bool hasDDCConnect(IOIndex connectIndex) override {
+--- bak126/br-nmx_fb_bridge.c	2026-12-14 03:14:28
++++ kw/build/gpu-src/xkpi/override/src/nmx_fb_bridge.c	2026-12-14 08:33:10
+@@ -619,8 +619,10 @@
+     .hotplug = bridge_hotplug,
+ };
+ 
++static void cur_free(struct nmx_fb *fb);    /* MeowXE3 1.0.26 */
+ static void bridge_free(struct nmx_fb *fb)
+ {
++    cur_free(fb);
+     if (fb->flip_wq != NULL) {
+         cancel_work_sync(&fb->flip_work);
+         destroy_workqueue(fb->flip_wq);
+@@ -1859,4 +1861,201 @@
+     mutex_unlock(&fb->direct_lock);
+     return err;
+ }
++
++
++/*
++ * MeowXE3 1.0.26: the panel pipe's hardware cursor plane, for NMXGPUFB's setCursorImage/setCursorState.
++ * WindowServer's software cursor is drawn into its composited surface, and at the scaled HiDPI mode the stale copies
++ * it leaves behind are the "trails" (x2-ci/hwcursor-plan.md). With the plane on, the cursor never enters that surface.
++ * The image is 256x256 premultiplied ARGB8888 in panel orientation (the caller scales and rotates it); x,y is the
++ * plane's top-left in panel pixels. Two buffers: a new image goes into the one not on the plane. The plane is updated
++ * through its update_plane (i915: intel_legacy_cursor_update, the fast unsynchronised path for a move), and while
++ * nmx_fb_hwcursor_keep is set the client's flip commits leave the cursor plane alone (drm_client_modeset.c).
++ */
++#include <drm/drm_plane.h>
++#include <drm/drm_modeset_lock.h>
+ 
++extern int nmx_fb_hwcursor_keep;            /* drm_client_modeset.c */
++#define NMX_CUR_DIM 256
++
++static struct {
++    void *dev;
++    struct nmx_fb *fb;
++    struct drm_client_buffer *buf[2];
++    struct iosys_map map[2];
++    int nbuf, cur, on;
++    int lastx, lasty;
++    struct mutex lock;
++    int lock_ok;
++    unsigned long long calls, images, moves, applied, hides, fails, skipped_dark, nocrtc;
++    int last_err;
++    unsigned logs;
++} g_cur;
++
++static struct drm_crtc *cur_crtc(struct nmx_fb *fb)
++{
++    struct drm_mode_set *ms;
++    struct drm_crtc *c = NULL;
++    mutex_lock(&fb->client.modeset_mutex);
++    drm_client_for_each_modeset(ms, &fb->client) {
++        if (ms->crtc != NULL && ms->mode != NULL && ms->fb != NULL && ms_has_conn(ms, fb->primary_conn_id)) {
++            c = ms->crtc;
++            break;
++        }
++    }
++    mutex_unlock(&fb->client.modeset_mutex);
++    return c;
++}
++
++static int cur_apply(struct drm_crtc *crtc, struct drm_framebuffer *dfb, int x, int y)
++{
++    struct drm_plane *plane = crtc->cursor;
++    struct drm_modeset_acquire_ctx ctx;
++    int ret;
++    if (plane == NULL || plane->funcs == NULL || plane->funcs->update_plane == NULL || plane->funcs->disable_plane == NULL)
++        return -ENODEV;
++    drm_modeset_acquire_init(&ctx, 0);
++retry:
++    ret = drm_modeset_lock(&crtc->mutex, &ctx);
++    if (ret == 0)
++        ret = drm_modeset_lock(&plane->mutex, &ctx);
++    if (ret == 0) {
++        if (dfb != NULL)
++            ret = plane->funcs->update_plane(plane, crtc, dfb, x, y, NMX_CUR_DIM, NMX_CUR_DIM,
++                                             0, 0, NMX_CUR_DIM << 16, NMX_CUR_DIM << 16, &ctx);
++        else
++            ret = plane->funcs->disable_plane(plane, &ctx);
++    }
++    if (ret == -EDEADLK) {
++        drm_modeset_backoff(&ctx);
++        goto retry;
++    }
++    drm_modeset_drop_locks(&ctx);
++    drm_modeset_acquire_fini(&ctx);
++    return ret;
++}
++
++static int cur_alloc(struct nmx_fb *fb)
++{
++    for (int i = 0; i < 2; i++) {
++        struct drm_client_buffer *b = drm_client_framebuffer_create(&fb->client, NMX_CUR_DIM, NMX_CUR_DIM, DRM_FORMAT_ARGB8888);
++        if (IS_ERR_OR_NULL(b))
++            break;
++        if (b->fb == NULL || b->fb->pitches[0] != NMX_CUR_DIM * 4 || drm_client_buffer_vmap(b, &g_cur.map[i]) != 0) {
++            printf("NullMoth GPU: hwcursor: buffer %d unusable (pitch %u)\n", i, b->fb ? b->fb->pitches[0] : 0);
++            drm_client_framebuffer_delete(b);
++            break;
++        }
++        iosys_map_memset(&g_cur.map[i], 0, 0, NMX_CUR_DIM * NMX_CUR_DIM * 4);
++        g_cur.buf[i] = b;
++        g_cur.nbuf = i + 1;
++    }
++    printf("NullMoth GPU: hwcursor: %d buffer(s) of %ux%u ARGB8888\n", g_cur.nbuf, NMX_CUR_DIM, NMX_CUR_DIM);
++    return g_cur.nbuf > 0 ? 0 : -ENOMEM;
++}
++
++/* img: a new image (NULL keeps the current one); visible 0 takes the plane off. Returns 0 or a positive errno. */
++int nmx_fb_cursor_update(void *dev, const uint32_t *img, int x, int y, int visible)
++{
++    struct nmx_fb *fb = fb_of(dev);
++    int ret = 0;
++    if (fb == NULL)
++        return ENODEV;
++    if (!g_cur.lock_ok) {
++        mutex_init(&g_cur.lock);
++        g_cur.lock_ok = 1;
++    }
++    mutex_lock(&g_cur.lock);
++    g_cur.calls++;
++    if (g_cur.dev != dev || g_cur.nbuf == 0) {
++        if (g_cur.nbuf == 0 && cur_alloc(fb) != 0) {
++            g_cur.fails++;
++            g_cur.last_err = ENOMEM;
++            mutex_unlock(&g_cur.lock);
++            return ENOMEM;
++        }
++        g_cur.dev = dev;
++        g_cur.fb = fb;
++    }
++    int b = g_cur.cur;
++    if (img != NULL) {
++        b = (g_cur.nbuf == 2 && g_cur.on) ? !g_cur.cur : g_cur.cur;
++        iosys_map_memcpy_to(&g_cur.map[b], 0, img, NMX_CUR_DIM * NMX_CUR_DIM * 4);
++        wmb();
++        g_cur.images++;
++    }
++    if (!fb->dpms_on) {             /* outputs dark: nothing to commit; the caller re-applies after power-on */
++        if (img != NULL)
++            g_cur.cur = b;
++        g_cur.skipped_dark++;
++        mutex_unlock(&g_cur.lock);
++        return EAGAIN;
++    }
++    struct drm_crtc *crtc = cur_crtc(fb);
++    if (crtc == NULL) {
++        g_cur.nocrtc++;
++        mutex_unlock(&g_cur.lock);
++        return ENOENT;
++    }
++    if (!visible) {
++        if (g_cur.on) {
++            ret = cur_apply(crtc, NULL, 0, 0);
++            if (ret == 0) {
++                g_cur.on = 0;
++                g_cur.hides++;
++            }
++        }
++        if (img != NULL)
++            g_cur.cur = b;
++    } else {
++        nmx_fb_hwcursor_keep = 1;
++        ret = cur_apply(crtc, g_cur.buf[b]->fb, x, y);
++        if (ret == 0) {
++            if (img == NULL)
++                g_cur.moves++;
++            g_cur.cur = b;
++            g_cur.on = 1;
++            g_cur.lastx = x;
++            g_cur.lasty = y;
++            g_cur.applied++;
++        }
++    }
++    if (ret != 0) {
++        g_cur.fails++;
++        g_cur.last_err = -ret;
++    }
++    if (g_cur.logs < 12 && (ret != 0 || img != NULL || g_cur.calls <= 4)) {
++        g_cur.logs++;
++        printf("NullMoth GPU: hwcursor: call %llu img %d buf %d at %d,%d vis %d -> %d (plane %s)\n", g_cur.calls,
++               img != NULL, b, x, y, visible, ret, crtc->cursor ? crtc->cursor->name : "none");
++    }
++    mutex_unlock(&g_cur.lock);
++    return ret < 0 ? -ret : ret;
++}
++
++/* out[0..7]: calls, images, moves, applied, hides, fails, last error, (skipped while dark + no crtc) */
++void nmx_fb_cursor_stats(void *dev, uint64_t *out)
++{
++    (void)dev;
++    out[0] = g_cur.calls; out[1] = g_cur.images; out[2] = g_cur.moves; out[3] = g_cur.applied;
++    out[4] = g_cur.hides; out[5] = g_cur.fails; out[6] = (uint64_t)g_cur.last_err;
++    out[7] = g_cur.skipped_dark + g_cur.nocrtc;
++}
++
++/* the device goes away: take the plane off and free the buffers (called before the client is released) */
++static void cur_free(struct nmx_fb *fb)
++{
++    if (g_cur.nbuf == 0 || g_cur.fb != fb)
++        return;
++    nmx_fb_hwcursor_keep = 0;
++    for (int i = 0; i < g_cur.nbuf; i++) {
++        drm_client_buffer_vunmap(g_cur.buf[i]);
++        drm_client_framebuffer_delete(g_cur.buf[i]);
++        g_cur.buf[i] = NULL;
++    }
++    g_cur.nbuf = 0;
++    g_cur.on = 0;
++    g_cur.dev = NULL;
++    g_cur.fb = NULL;
++}
++
+--- bak126/h1-nmx_port.h	2026-12-14 00:50:48
++++ kw/build/gpu-src/xkpi/bsdcompat/include/nmx_port.h	2026-12-14 08:33:10
+@@ -36,6 +36,10 @@
+ int nmx_fb_front(void *dev, uint64_t *kva);
+ int nmx_fb_back(void *dev, uint64_t *kva, uint32_t *pitch);
+ int nmx_fb_flip(void *dev);
++/* MeowXE3 1.0.26: the panel pipe's hardware cursor plane (256x256 premultiplied ARGB in panel orientation; x,y its
++ * top-left in panel pixels; img NULL keeps the image; returns 0 or an errno, EAGAIN while the outputs are dark) */
++int nmx_fb_cursor_update(void *dev, const uint32_t *img, int x, int y, int visible);
++void nmx_fb_cursor_stats(void *dev, uint64_t *out);   /* 8 counters */
+ /*
+  * MeowXE3 0118: external outputs that do not show the panel's buffer (a rotated panel, or a monitor larger than it)
+  * have one of their own; NMXAccel copies each frame into it, upright. idx counts from 0; begin returns 0 and holds the
+--- bak126/cm-drm_client_modeset.c	2026-12-13 01:10:46
++++ kw/build/gpu-src/kpi/drm-kmod/drivers/gpu/drm/drm_client_modeset.c	2026-12-14 08:33:10
+@@ -1005,6 +1005,10 @@
+ 	return true;
+ }
+ EXPORT_SYMBOL(drm_client_rotation);
++
++/* MeowXE3 1.0.26: set by the bridge once it drives the cursor plane (nmx_fb_cursor_update): the client's commits
++ * (every flip, dpms) then leave cursor planes as they are instead of disabling them */
++int nmx_fb_hwcursor_keep;
+ 
+ static int drm_client_modeset_commit_atomic(struct drm_client_dev *client, bool active, bool check)
+ {
+@@ -1028,6 +1032,9 @@
+ 	drm_for_each_plane(plane, dev) {
+ 		struct drm_plane_state *plane_state;
+ 
++		if (plane->type == DRM_PLANE_TYPE_CURSOR && nmx_fb_hwcursor_keep)
++			continue;	/* MeowXE3 1.0.26 */
++
+ 		plane_state = drm_atomic_get_plane_state(state, plane);
+ 		if (IS_ERR(plane_state)) {
+ 			ret = PTR_ERR(plane_state);
