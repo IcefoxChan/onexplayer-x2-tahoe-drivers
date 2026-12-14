@@ -195,3 +195,28 @@ the runtime `quiesce` ioctl (MSI detach + CMD restore while the system is runnin
   (exit 3) unless `MEOWNPU_UNSAFE_RUNTIME_QUIESCE=1` is set. `flags` with no argument (read) and `flags 0` are still allowed.
   Built on the Mac host, 0 errors; not installed on X2. The installed /usr/local/bin/meownpu-ctl still has the unguarded commands, so don't run them.
   The kext still accepts the ioctls; a kext-side refusal would need an AuxKC rebuild.
+
+
+## 0.2.3 — warm D0i3 sleep/wake (2026-12-14, live on X2)
+
+New selectors: kMeowNPUSleepWarm=6 / kMeowNPUWake=7; ctl commands sleepwarm / wake. State 4 = warm-sleep.
+
+- sleepwarm: JSM PWR_D0I3_ENTER (0x1202, send_response=1) on GEN_CMD (chan 10), expects 0x2302, polls VPU_STATUS IDLE, masks IRQs, powerDown() (IP reset + WP off + D0i3), BME off. All memory is kept (fw image, boot params, MMU tables). warm entry = boot_params.save_restore_ret_address; if it is 0 or anything fails -> free all, state off (next boot cold).
+- wake: BME on, powerUp(), mmuInit() (now idempotent: only reprograms registers when the tables already exist), boot params d0i3_residency_time_us / save_restore_ret_address=0 / boot_type=WARMBOOT, bootFw(warm entry), waitBootMsg, IRQs enabled. On failure: full cold power down + free, state off, rc != 0 -> caller cold boots. cmdBoot from warm-sleep tries wake first.
+- sleep from warm-sleep just drops memory. quiesce (shutdown only) still works from any state. PCI CMD / MSI are never touched at runtime (the 0.2.2 rule).
+- REGV status reads and IRQ handling only in powered/booted state (IP is gated in warm sleep).
+
+X2 measurements (21 cycles, 0 failures, 63/63 pings OK after wakes):
+
+| | time |
+|---|---|
+| cold boot (fw load + boot) | 140 ms |
+| sleepwarm | 0.43–0.66 ms |
+| warm wake | 1.35–1.55 ms |
+
+Test script: warm-run.sh <log> <cycles>.
+
+## NPU offload of the X2 audio processing — not done yet (keep CPU path)
+
+The mic denoise (DTLN), AEC3 and speaker EQ stay on the CPU. Running DTLN on the NPU needs a VPUX ELF loader + command buffer / job submission runtime (JSM job queue, doorbells, VPU-side buffer mapping) on top of MeowNPU, estimated 2–4k lines. The DTLN blobs are already compiled offline for NPU5010 (model_128_{1,2}_5010.blob on N5). The EQ (a few biquads) is not worth moving. With x2-mic-denoise 3.1 on-demand gating the idle cost is already 0.12% of a core; capture-active ~9% (AEC3 + RNNoise). The --npu-wake hook in x2-mic-denoise stays off until there is inference to run; with 0.2.3 it can use wake/sleepwarm (1.4 ms) instead of a 140 ms cold boot.
+

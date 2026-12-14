@@ -34,6 +34,10 @@
 #define MMU_QUEUE_TIMEOUT_US (1000 * 1000)
 #define BOOT_TIMEOUT_MS 1000
 #define IPC_TIMEOUT_MS 500
+#ifndef VPU_IPC_CHAN_GEN_CMD
+#define VPU_IPC_CHAN_GEN_CMD 10
+#endif
+#define D0I3_MSG_TIMEOUT_MS 500
 #define ITF_FIREWALL_VIOLATION_MASK ((REG_FLD(VPU_37XX_HOST_SS_FW_SOC_IRQ_EN, CSS_ROM_CMX)) | (REG_FLD(VPU_37XX_HOST_SS_FW_SOC_IRQ_EN, CSS_DBG)) | (REG_FLD(VPU_37XX_HOST_SS_FW_SOC_IRQ_EN, CSS_CTRL)) | (REG_FLD(VPU_37XX_HOST_SS_FW_SOC_IRQ_EN, DEC400)) | (REG_FLD(VPU_37XX_HOST_SS_FW_SOC_IRQ_EN, MSS_NCE)) | (REG_FLD(VPU_37XX_HOST_SS_FW_SOC_IRQ_EN, MSS_MBI)) | (REG_FLD(VPU_37XX_HOST_SS_FW_SOC_IRQ_EN, MSS_MBI_CMX)))
 #define ICB_0_IRQ_MASK ((REG_FLD(VPU_37XX_HOST_SS_ICB_STATUS_0, HOST_IPC_FIFO_INT)) | (REG_FLD(VPU_37XX_HOST_SS_ICB_STATUS_0, MMU_IRQ_0_INT)) | (REG_FLD(VPU_37XX_HOST_SS_ICB_STATUS_0, MMU_IRQ_1_INT)) | (REG_FLD(VPU_37XX_HOST_SS_ICB_STATUS_0, MMU_IRQ_2_INT)) | (REG_FLD(VPU_37XX_HOST_SS_ICB_STATUS_0, NOC_FIREWALL_INT)) | (REG_FLD(VPU_37XX_HOST_SS_ICB_STATUS_0, CPU_INT_REDIRECT_0_INT)) | (REG_FLD(VPU_37XX_HOST_SS_ICB_STATUS_0, CPU_INT_REDIRECT_1_INT)))
 #define ICB_1_IRQ_MASK ((REG_FLD(VPU_37XX_HOST_SS_ICB_STATUS_1, CPU_INT_REDIRECT_2_INT)) | (REG_FLD(VPU_37XX_HOST_SS_ICB_STATUS_1, CPU_INT_REDIRECT_3_INT)) | (REG_FLD(VPU_37XX_HOST_SS_ICB_STATUS_1, CPU_INT_REDIRECT_4_INT)))
@@ -169,6 +173,9 @@ public:
     IOReturn cmdSleep();
     void cmdStatus(MeowNPUStatus *st);
     IOReturn quiesce();
+    IOReturn cmdSleepWarm();
+    IOReturn cmdWake();
+    u64 warmEntry = 0; u64 lastWakeNs = 0, lastSleepWarmNs = 0, warmSleepAtNs = 0; u32 warmCount = 0;
     u32 sleepFlags = 0; // kMeowFlagSleep* (test switches, default 0)
     void systemWillShutdown(IOOptionBits specifier) override;
     IOReturn setPowerState(unsigned long state, IOService *dev) override;
@@ -433,9 +440,9 @@ void MeowNPU::cdSet(u32 ssid, u64 pgdPa) {
     e[0] = cd0;
 }
 int MeowNPU::mmuInit() {
-    if (!allocBo(&cdtab, IVPU_MMU_CDTAB_ENT_COUNT * IVPU_MMU_CDTAB_ENT_SIZE, true) ||
+    if (!cdtab.va && (!allocBo(&cdtab, IVPU_MMU_CDTAB_ENT_COUNT * IVPU_MMU_CDTAB_ENT_SIZE, true) ||
         !allocBo(&strtab, IVPU_MMU_STRTAB_ENT_COUNT * IVPU_MMU_STRTAB_ENT_SIZE, true) ||
-        !allocBo(&cmdq, IVPU_MMU_CMDQ_SIZE, true) || !allocBo(&evtq, IVPU_MMU_EVTQ_SIZE, true)) return -1;
+        !allocBo(&cmdq, IVPU_MMU_CMDQ_SIZE, true) || !allocBo(&evtq, IVPU_MMU_EVTQ_SIZE, true))) return -1;
     u64 cdPa = paOf(&cdtab, 0);
     static const u32 kSids[2] = {0u, 3u};
     for (u32 sid : kSids) { // ivpu_mmu_strtab_link_cd for STREAM_ID0/3
@@ -623,7 +630,7 @@ int MeowNPU::ipcSendRecv(u32 type, u32 respType, const vpu_ipc_msg_payload_query
 
 // ---- interrupts ----
 void MeowNPU::interruptOccurred(IOInterruptEventSource *, int) {
-    if (state < kMeowStatePowered) return;
+    if (state != kMeowStatePowered && state != kMeowStateBooted) return;
     irqCount++;
     wb(VPU_HW_BTRS_LNL_GLOBAL_INT_MASK, 1);
     u32 bs = rb(VPU_HW_BTRS_LNL_INTERRUPT_STAT) & BTRS_LNL_IRQ_MASK;
@@ -710,6 +717,9 @@ void MeowNPU::freeAll() {
 }
 IOReturn MeowNPU::cmdSleep() {
     if (state == kMeowStateOff) return kIOReturnSuccess;
+    if (state == kMeowStateWarmSleep) { // already powered down; just drop the saved fw state + memory (next boot is cold)
+        pci->setBusMasterEnable(false); freeAll(); warmEntry = 0;
+        state = kMeowStateOff; setProperty("MeowNPUState", "off"); LOGN("sleep: dropped warm state"); return kIOReturnSuccess; }
     wb(VPU_HW_BTRS_LNL_GLOBAL_INT_MASK, 1);
     wv64(VPU_37XX_HOST_SS_ICB_ENABLE_0, 0); wv(VPU_37XX_HOST_SS_FW_SOC_IRQ_EN, 0);
     int r = powerDown();
@@ -724,6 +734,7 @@ IOReturn MeowNPU::cmdSleep() {
 }
 IOReturn MeowNPU::cmdBoot(mach_vm_address_t uaddr, u64 len, task_t task) {
     if (state == kMeowStateBooted) return kIOReturnSuccess;
+    if (state == kMeowStateWarmSleep) { if (cmdWake() == kIOReturnSuccess) return kIOReturnSuccess; } // warm first, cold fallback (cmdWake leaves state off on failure)
     if (len < FW_FILE_IMAGE_OFFSET || len > MAX_FW_FILE) return kIOReturnBadArgument;
     IOMemoryDescriptor *umd = IOMemoryDescriptor::withAddressRange(uaddr, len, kIODirectionOut, task);
     if (!umd) return kIOReturnNoMemory;
@@ -782,7 +793,7 @@ void MeowNPU::cmdStatus(MeowNPUStatus *s) {
     s->vpu_status = rb(VPU_HW_BTRS_LNL_VPU_STATUS); s->tile_fuse = rb(VPU_HW_BTRS_LNL_TILE_FUSE);
     s->fmin_fuse = rb(VPU_HW_BTRS_LNL_FMIN_FUSE); s->fmax_fuse = rb(VPU_HW_BTRS_LNL_FMAX_FUSE);
     s->pll_freq = rb(VPU_HW_BTRS_LNL_PLL_FREQ); s->d0i3_ctrl = rb(VPU_HW_BTRS_LNL_D0I3_CONTROL); s->btrs_int_stat = rb(VPU_HW_BTRS_LNL_INTERRUPT_STAT);
-    if (state != kMeowStateOff && state != kMeowStateFailed) { // REGV only while IP is powered
+    if (state == kMeowStatePowered || state == kMeowStateBooted) { // REGV only while IP is powered (not in warm sleep)
         s->mmu_cr0ack = rv(IVPU_MMU_REG_CR0ACK); s->mmu_gerror = rv(IVPU_MMU_REG_GERROR); s->mmu_cmdq_cons = rv(IVPU_MMU_REG_CMDQ_CONS);
         s->mmu_evtq_prod = rv(IVPU_MMU_REG_EVTQ_PROD_SEC); s->icb_status0 = rv(VPU_37XX_HOST_SS_ICB_STATUS_0); s->ipc_fifo_stat = rv(VPU_37XX_HOST_SS_TIM_IPC_FIFO_STAT);
     }
@@ -815,6 +826,56 @@ struct BootArgs { MeowNPU *o; mach_vm_address_t a; u64 l; task_t t; };
 static IOReturn gBoot(OSObject *, void *p, void *, void *, void *) { BootArgs *b = (BootArgs *)p; return b->o->cmdBoot(b->a, b->l, b->t); }
 static IOReturn gPing(OSObject *o, void *p, void *, void *, void *) { return ((MeowNPU *)o)->cmdPing((MeowNPUPing *)p); }
 static IOReturn gQuiesceUC(OSObject *o, void *, void *, void *, void *) { return ((MeowNPU *)o)->quiesce(); }
+// ---- 0.2.3 warm D0i3 sleep / wake (Linux ivpu_pm runtime suspend/resume) ----
+IOReturn MeowNPU::cmdSleepWarm() {
+    if (state != kMeowStateBooted) return kIOReturnNotReady;
+    u64 t0 = nowNs();
+    vpu_ipc_msg_payload_query_engine_hb pl = {}; pl.engine_idx = 1; // same layout as pwr_d0i3_enter {send_response=1, reserved}
+    vpu_jsm_msg resp = {};
+    int r = ipcSendRecv(VPU_JSM_MSG_PWR_D0I3_ENTER, VPU_JSM_MSG_PWR_D0I3_ENTER_DONE, &pl, &resp, VPU_IPC_CHAN_GEN_CMD);
+    int ri = pollB(VPU_HW_BTRS_LNL_VPU_STATUS, VPU_HW_BTRS_LNL_VPU_STATUS_IDLE_MASK, VPU_HW_BTRS_LNL_VPU_STATUS_IDLE_MASK, TIMEOUT_US);
+    wb(VPU_HW_BTRS_LNL_GLOBAL_INT_MASK, 1);
+    wv64(VPU_37XX_HOST_SS_ICB_ENABLE_0, 0); wv(VPU_37XX_HOST_SS_FW_SOC_IRQ_EN, 0);
+    int rp = powerDown();
+    pci->setBusMasterEnable(false);
+    u64 ret = ((vpu_boot_params *)bp.va)->save_restore_ret_address;
+    if (r || ri || rp || !ret) { // no usable warm state: drop everything, next boot is cold
+        freeAll(); warmEntry = 0; state = kMeowStateOff; setProperty("MeowNPUState", "off");
+        LOGN("sleepwarm: no warm state (ipc %d resp 0x%x idle %d pd %d ret 0x%llx) -> off, next boot cold", r, resp.type, ri, rp, ret);
+        return kIOReturnIOError; }
+    warmEntry = ret; state = kMeowStateWarmSleep; setProperty("MeowNPUState", "warm-sleep"); warmSleepAtNs = nowNs(); lastSleepWarmNs = warmSleepAtNs - t0;
+    LOGN("sleepwarm: OK in %llu us, warm entry 0x%llx, VPU_STATUS 0x%08x D0I3 0x%x", lastSleepWarmNs / 1000, warmEntry, rb(VPU_HW_BTRS_LNL_VPU_STATUS), rb(VPU_HW_BTRS_LNL_D0I3_CONTROL));
+    return kIOReturnSuccess;
+}
+IOReturn MeowNPU::cmdWake() {
+    if (state == kMeowStateBooted) return kIOReturnSuccess;
+    if (state != kMeowStateWarmSleep || !warmEntry) return kIOReturnNotReady; // caller must cold boot with firmware
+    u64 t0 = nowNs(); int r; errStage = 0; errCode = 0;
+    pci->setMemoryEnable(true); pci->setBusMasterEnable(true);
+    state = kMeowStatePowered;
+    if ((r = powerUp())) { errCode = (u32)r; goto fail; }
+    STAGE(51); if ((r = mmuInit())) { errCode = (u32)r; goto fail; } // reuses the existing tables (alloc skipped)
+    STAGE(52); { vpu_boot_params *b = (vpu_boot_params *)bp.va;
+        b->d0i3_residency_time_us = (nowNs() - warmSleepAtNs) / 1000; b->save_restore_ret_address = 0; b->boot_type = VPU_BOOT_TYPE_WARMBOOT;
+        __asm__ volatile("sfence" ::: "memory"); }
+    STAGE(53); if ((r = bootFw(warmEntry))) { errCode = (u32)r; goto fail; }
+    STAGE(54); if ((r = waitBootMsg())) { errCode = (u32)r; goto fail; }
+    wv64(VPU_37XX_HOST_SS_ICB_CLEAR_0, ICB_0_1_IRQ_MASK);
+    wv(VPU_37XX_HOST_SS_FW_SOC_IRQ_EN, ITF_FIREWALL_VIOLATION_MASK);
+    wv64(VPU_37XX_HOST_SS_ICB_ENABLE_0, ICB_0_1_IRQ_MASK);
+    wb(VPU_HW_BTRS_LNL_LOCAL_INT_MASK, (u32)~BTRS_LNL_IRQ_MASK);
+    wb(VPU_HW_BTRS_LNL_GLOBAL_INT_MASK, 0);
+    state = kMeowStateBooted; warmCount++; lastWakeNs = nowNs() - t0; errStage = 0; setProperty("MeowNPUState", "booted");
+    LOGN("wake: warm boot OK in %llu us (count %u)", lastWakeNs / 1000, warmCount);
+    return kIOReturnSuccess;
+fail:
+    LOGN("wake: warm boot FAILED stage %u code %d VPU_STATUS 0x%08x -> off, cold boot needed", errStage, r, rb(VPU_HW_BTRS_LNL_VPU_STATUS));
+    { u32 st = errStage, ec = errCode; state = kMeowStateBooted; cmdSleep(); errStage = st; errCode = ec; } // full power down + free, state off
+    warmEntry = 0;
+    return kIOReturnIOError;
+}
+static IOReturn gSleepWarm(OSObject *o, void *, void *, void *, void *) { return ((MeowNPU *)o)->cmdSleepWarm(); }
+static IOReturn gWake(OSObject *o, void *p, void *, void *, void *) { IOReturn r = ((MeowNPU *)o)->cmdWake(); return r; }
 static IOReturn gSleep(OSObject *o, void *, void *, void *, void *) { return ((MeowNPU *)o)->cmdSleep(); }
 static IOReturn gStatus(OSObject *o, void *p, void *, void *, void *) { ((MeowNPU *)o)->cmdStatus((MeowNPUStatus *)p); return kIOReturnSuccess; }
 IOReturn MeowNPUUserClient::externalMethod(uint32_t sel, IOExternalMethodArguments *a, IOExternalMethodDispatch *, OSObject *, void *) {
@@ -840,6 +901,8 @@ IOReturn MeowNPUUserClient::externalMethod(uint32_t sel, IOExternalMethodArgumen
         if (a->scalarInputCount >= 1) owner->sleepFlags = (u32)a->scalarInput[0] & (kMeowFlagSleepDetachMsi | kMeowFlagSleepRestoreCmd);
         return kIOReturnSuccess; }
     case kMeowNPUQuiesce: return owner->gate->runAction(gQuiesceUC);
+    case kMeowNPUSleepWarm: return owner->gate->runAction(gSleepWarm);
+    case kMeowNPUWake: return owner->gate->runAction(gWake);
     }
     return kIOReturnUnsupported;
 }

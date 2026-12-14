@@ -6,7 +6,7 @@
 #include <mach/mach_time.h>
 #include <time.h>
 #include "meownpu_uc.h"
-static const char *stname(uint32_t s) { return s == 0 ? "off" : s == 1 ? "powered" : s == 2 ? "booted" : "failed"; }
+static const char *stname(uint32_t s) { return s == 0 ? "off" : s == 1 ? "powered" : s == 2 ? "booted" : s == 4 ? "warm-sleep" : "failed"; }
 static int unsafe_ok(const char *what) {
   const char *e = getenv("MEOWNPU_UNSAFE_RUNTIME_QUIESCE");
   if (e && !strcmp(e, "1")) return 1;
@@ -15,7 +15,7 @@ static int unsafe_ok(const char *what) {
   return 0;
 }
 int main(int argc, char **argv) {
-  if (argc < 2) { fprintf(stderr, "usage: meownpu-ctl status|boot <fw>|ping [n]|sleep|flags [n]|quiesce\n"); return 64; }
+  if (argc < 2) { fprintf(stderr, "usage: meownpu-ctl status|boot <fw>|ping [n]|sleep|sleepwarm|wake|flags [n]|quiesce\n"); return 64; }
   io_service_t s = IOServiceGetMatchingService(kIOMainPortDefault, IOServiceMatching("MeowNPU"));
   if (!s) { fprintf(stderr, "MeowNPU service not found (kext not loaded?)\n"); return 1; }
   io_connect_t c; kern_return_t kr = IOServiceOpen(s, mach_task_self(), 0, &c);
@@ -49,6 +49,10 @@ int main(int argc, char **argv) {
   } else if (!strcmp(cmd, "sleep")) {
     kr = IOConnectCallScalarMethod(c, kMeowNPUSleep, NULL, 0, NULL, NULL);
     printf("sleep: kr=0x%x\n", kr); if (kr) return 2;
+  } else if (!strcmp(cmd, "sleepwarm") || !strcmp(cmd, "wake")) {
+    uint64_t t0 = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
+    kr = IOConnectCallScalarMethod(c, !strcmp(cmd, "wake") ? kMeowNPUWake : kMeowNPUSleepWarm, NULL, 0, NULL, NULL);
+    printf("%s: kr=0x%x in %.2f ms\n", cmd, kr, (clock_gettime_nsec_np(CLOCK_UPTIME_RAW) - t0) / 1e6); if (kr) return 2;
   } else if (!strcmp(cmd, "flags")) {
     if (argc > 2 && (strtoull(argv[2], NULL, 0) & 3) && !unsafe_ok("flags bit 0/1")) return 3;
     uint64_t in = argc > 2 ? strtoull(argv[2], NULL, 0) : 0, out = 0; uint32_t oc = 1;
