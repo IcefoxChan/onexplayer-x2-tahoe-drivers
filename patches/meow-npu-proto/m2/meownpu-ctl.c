@@ -7,6 +7,13 @@
 #include <time.h>
 #include "meownpu_uc.h"
 static const char *stname(uint32_t s) { return s == 0 ? "off" : s == 1 ? "powered" : s == 2 ? "booted" : "failed"; }
+static int unsafe_ok(const char *what) {
+  const char *e = getenv("MEOWNPU_UNSAFE_RUNTIME_QUIESCE");
+  if (e && !strcmp(e, "1")) return 1;
+  fprintf(stderr, "refused: %s detaches the NPU MSI and writes PCI CMD=0x0000 while macOS is running; this hung X2 at 23:52 ET on 2026-12-13.\n"
+                  "Debug only: set MEOWNPU_UNSAFE_RUNTIME_QUIESCE=1 to allow it.\n", what);
+  return 0;
+}
 int main(int argc, char **argv) {
   if (argc < 2) { fprintf(stderr, "usage: meownpu-ctl status|boot <fw>|ping [n]|sleep|flags [n]|quiesce\n"); return 64; }
   io_service_t s = IOServiceGetMatchingService(kIOMainPortDefault, IOServiceMatching("MeowNPU"));
@@ -43,10 +50,12 @@ int main(int argc, char **argv) {
     kr = IOConnectCallScalarMethod(c, kMeowNPUSleep, NULL, 0, NULL, NULL);
     printf("sleep: kr=0x%x\n", kr); if (kr) return 2;
   } else if (!strcmp(cmd, "flags")) {
+    if (argc > 2 && (strtoull(argv[2], NULL, 0) & 3) && !unsafe_ok("flags bit 0/1")) return 3;
     uint64_t in = argc > 2 ? strtoull(argv[2], NULL, 0) : 0, out = 0; uint32_t oc = 1;
     kr = IOConnectCallScalarMethod(c, kMeowNPUFlags, &in, argc > 2 ? 1 : 0, &out, &oc);
     printf("flags: kr=0x%x previous=%llu (1=sleep detaches MSI, 2=sleep restores CMD)%s\n", kr, (unsigned long long)out, argc > 2 ? " new set" : ""); if (kr) return 2;
   } else if (!strcmp(cmd, "quiesce")) {
+    if (!unsafe_ok("quiesce")) return 3;
     kr = IOConnectCallScalarMethod(c, kMeowNPUQuiesce, NULL, 0, NULL, NULL);
     printf("quiesce: kr=0x%x\n", kr); if (kr) return 2;
   } else { fprintf(stderr, "unknown command\n"); return 64; }

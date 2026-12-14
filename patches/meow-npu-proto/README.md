@@ -182,3 +182,16 @@ differences in 0.2.1 were irqDetach() (MSI removal) and cmdRestore() (CMD <- 0x0
 `meownpu-ctl quiesce` run at runtime (boot, ping, sleep, quiesce-from-off sequence, started ~23:53 ET) was followed by X2 becoming unreachable (no route to host for 8+ min, i.e. hung or stuck at boot).
 Per-step log: meownpu-m2-20261213/iso-v022-quiesce-*.log on X2 shows the last step reached. The same quiesce work during a real warm reboot completed fine, so
 the runtime `quiesce` ioctl (MSI detach + CMD restore while the system is running) is the suspect, not sleep.
+
+## Conclusion after the cold power-cycle (read-only, 2026-12-14 00:42 ET)
+- `iso-v022-quiesce-20261213-205205.log`: boot 116.7 ms OK, ping 3/3 OK, sleep OK (CMD 0x0402), then `quiesce` (NPU already off, MSI still attached,
+  CMD 0x0402) returned **kr=0x0 at 23:52:06 ET**. The next line, the CMD read after quiesce, was never written. So the hang came right after the
+  runtime quiesce returned, i.e. after MSI detach + CMD 0x0402 -> 0x0000 on an idle NPU.
+- No new .panic (newest is still 07:46 PST) and no new shutdown-stall report for this event. The unified log of that session ends at 20:52:05 PST,
+  with no MeowNPU message around the hang. The next boot (21:24 PST = 00:24 ET, the user's cold power-cycle) logged "Previous shutdown cause: 5".
+- Verdict: runtime quiesce is the culprit, strongly indicated by one event, not proven by repetition. It is the same pair of operations 0.2.1 did at the
+  end of sleep, which reset X2. The same quiesce during a real shutdown/warm reboot is fine, so the problem is doing it while the OS keeps running.
+- Guard (ctl side only, kext unchanged and not reinstalled): `meownpu-ctl quiesce` and `meownpu-ctl flags n` with bit 0 or bit 1 set now refuse
+  (exit 3) unless `MEOWNPU_UNSAFE_RUNTIME_QUIESCE=1` is set. `flags` with no argument (read) and `flags 0` are still allowed.
+  Built on the Mac host, 0 errors; not installed on X2. The installed /usr/local/bin/meownpu-ctl still has the unguarded commands, so don't run them.
+  The kext still accepts the ioctls; a kext-side refusal would need an AuxKC rebuild.
