@@ -1,0 +1,14 @@
+--- a/NVMTLObjects.m	2026-12-14 05:00:51
++++ b/NVMTLObjects.m	2026-12-14 05:00:51
+@@ -5098,6 +5098,11 @@
+     if (c < 0 || !src) { pthread_mutex_unlock(&g_rot_lk); g_rot_skipped++; return; }
+     const int sw_ = (ri.rot == 90 || ri.rot == 270);   /* logical (upright panel) size lw x lh; the frame is sw x sh */
+     struct { uint32_t dw, dh, rot, lw, lh, sw, sh, pad; } prm = { ri.dw, ri.dh, ri.rot, sw_ ? ri.dh : ri.dw, sw_ ? ri.dw : ri.dh, ri.sw, ri.sh, 0 };
++    /* gfx-trails 0014: full memory barrier (all stages, MEMORY_WRITE -> MEMORY_READ|WRITE) before the rotation reads the frame
++     * surface through its own aliasing texture; NVMTL hazard tracking does not see that alias, so blit/compute writes (cursor
++     * erase) earlier in this command buffer could still be in flight. touch /var/db/nvmtl-rotbar-off to skip it. */
++    { static int off = -1; if (off < 0) off = access("/var/db/nvmtl-rotbar-off", F_OK) == 0;
++      if (!off) nvmtl_vk_cmd_barrier(&cb->_c); }
+     id<MTLComputeCommandEncoder> e = [cb computeCommandEncoder];
+     [e setComputePipelineState:g_rot_ps];
+     [e setTexture:src atIndex:0];
