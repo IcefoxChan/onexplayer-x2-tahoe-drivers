@@ -1,0 +1,68 @@
+--- /tmp/ixo.c	2026-12-15 04:47:04.697965078 +0800
++++ intelxevenc.c	2026-12-15 04:47:01.964032661 +0800
+@@ -31,7 +31,8 @@
+ #include "libavutil/opt.h"
+ #include "libavutil/pixdesc.h"
+ 
+-#define INTELXE_ANV_DEFAULT "/Library/GPUBundles/nvmtl/libvulkan_intel.dylib"
++#define INTELXE_ANV_DEFAULT "/System/Library/CoreServices/CoreTypes.bundle/Contents/Library/MeowXE3/nvmtl/libvulkan_intel_venc.dylib"
++#define INTELXE_ANV_FALLBACK "/Library/GPUBundles/nvmtl/libvulkan_intel_venc.dylib"
+ #define MAX_PENDING 128
+ #define UP_RING 16      // import uploads in flight per encoder
+ #define UP_SURFACES 24  // imported IOSurfaces kept per encoder
+@@ -71,8 +72,17 @@
+ 	static PFN_vkGetInstanceProcAddr gipa; static dispatch_once_t once;
+ 	dispatch_once(&once, ^{
+ 		const char *path = getenv("INTELXE_ANV");
+-		if (!path || !*path) path = INTELXE_ANV_DEFAULT;
++		static char self_anv[1100];
++		if (!path || !*path) {   // X2: the encode-only ANV (Xe3 VDEnc on) next to this library, not the Metal plugin's ANV
++			Dl_info di;
++			if (dladdr((const void *)anv_gipa, &di) && di.dli_fname) {
++				char tmp[1024]; strlcpy(tmp, di.dli_fname, sizeof tmp);
++				char *sl = strrchr(tmp, '/'); if (sl) { *sl = 0; snprintf(self_anv, sizeof self_anv, "%s/libvulkan_intel_venc.dylib", tmp); }
++			}
++			path = self_anv[0] && access(self_anv, R_OK) == 0 ? self_anv : INTELXE_ANV_DEFAULT;
++		}
+ 		void *h = dlopen(path, RTLD_NOW | RTLD_LOCAL);
++		if (!h && !strcmp(path, INTELXE_ANV_DEFAULT)) { path = INTELXE_ANV_FALLBACK; h = dlopen(path, RTLD_NOW | RTLD_LOCAL); }
+ 		gipa = h ? (PFN_vkGetInstanceProcAddr)dlsym(h, "vk_icdGetInstanceProcAddr") : NULL;
+ 		os_log(lg(), "intelxevenc: %{public}s in %{public}s: %{public}s", path, proc(), gipa ? "loaded" : dlerror());
+ 	});
+@@ -636,7 +646,8 @@
+ 	//   reference list modifications and MMCOs); before, 2 flat B frames.
+ 	// One P reference: Intel's P frames use two (NumRefActiveP 2 at TU4), which now encode right (Mesa 0077, codecs-enc2
+ 	// libavcodec) but measured worse on the B580 here (INTELXEVENC_REFS=2 to try).
+-	c->max_b_frames = s->allow_reorder && !s->realtime && gop != 1 ? (s->codec == 'avc1' ? 3 : 7) : 0;
++	/* Xe3 (B370): upstream ANV's gen12 H.264 VDEnc path emits B slices the decoder rejects (-8969): no H.264 B frames */
++	c->max_b_frames = s->allow_reorder && !s->realtime && gop != 1 && s->codec != 'avc1' ? 7 : 0;
+ 	{ const char *be = getenv("INTELXEVENC_BFRAMES"); if (be && *be && c->max_b_frames) c->max_b_frames = atoi(be); }   // tests
+ 	int b_depth = c->max_b_frames >= 7 ? 3 : c->max_b_frames >= 3 ? 2 : 1;
+ 	{ const char *bd = getenv("INTELXEVENC_BDEPTH"); if (bd && *bd) b_depth = atoi(bd); }   // tests
+@@ -659,6 +670,7 @@
+ 		}
+ 	}
+ 	av_opt_set(c->priv_data, "rc_mode", rc, 0);
++	{ const char *ro = getenv("INTELXEVENC_RC"); if (ro && *ro) { rc = ro; av_opt_set(c->priv_data, "rc_mode", rc, 0); } }   // tests
+ 	if (b_depth > 1) av_opt_set_int(c->priv_data, "b_depth", b_depth, 0);
+ 	{ const char *re = getenv("INTELXEVENC_REFS"); if (re && *re) c->refs = atoi(re); }   // tests
+ 	if (!strcmp(rc, "cqp")) {
+@@ -1344,7 +1356,7 @@
+ // NMXAccel, without " Graphics", as the GPU plug-in names its codecs (nvmtl_registry_model, nvmtl_codec_name).
+ // "Intel Arc B580" when the registry has none.
+ static void gpu_name(char *out, size_t n) {
+-	strlcpy(out, "Intel Arc B580", n);
++	strlcpy(out, "Intel Arc B370", n);
+ 	io_service_t sv = IOServiceGetMatchingService(kIOMainPortDefault, IOServiceMatching("NMXAccel"));
+ 	if (!sv) return;
+ 	CFTypeRef m = IORegistryEntrySearchCFProperty(sv, kIOServicePlane, CFSTR("model"), kCFAllocatorDefault,
+@@ -1379,7 +1391,8 @@
+ 	static int count = -1; static dispatch_once_t once;
+ 	dispatch_once(&once, ^{
+ 		count = 0;
+-		const char *e = getenv("INTELXEVENC_CODECS");   // e.g. "hevc,h264"; default: HEVC, H.264 and AV1
++		const char *e = getenv("INTELXEVENC_CODECS");   // e.g. "hevc,h264"; default on Xe3 (X2): HEVC and H.264 (ANV has no Xe3 AV1 encode)
++		if (!e || !*e) e = "hevc,h264";
+ 		struct { FourCharCode t; const char *name, *id, *codec; OSStatus (*fac)(FourCharCode, CFAllocatorRef, VTVideoEncoderRef *); } enc[] = {
+ 			{ 'hvc1', "hevc", "io.github.yusufklncc.intelxe.videoencoder.hevc", "HEVC", IntelXeHEVC_CreateInstance },
+ 			{ 'avc1', "h264", "io.github.yusufklncc.intelxe.videoencoder.h264", "H.264", IntelXeH264_CreateInstance },

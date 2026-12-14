@@ -1,0 +1,27 @@
+From b04806c6283d452f6589a6cdc39f9929df1d9fd9 Mon Sep 17 00:00:00 2001
+From: ericek111 <erik.brocko@letemsvetemapplem.eu>
+Date: Fri, 6 Nov 2026 20:39:21 +0100
+Subject: [PATCH 10/11] anv: Darwin enables video decode and encode by default
+
+Generated-by: LLM
+---
+ src/intel/vulkan/anv_instance.c | 3 +++
+ 1 file changed, 3 insertions(+)
+
+diff --git a/src/intel/vulkan/anv_instance.c b/src/intel/vulkan/anv_instance.c
+index c62327984ea..ca5ba4ecc0a 100644
+--- a/src/intel/vulkan/anv_instance.c
++++ b/src/intel/vulkan/anv_instance.c
+@@ -28,6 +28,9 @@ static void
+ process_anv_debug_variable_once(void)
+ {
+    anv_debug = parse_debug_string(os_get_option("ANV_DEBUG"), debug_control);
++#ifdef __APPLE__
++   anv_debug |= ANV_DEBUG_VIDEO_DECODE | ANV_DEBUG_VIDEO_ENCODE;
++#endif
+ }
+ 
+ VkResult anv_EnumerateInstanceVersion(
+-- 
+2.56.0
+

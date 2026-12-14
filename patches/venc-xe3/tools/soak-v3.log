@@ -1,0 +1,24 @@
+[s3 hevc] scroll   1800/1800   6     1026  -87.2%   105.9        -      -      -      -      -  -      0    0  5a4894fa97928cd3
+[s3 hevc]           stream 70da06ffa0b210c4 | HEVC 1920x1080 upload=import async=2 frames=1800 out=1800 bytes=3846490 errors=0 fps=106.4 upload_ms=0.388 encode_ms=8.902 imported=1800 fallback=0 imports=8 evictions=0 ring_waits=0
+[s3 hevc] noise    1800/1800   6     7749   -3.1%   106.5        -      -      -      -      -  -      0    0  582c34034b7af95f
+[s3 hevc]           stream 9acf2bd64c817c85 | HEVC 1920x1080 upload=import async=2 frames=1800 out=1800 bytes=29057748 errors=0 fps=106.9 upload_ms=0.336 encode_ms=8.886 imported=1800 fallback=0 imports=8 evictions=0 ring_waits=0
+[s3 hevc] all      3600/3600  12     4387  -45.2%   106.2   (not decoded)                                0
+[s3 hevc] RESULT: ok
+[s2 h264] scroll   1800/1800   6     6606  -17.4%   106.4        -      -      -      -      -  -      0    0  5a4894fa97928cd3
+[s2 h264]           stream d4aaf62591593b8f | H.264 1920x1080 upload=import async=2 frames=1800 out=1800 bytes=24770721 errors=0 fps=107.1 upload_ms=0.340 encode_ms=8.933 imported=1800 fallback=0 imports=8 evictions=0 ring_waits=0
+[s2 h264] noise    1800/1800   6     8488   +6.1%   107.1        -      -      -      -      -  -      0    0  582c34034b7af95f
+[s2 h264]           stream 3d40771ac8e08c2f | H.264 1920x1080 upload=import async=2 frames=1800 out=1800 bytes=31829815 errors=0 fps=107.5 upload_ms=0.332 encode_ms=8.891 imported=1800 fallback=0 imports=8 evictions=0 ring_waits=0
+[s2 h264] all      3600/3600  12     7547   -5.7%   106.7   (not decoded)                                0
+[s2 h264] RESULT: ok
+[s1 hevc] scroll   1800/1800   6     1026  -87.2%   105.7        -      -      -      -      -  -      0    0  5a4894fa97928cd3
+[s1 hevc]           stream 70da06ffa0b210c4 | HEVC 1920x1080 upload=import async=2 frames=1800 out=1800 bytes=3846490 errors=0 fps=106.2 upload_ms=0.398 encode_ms=8.917 imported=1800 fallback=0 imports=8 evictions=0 ring_waits=0
+[s1 hevc] noise    1800/1800   6     7749   -3.1%   106.5        -      -      -      -      -  -      0    0  582c34034b7af95f
+[s1 hevc]           stream 9acf2bd64c817c85 | HEVC 1920x1080 upload=import async=2 frames=1800 out=1800 bytes=29057748 errors=0 fps=106.9 upload_ms=0.354 encode_ms=8.880 imported=1800 fallback=0 imports=8 evictions=0 ring_waits=0
+[s1 hevc] all      3600/3600  12     4387  -45.2%   106.1   (not decoded)                                0
+[s1 hevc] RESULT: ok
+concurrent 3x3600 frames done in 35 s
+scroll    900/900    3     1500  -81.3%   179.7*   50.40  52.22  52.23  50.93  48.10  sw     0    0  70333554d1092b65
+          stream 1e2585cbf122dd9a | HEVC 1920x1080 upload=import async=2 frames=900 out=900 bytes=2811564 errors=0 fps=182.6 upload_ms=0.615 encode_ms=0.701 imported=900 fallback=0 imports=2 evictions=0 ring_waits=0
+RESULT: ok
+flips 264 -> 322 refused 0
+DONE

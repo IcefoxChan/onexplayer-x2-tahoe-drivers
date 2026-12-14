@@ -1,0 +1,27 @@
+From 3fa1142857c179c00b8489bc5091b1db35f3335b Mon Sep 17 00:00:00 2001
+From: ericek111 <erik.brocko@letemsvetemapplem.eu>
+Date: Fri, 6 Nov 2026 20:39:21 +0100
+Subject: [PATCH 09/11] anv/video: Enable video encoding on Xe3
+
+Generated-by: LLM
+---
+ src/intel/vulkan/anv_physical_device.c | 3 ++-
+ 1 file changed, 2 insertions(+), 1 deletion(-)
+
+diff --git a/src/intel/vulkan/anv_physical_device.c b/src/intel/vulkan/anv_physical_device.c
+index 01d77a2bf2a..461a07bafe4 100644
+--- a/src/intel/vulkan/anv_physical_device.c
++++ b/src/intel/vulkan/anv_physical_device.c
+@@ -359,7 +359,8 @@ get_device_extensions(const struct anv_physical_device *device,
+                       struct vk_device_extension_table *ext)
+ {
+    const bool rt_enabled = ANV_SUPPORT_RT && device->info.has_ray_tracing;
+-   const bool hw_video_encode_supported = device->info.verx10 <= 125;
++   const bool hw_video_encode_supported = device->info.verx10 <= 125 ||
++                                          device->info.verx10 == 300;
+ 
+    const bool video_encode_enabled = hw_video_encode_supported &&
+                                      ANV_DEBUG(VIDEO_ENCODE);
+-- 
+2.56.0
+

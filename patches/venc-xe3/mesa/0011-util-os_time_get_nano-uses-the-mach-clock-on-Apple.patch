@@ -1,0 +1,31 @@
+From c7ec9ded7ab4d7496693d3e890ca61e9cc81cf56 Mon Sep 17 00:00:00 2001
+From: ericek111 <erik.brocko@letemsvetemapplem.eu>
+Date: Fri, 6 Nov 2026 21:08:01 +0100
+Subject: [PATCH 11/11] util: os_time_get_nano uses the mach clock on Apple
+
+Generated-by: LLM
+---
+ src/util/os_time.c | 4 ++++
+ 1 file changed, 4 insertions(+)
+
+diff --git a/src/util/os_time.c b/src/util/os_time.c
+index 71fc7e3032b..dded8415261 100644
+--- a/src/util/os_time.c
++++ b/src/util/os_time.c
+@@ -56,9 +56,13 @@
+ int64_t
+ os_time_get_nano(void)
+ {
++#if DETECT_OS_APPLE
++   return clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
++#else
+    struct timespec ts;
+    timespec_get(&ts, TIME_MONOTONIC);
+    return ts.tv_nsec + ts.tv_sec*INT64_C(1000000000);
++#endif
+ }
+ 
+ void
+-- 
+2.56.0
+

@@ -1,0 +1,69 @@
+
+// ---------------------------------------------------------------------------------------------------------------------
+// MeowXE3 venc (2026-12-14): Intel Xe3 (B370) hardware video ENCODE for VideoToolbox.
+// libintelxevenc.dylib (yusufklncc intelxevenc.c, MIT, adapted for Xe3: no H.264 B frames, H.264+HEVC only) encodes through
+// libavcodec's h264_vulkan / hevc_vulkan on a SEPARATE encode-only ANV, libvulkan_intel_venc.dylib (same Mesa recipe as
+// the Metal plugin's ANV + ericek111 mesa 0009-0011: VDEnc encode enabled on Xe3), both in <nvmtl>/. The Metal plugin's
+// own ANV (WindowServer, rendering, decode) is not touched. Registration loads nothing: the factories dlopen on first use.
+// Registered in every process that loads the Metal plugin except WindowServer, like the decoders.
+// H.264 and HEVC (Main, Main10) at rating 1000. The encode ANV carries widlarizer's Xe2 VDEnc series (xe2-venc 0002-0008,
+// 0010-0018), which Xe3 needs for HEVC HuC BRC (without it CBR/VBR collapse to the minimum QP).
+// Off: NVMTL_NO_HWENC=1 or a root-owned file <nvmtl>/no-hwenc (everything); NVMTL_NO_HWENC_HEVC=1 / <nvmtl>/no-hwenc-hevc
+// (HEVC stays on Apple's software encoder). WebKit processes only with <nvmtl>/hwenc-webkit.
+static MeowCodecFactory meow_hwenc_load(const char *sym)
+{
+    char lib[1200]; meow_hwdec_companion("libintelxevenc.dylib", lib, sizeof lib);
+    if (!meow_hwdec_root_only(lib)) { nvlog("meow hwenc: %s is absent or not root-owned - %s unavailable", lib, sym); return NULL; }
+    void *h = dlopen(lib, RTLD_NOW | RTLD_LOCAL);
+    if (!h) { nvlog("meow hwenc: dlopen %s FAILED: %s", lib, dlerror()); return NULL; }
+    MeowCodecFactory f = (MeowCodecFactory)dlsym(h, sym);
+    if (!f) nvlog("meow hwenc: %s has no %s", lib, sym);
+    else nvlog("meow hwenc: %s loaded in %s for its first instance", lib, getprogname());
+    return f;
+}
+#define MEOW_HWENC_STUB(name, sym)                                                                   \
+    static OSStatus name(FourCharCode c, CFAllocatorRef a, void *out)                                \
+    {                                                                                                \
+        static MeowCodecFactory f;                                                                   \
+        static dispatch_once_t once;                                                                 \
+        dispatch_once(&once, ^{ f = meow_hwenc_load(sym); });                                        \
+        return f ? f(c, a, out) : -12908 /* kVTCouldNotFindVideoEncoderErr */;                       \
+    }
+MEOW_HWENC_STUB(meow_hwenc_h264_create, "IntelXeH264_CreateInstance")
+MEOW_HWENC_STUB(meow_hwenc_hevc_create, "IntelXeHEVC_CreateInstance")
+
+__attribute__((constructor)) static void meow_hwenc_register_at_load(void)
+{
+    const char *me = getprogname();
+    if (!me || !strcmp(me, "WindowServer")) return;
+    if (meow_hwdec_flag("NVMTL_NO_HWENC", "no-hwenc")) { nvlog("meow hwenc: NVMTL_NO_HWENC / no-hwenc set - not registering in %s", me); return; }
+    uint32_t devid = 0;
+    if (!meow_hwdec_intel_gpu(&devid)) return;
+    char lib[1200], anv[1200];
+    meow_hwdec_companion("libintelxevenc.dylib", lib, sizeof lib);
+    meow_hwdec_companion("libvulkan_intel_venc.dylib", anv, sizeof anv);
+    if (!meow_hwdec_root_only(lib) || !meow_hwdec_root_only(anv)) { nvlog("meow hwenc: %s / %s absent or not root-owned - not registering in %s", lib, anv, me); return; }
+    CFBundleRef mb = CFBundleGetMainBundle();
+    CFStringRef bid = mb ? CFBundleGetIdentifier(mb) : NULL;
+    if (bid && CFStringHasPrefix(bid, CFSTR("com.apple.WebKit")) && !meow_hwdec_flag("NVMTL_HWENC_WEBKIT", "hwenc-webkit")) {
+        nvlog("meow hwenc: %s is a WebKit process - not registering (no hwenc-webkit opt-in)", me); return; }
+    if (!dlsym(RTLD_DEFAULT, "VTRegisterVideoEncoderWithInfo") &&
+        !dlopen("/System/Library/Frameworks/VideoToolbox.framework/VideoToolbox", RTLD_NOW | RTLD_GLOBAL)) {
+        nvlog("meow hwenc: VideoToolbox did not load in %s: %s", me, dlerror()); return; }
+    typedef int32_t (*RegFn)(uint32_t, CFDictionaryRef, void *);
+    RegFn reg = (RegFn)dlsym(RTLD_DEFAULT, "VTRegisterVideoEncoderWithInfo");
+    if (!reg) return;
+    @autoreleasepool {
+        NSDictionary *h264 = @{ @"CMClassImplementationID": @"com.meowxe3.videoencoder.h264", @"CMClassImplementationName": @"Intel Arc B370 H.264",
+                                @"VTRating": @1000, @"VTIsHardwareAccelerated": @YES };
+        int32_t s_avc = reg('avc1', (__bridge CFDictionaryRef)h264, (void *)meow_hwenc_h264_create);
+        int32_t s_hvc = -1;
+        if (!meow_hwdec_flag("NVMTL_NO_HWENC_HEVC", "no-hwenc-hevc")) {
+            NSDictionary *hevc = @{ @"CMClassImplementationID": @"com.meowxe3.videoencoder.hevc", @"CMClassImplementationName": @"Intel Arc B370 HEVC",
+                                    @"VTRating": @1000, @"VTIsHardwareAccelerated": @YES };
+            s_hvc = reg('hvc1', (__bridge CFDictionaryRef)hevc, (void *)meow_hwenc_hevc_create);
+        }
+        nvlog("meow hwenc: Intel %04x encoders in %s: H.264 %d HEVC %d (0 = registered, loads on first use; -1 = off)",
+              devid, me, (int)s_avc, (int)s_hvc);
+    }
+}
