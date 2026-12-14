@@ -106,3 +106,18 @@ Each pane visit starts a new extension process (4 Sound.appex instances were see
 - Re-measured after the reboot (ds, 2 rounds): Finder fullscreen 44/31 and 33/30 fps (before 48/41); genie 20-21 / 26-34 (before 25/41);
   Mission Control 16-22 / 18 (before 29/22). No improvement. Steady-state frame rate is not limited by shader compiles; the persistent cache only removes first-use stalls.
 
+
+## Cursor trails: cause + NVMTL gfx-opt 0009 (2026-12-14 ~02:10 ET)
+- The panel has no hardware cursor (IOFBCursorInfo = ()), so WindowServer composites the cursor into its frame. Its framebuffers
+  are NVMTL host surfaces (images over the IOSurface pages; the CPU/GPU coherency test coh/coh2 found 0 stale pixels).
+  NMXAccel copies each presented frame whole (rotated 270, ~4.1 ms CPU) into one of NMXGPU's 3 scan-out buffers, then flips.
+- With ordered flips (debug.nmxfb_blob_ordered=1, the default), WindowServer does not wait for the GPU. NMXAccel copies once the surface's
+  NMXPublished >= NMXPending. NVMTL set NMXPublished after the FIRST submission part that wrote the surface finished, not after the whole
+  command buffer. So the copy could catch a frame whose later parts (the cursor / AccessComplete passes) were still drawing.
+  That leaves old cursor arrows not yet erased, or half-drawn cursor fragments, on the panel until the next present. A full
+  recomposite (dragging a window over the area) repairs it. This matches the user's report.
+- 0009: publish only when every part of the command buffer is done, for all of _surfAll (NVMTL_PUBLISH_PER_PART=1 = old behaviour).
+  Deployed; WindowServer loads it on its next start (logout/reboot). Rollback: ~/meowxe3-backups/nvmtl-pre-20261213-230933 (= 0008).
+- Live diagnostic until then: sudo sysctl debug.nmxfb_blob_ordered=0 (WindowServer waits for the whole command buffer before presenting,
+  so no early copies; costs some fps). Set at ~02:09 ET. Revert with =1 after 0009 is live.
+

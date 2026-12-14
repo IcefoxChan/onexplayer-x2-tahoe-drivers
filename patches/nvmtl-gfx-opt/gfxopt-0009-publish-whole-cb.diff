@@ -1,0 +1,36 @@
+--- /tmp/NVMTLEventSync.m.0008	2026-12-13 23:08:57
++++ plugin/NVMTLEventSync.m	2026-12-13 23:08:57
+@@ -132,6 +132,8 @@
+     return on;
+ }
+ 
++int nvmtl_publish_per_part(void) { static int v = -1; if (v < 0) { const char *e = getenv("NVMTL_PUBLISH_PER_PART"); v = e && e[0] == '1';
++    nvlog("gfx-opt 0009: panel frames published %s (NVMTL_PUBLISH_PER_PART=%s)", v ? "after each part (old)" : "when the whole command buffer is done", e ? e : "unset"); } return v; }
+ @implementation NVMTLCommandBuffer (EventSubmission)
+ - (void)nvmtlReserveQueue {
+     if (_reservation) return;
+@@ -547,7 +549,14 @@
+ - (BOOL)nvmtlAdvancePart {
+     if (_executionDone) return NO;
+     if (_cbError) { [self nvmtlFinishExecution:_cbError]; return YES; }
+-    if (_nextPart >= _parts.count) { [self nvmtlFinishExecution:nil]; return YES; }
++    if (_nextPart >= _parts.count) {
++        /* gfx-opt 0009: publish the frame only once EVERY part of the command buffer is done. NMXPending was set for all
++         * of _surfAll at commit; publishing after the first part that wrote a surface let NMXAccel copy the frame while
++         * later parts (cursor / AccessComplete passes) were still drawing into it: stale or half-erased cursor pixels
++         * stayed on the panel until the next present (cursor trails). NVMTL_PUBLISH_PER_PART=1 restores the old way. */
++        if (_pubN && !nvmtl_publish_per_part())
++            for (NVMTLTexture *t in _surfAll) nvmtl_mark_published(self, t->_parent ? t->_parent : t);
++        [self nvmtlFinishExecution:nil]; return YES; }
+     NVMTLSubmissionPart *part = _parts[_nextPart];
+     const BOOL ahead = part->inflight || part->aheadFailed;
+     if (part->waitEvent && !ahead && !part->waitFolded) {
+@@ -610,7 +619,7 @@
+         if (published) {
+             for (NVMTLTexture *texture in part->surfaces) {
+                 if (![texture nvmtlSurfaceOut]) published = NO;
+-                else nvmtl_mark_published(self, texture->_parent ? texture->_parent : texture);
++                else if (nvmtl_publish_per_part()) nvmtl_mark_published(self, texture->_parent ? texture->_parent : texture);
+             }
+             for (NVMTLBuffer *buffer in nvmtl_submission_copies(part->resources, YES)) nvmtl_buffer_sync_out(buffer);
+         }
