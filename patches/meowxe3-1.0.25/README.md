@@ -18,4 +18,4 @@ Freeze on 2026-12-14 at 02:58 PST: `direct scan-out on head 0 failed (16, 0 ms; 
 - 1920x1200 -> 1440x900 -> 1920x1200 switches: flips 1257->1324, refused 0.
 - The same switches while a root process holds card0 (it is DRM master): flips 1325->1390, refused 0, and the log reads "a userland DRM master holds the device".
 
-Package: MeowXE3-1.0.25-kexts.tgz, sha256 be0836b2...9940 (MeowXE3 UUID ACB64863). Installed with ../gpurot-deepfix1/install.sh. Backup: ~/meowxe3-backups/pre-gpurot-20261214-031846.
+Package: MeowXE3-1.0.25-kexts.tgz, sha256 be0836b2… (MeowXE3 UUID ACB64863). Installed with ../gpurot-deepfix1/install.sh. Backup: ~/meowxe3-backups/pre-gpurot-20261214-031846.
