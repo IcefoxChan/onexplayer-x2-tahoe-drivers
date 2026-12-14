@@ -1,0 +1,92 @@
+--- /tmp/nvmtl_vk.c.0006	2026-12-13 22:32:20
++++ plugin/nvmtl_vk.c	2026-12-13 22:32:55
+@@ -456,6 +456,59 @@
+     VkResult result = pvkCreateCommandPool(dev, info, allocator, &handle);
+     if (result == VK_SUCCESS) *out = handle;
+     return result;
++}
++/* gfx-opt 0007: persistent VkPipelineCache for processes whose real and effective uid differ. WindowServer runs with
++ * ruid root / euid _windowserver, and Mesa's disk cache refuses such processes (it checks geteuid() == getuid()), so its
++ * cache dir stayed empty and every CoreAnimation pipeline was recompiled (NIR -> ISA, tens of ms each) on every boot,
++ * in the middle of the first transitions. The pipeline cache data is saved by us instead: loaded at device creation,
++ * written back (tmp + rename) 3 s after new pipelines were created. NVMTL_PCACHE=0 turns it off, =1 forces it on. */
++#include <dispatch/dispatch.h>
++static VkPipelineCache g_pcache; static char g_pcache_path[PATH_MAX]; static _Atomic int g_pcache_dirty, g_pcache_armed;
++static PFN_vkGetPipelineCacheData p_pcache_get;
++static void nvmtl_pcache_save(void *ctx)
++{
++    (void)ctx; g_pcache_armed = 0;
++    if (!g_pcache || !p_pcache_get || !atomic_exchange(&g_pcache_dirty, 0)) return;
++    size_t n = 0; if (p_pcache_get(g_dev, g_pcache, &n, NULL) != VK_SUCCESS || !n || n > (96u << 20)) return;
++    void *buf = malloc(n); if (!buf) return;
++    if (p_pcache_get(g_dev, g_pcache, &n, buf) == VK_SUCCESS) {
++        char tmp[PATH_MAX + 16]; snprintf(tmp, sizeof tmp, "%s.%d.tmp", g_pcache_path, (int)getpid());
++        int fd = open(tmp, O_WRONLY | O_CREAT | O_TRUNC, 0600);
++        if (fd >= 0) { ssize_t w = write(fd, buf, n); close(fd);
++            if (w == (ssize_t)n && rename(tmp, g_pcache_path) == 0) nvlog("gfx-opt: pipeline cache saved %zu KB -> %s", n >> 10, g_pcache_path);
++            else unlink(tmp); }
++    }
++    free(buf);
++}
++static void nvmtl_pcache_note_new(void)
++{
++    if (!g_pcache) return;
++    g_pcache_dirty = 1;
++    if (!atomic_exchange(&g_pcache_armed, 1))
++        dispatch_after_f(dispatch_time(DISPATCH_TIME_NOW, 3 * NSEC_PER_SEC), dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), NULL, nvmtl_pcache_save);
++}
++static void nvmtl_pcache_init(void)
++{
++    const char *e = getenv("NVMTL_PCACHE");
++    if (e && e[0] == '0') return;
++    if (!(e && e[0] == '1') && getuid() == geteuid()) return;   /* Mesa's own disk cache covers normal processes */
++    PFN_vkCreatePipelineCache p_create = (PFN_vkCreatePipelineCache)pvkGetDeviceProcAddr(g_dev, "vkCreatePipelineCache");
++    p_pcache_get = (PFN_vkGetPipelineCacheData)pvkGetDeviceProcAddr(g_dev, "vkGetPipelineCacheData");
++    if (!p_create || !p_pcache_get) return;
++    const char *d = getenv("MESA_SHADER_CACHE_DIR"); char ucd[PATH_MAX] = "";
++    if (!d || access(d, W_OK) != 0) { size_t n = confstr(_CS_DARWIN_USER_CACHE_DIR, ucd, sizeof ucd); if (!n || n > sizeof ucd) return; d = ucd; }
++    snprintf(g_pcache_path, sizeof g_pcache_path, "%s%snvmtl-pcache-%s.bin", d, d[strlen(d) - 1] == '/' ? "" : "/", getprogname());
++    void *data = NULL; size_t len = 0; struct stat st;
++    int fd = open(g_pcache_path, O_RDONLY);
++    if (fd >= 0) { if (fstat(fd, &st) == 0 && st.st_size > 32 && st.st_size < (96 << 20) && (data = malloc((size_t)st.st_size))) {
++                       if (read(fd, data, (size_t)st.st_size) == st.st_size) len = (size_t)st.st_size; else { free(data); data = NULL; } }
++                   close(fd); }
++    VkPipelineCacheCreateInfo ci = { VK_STRUCTURE_TYPE_PIPELINE_CACHE_CREATE_INFO, NULL, 0, len, data };
++    VkResult r = p_create(g_dev, &ci, NULL, &g_pcache);
++    if (r != VK_SUCCESS && len) { ci.initialDataSize = 0; ci.pInitialData = NULL; r = p_create(g_dev, &ci, NULL, &g_pcache); }
++    free(data);
++    if (r != VK_SUCCESS) { g_pcache = VK_NULL_HANDLE; return; }
++    nvlog("gfx-opt: persistent pipeline cache for %s (ruid %d euid %d): loaded %zu KB from %s", getprogname(), (int)getuid(), (int)geteuid(), len >> 10, g_pcache_path);
+ }
+ static VkResult nvmtl_opaque_CreateGraphicsPipelines(VkDevice dev, VkPipelineCache cache, uint32_t count, const VkGraphicsPipelineCreateInfo *info, const VkAllocationCallbacks *allocator, void **out)
+ {
+@@ -463,8 +516,9 @@
+     VkPipeline handle = VK_NULL_HANDLE;
+     VkGraphicsPipelineCreateInfo pinfo;
+     if (g_pstat) { pinfo = *info; pinfo.flags |= VK_PIPELINE_CREATE_CAPTURE_STATISTICS_BIT_KHR; info = &pinfo; }
++    if (!cache && g_pcache) cache = g_pcache;
+     VkResult result = pvkCreateGraphicsPipelines(dev, cache, count, info, allocator, &handle);
+-    if (result == VK_SUCCESS) *out = handle;
++    if (result == VK_SUCCESS) { *out = handle; if (cache == g_pcache) nvmtl_pcache_note_new(); }
+     else if (handle) pvkDestroyPipeline(dev, handle, allocator);
+     return result;
+ }
+@@ -501,8 +555,9 @@
+ {
+     if (count != 1) return VK_ERROR_INITIALIZATION_FAILED;
+     VkPipeline handle = VK_NULL_HANDLE;
++    if (!cache && g_pcache) cache = g_pcache;
+     VkResult result = pvkCreateComputePipelines(dev, cache, count, info, allocator, &handle);
+-    if (result == VK_SUCCESS) *out = handle;
++    if (result == VK_SUCCESS) { *out = handle; if (cache == g_pcache) nvmtl_pcache_note_new(); }
+     else if (handle) pvkDestroyPipeline(dev, handle, allocator);
+     return result;
+ }
+@@ -1026,6 +1081,7 @@
+                                1, &qci, 0, NULL, next, next ? exts : NULL, &enabled };
+     VKCK(pvkCreateDevice(g_pdev, &dci, NULL, &g_dev), "vkCreateDevice");
+     DEVICE_FNS(LOAD_D)
++    nvmtl_pcache_init();   /* gfx-opt 0007 */
+     if (g_pstat) { p_pstat_props = (PFN_vkGetPipelineExecutablePropertiesKHR)pvkGetDeviceProcAddr(g_dev, "vkGetPipelineExecutablePropertiesKHR");
+                    p_pstat_stats = (PFN_vkGetPipelineExecutableStatisticsKHR)pvkGetDeviceProcAddr(g_dev, "vkGetPipelineExecutableStatisticsKHR");
+                    if (!p_pstat_props || !p_pstat_stats) g_pstat = 0;

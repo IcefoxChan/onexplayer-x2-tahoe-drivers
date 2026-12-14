@@ -56,3 +56,38 @@ Tool: ~/sbtest/gui/ds (display stream logger, every WindowServer composite with 
   confstr(_CS_DARWIN_USER_CACHE_DIR).
 - X2 dropped right after a spindump of WindowServer (00:50 ET); it also dropped 13:46 ET on 12-13 about a minute after a spindump on
   1.0.22. Stackshot under MeowXE3 is now a suspect; avoid spindump until checked.
+
+## NVMTL gfx-opt 0006 / 0007 (2026-12-14, ET)
+
+### 0006 - inherited unwritable Mesa shader-cache dir (deployed, verified)
+loginwindow runs as root with no HOME, so NVMTL set MESA_SHADER_CACHE_DIR to root's /var/folders/zz/.../C/nvmtl-mesa.
+loginwindow's setupEnvironment then copied that variable into the user's gui/501 launchd domain, so apps launched by
+loginwindow at login (Safari, Chrome, Terminal, and any shell started from Terminal) got a cache dir they cannot write.
+Mesa printed "Permission denied ... disabling" and recompiled every shader on every launch.
+Fix: an inherited MESA_SHADER_CACHE_DIR this process cannot write is dropped, so the normal per-user path applies.
+Check: Metal compile test in Terminal: 1051 ms on the first run, 468 ms on the second (cache hit), ~/.cache/mesa_shader_cache = 9.5 MB.
+Settings, its extensions, iconservicesagent and Dock/Finder (after relaunch) never carried the bad variable.
+
+### 0007 - persistent VkPipelineCache for WindowServer (deployed; takes effect when WindowServer restarts)
+WindowServer runs with real uid root and effective uid _windowserver. Mesa's disk cache turns itself off when geteuid() != getuid().
+Reproduced: a ruid 0 / euid 88 test wrote 0 cache files, and a uid 88 test wrote 6. WindowServer's nvmtl-mesa dir was empty (0 files).
+So every CoreAnimation pipeline gets recompiled on every boot. A light WindowServer sample (2 s, 5 ms) taken during a Finder
+fullscreen transition showed ~56 samples (~0.3 s) of CA::OGL::MetalContext::create_pipeline_state -> anv brw_preprocess_nir.
+Fix: when ruid != euid (or NVMTL_PCACHE=1), NVMTL creates a VkPipelineCache at device creation, loads
+<cache dir>/nvmtl-pcache-<prog>.bin, uses it whenever the caller passes no cache, and saves it (tmp + rename) 3 s after new pipelines are created.
+Turn it off with NVMTL_PCACHE=0. Verified under ruid 0 / euid 88: the cache saves, then reloads in the next process.
+Rollback: deploy42.sh ~/meowxe3-backups/nvmtl-pre-20261213-223321/NVMTLDriver (= 0006).
+
+### UI animation frame counts (ds tool, 120 Hz panel, 3840x2400)
+Finder fullscreen enter 48 fps / exit 41; Safari fullscreen enter 52 / exit 46; minimize (genie) 25; un-minimize 41;
+Mission Control open 29 / close 22; app open zoom (Calculator) 49 / quit 66; Apps (Launchpad) open 56 / close 58;
+Space switch 57-80; Dock magnification 67. All of them play, and none is skipped.
+Safari scroll 71-72 fps (p99 28-31 ms, one 164 ms hitch); cursor movement 101 fps, max gap 24 ms.
+
+### System Settings (after 0006)
+The window appears 1.5-1.9 s after open (2.6 s on the first launch after boot). Sidebar icons are already present in the first window frame.
+A warm pane switch (Sound) shows full content within ~0.3-0.4 s. The Settings main thread shows 0 Metal/NVMTL samples and is
+mostly blocked in mach_msg (IPC). iconservicesagent did the GPU icon rendering (CoreImage kernel compiles, NVMTL pipeline/library creation, RenderBox)
+only on the first launch after boot. Later launches had 0 such samples (icons cached).
+Each pane visit starts a new extension process (4 Sound.appex instances were seen).
+

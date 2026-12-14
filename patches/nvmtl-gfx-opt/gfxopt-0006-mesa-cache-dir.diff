@@ -1,0 +1,17 @@
+--- /tmp/nvmtl_vk.c.0005	2026-12-13 22:13:49
++++ plugin/nvmtl_vk.c	2026-12-13 22:13:49
+@@ -741,6 +741,14 @@
+         setenv("NVRM_FLUSH_TIMEOUT_MS", budget, 1);
+         nvlog("vk: GPU wait budget %s ms for %s (WindowServer keeps 5000 - a frozen desktop is worse than a dropped frame)", budget, getprogname());
+     }
++    /* gfx-opt 0006: loginwindow (root, no HOME) sets MESA_SHADER_CACHE_DIR to root's /var/folders/zz/.../nvmtl-mesa, and that
++     * value leaks into the user's gui launchd domain at login, so every app inherited a cache dir it cannot write: Mesa printed
++     * "Permission denied ... disabling" and recompiled every shader on each launch (first-run hitch in every animation).
++     * An inherited dir this process cannot write is dropped here, so the per-user choice below applies. */
++    { const char *mc = getenv("MESA_SHADER_CACHE_DIR");
++      if (mc && *mc && access(mc, W_OK) != 0 && mkdir(mc, 0700) != 0) {
++          nvlog("vk: %s inherited an unwritable MESA_SHADER_CACHE_DIR (%s) - replaced with this user's own", getprogname(), mc);
++          unsetenv("MESA_SHADER_CACHE_DIR"); } }
+     if (!getenv("MESA_SHADER_CACHE_DIR") && !getenv("XDG_CACHE_HOME") && !getenv("NVMTL_NO_MESA_CACHE_DIR")) {
+         const char *home = getenv("HOME");
+         if (!home || access(home, W_OK) != 0) {
