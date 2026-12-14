@@ -59,3 +59,27 @@ Unchanged from v2: daemon signed ad-hoc with identifier x2-mic-denoise-555549449
 ## Rollback
 ~/meowxe3-backups/unified-audio-v3-20261213/ holds the v2 X2CleanMic.driver, X2HarmanSpeaker.driver, x2-mic-denoise 2.0, x2-audio-tool and plist. Copy the drivers back, killall coreaudiod, copy the binary back, re-bootstrap the agent.
 
+
+
+---
+
+## v3.1 on-demand gating (2026-12-14, x2-mic-denoise 3.1, live on X2)
+- The daemon listens to kAudioDevicePropertyDeviceIsRunningSomewhere on the public **X2 Clean Mic** and **X2 Harman Speaker** devices
+  (the daemon's own IO on the hidden twins does not count, verified). Capture path (Built-in Input + feed) starts the moment an app opens
+  X2 Clean Mic; playback path (tap + Built-in Output) starts when an app plays to X2 Harman Speaker. Each stops after 2 s idle.
+  Starts are immediate (property listener on a serial queue), stops are evaluated by the 250 ms main-loop tick.
+- `--always-on` restores 3.0 behaviour. `--npu-wake` (off by default) runs `sudo -n meownpu-ctl boot` / `sleep` on capture start/stop;
+  it is plumbing only, because nothing runs on the NPU yet (see NPU notes in patches/meow-npu-proto).
+- Stats line gains `gate: mode cap play cap_wakes play_wakes last_wake: device_start first_mic first_clean`.
+
+| Measured on X2 (no app using audio, nobody logged in) | 3.0 | 3.1 |
+|---|---|---|
+| daemon CPU, idle (ps cputime over 60 s) | 5.8 s = **9.7 % of a core** (own stats 13-15 %) | 0.07 s = **0.12 %** |
+| Built-in Input / Output running while idle | yes / yes | no / no |
+| mic open -> capture device started | always on | 11-27 ms |
+| mic open -> first processed (AEC3/DTLN/RNNoise) frame in X2 Clean Mic | always on | 21-38 ms (3 trials) |
+| capture active CPU (AEC3+RNNoise, DTLN idle) | ~9 % | ~9 % (unchanged) |
+- Test client: `x2-audio-probe rec "X2 Clean Mic" 3` / `silence "X2 Harman Speaker" 3` over ssh. The ssh client itself receives zeros (no TCC mic grant
+  for ssh), but the daemon's capture path ran with real mic levels (-32..-43 dBFS) and clean output, so the gate works; real-app audio needs a GUI check.
+- Rollback: `cp ~/meowxe3-backups/micdenoise-3.0-pre31/x2-mic-denoise /usr/local/bin/ && launchctl kickstart -k gui/501/local.x2.micdenoise`.
+

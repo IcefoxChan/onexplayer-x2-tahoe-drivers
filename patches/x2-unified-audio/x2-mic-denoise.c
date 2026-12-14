@@ -1,4 +1,4 @@
-// x2-mic-denoise 3.0 -- full-duplex X2 audio daemon.
+// x2-mic-denoise 3.1 -- full-duplex X2 audio daemon, on-demand (capture/playback paths start only while an app uses X2 Clean Mic / X2 Harman Speaker).
 // Playback: "X2 Harman Speaker" (output-only device; its hidden tap X2HarmanSpeaker_2_UID shares the driver's in-process ring,
 //           volume/mute applied by the driver) -> HPF/PEQ/DRC/limiter -> adaptive (PI drift-locked) resampler -> Built-in Output.
 // Capture:  Built-in Input -> WebRTC AEC3 (ref = post-DSP playback actually sent to the speaker, host-time aligned)
@@ -138,6 +138,11 @@ static inline uint64_t anchor(Anchor*a,uint64_t hostf,unsigned n){ double d=(dou
 static volatile int stats_now=0; static void onusr2(int s){ stats_now=1; }
 static double st_mic=0, st_clean=0, st_aec=0, st_dtln=0; static int dtln_hold=0; static unsigned long dtln_frames=0; static unsigned long st_n=0; static double proc_us_sum=0, proc_us_max=0; static unsigned long proc_n=0;
 
+// 3.1 gating state
+static AudioObjectID g_di,g_dout,g_dspk,g_dhw,g_cm,g_hs; static AudioDeviceIOProcID g_pi,g_po,g_ps,g_ph;
+static int gate_on=1, cap_on=0, play_on=0, cap_idle=0, play_idle=0, npu_wake=0; static dispatch_queue_t gq;
+static unsigned long cap_wakes=0, play_wakes=0; static double ticks_ms=0, last_start_ms=-1, last_first_mic_ms=-1, last_first_clean_ms=-1;
+static uint64_t cap_req_t=0; static volatile int await_mic=0, await_clean=0;
 // mic frame queue (IO thread -> worker)
 typedef struct { float s[FS]; uint64_t base; int valid; } MF;
 #define MQ 64
@@ -204,6 +209,7 @@ static void process_frame(MF*f){
   for(int i=0;i<FS;i++){ float v=o[i]; if(v>1)v=1; if(v<-1)v=-1; o[i]=v; st_clean+=(double)v*v; }
   st_n+=FS;
   if(!rpush(&cleanRing,o,FS)) clean_overruns++;
+  if(await_clean){ await_clean=0; last_first_clean_ms=(mach_absolute_time()-cap_req_t)*ticks_ms; }
   double us=(mach_absolute_time()-t0)*tick2frame/48000.0*1e6; proc_us_sum+=us; if(us>proc_us_max) proc_us_max=us; proc_n++; }
 static void* worker(void*x){ while(running){ dispatch_semaphore_wait(mq_sem,dispatch_time(DISPATCH_TIME_NOW,100*NSEC_PER_MSEC));
     while(__atomic_load_n(&mq_w,__ATOMIC_ACQUIRE)!=mq_r){ process_frame(&mq[mq_r%MQ]); __atomic_store_n(&mq_r,mq_r+1,__ATOMIC_RELEASE); } } return 0; }
@@ -217,7 +223,7 @@ static OSStatus micProc(AudioObjectID d,const AudioTimeStamp*a,const AudioBuffer
       unsigned w=mq_w; MF*f=&mq[w%MQ];
       if(maccn==0){ mbase = hv ? cb0+i : mbase+FS; mvalid=hv; }
       float s; if(chmode==1||ch==1) s=p[i*ch]; else if(chmode==2) s=p[i*ch+1]; else {s=0;for(UInt32 j=0;j<ch;j++)s+=p[i*ch+j]; s/=ch;}
-      f->s[maccn++]=s; frames_in++;
+      f->s[maccn++]=s; frames_in++; if(await_mic){ await_mic=0; last_first_mic_ms=(mach_absolute_time()-cap_req_t)*ticks_ms; }
       if(maccn==FS){ maccn=0; if(w-__atomic_load_n(&mq_r,__ATOMIC_ACQUIRE)>=MQ-1){ q_overruns++; continue; }
         f->base=mbase; f->valid=mvalid; __atomic_store_n(&mq_w,w+1,__ATOMIC_RELEASE); dispatch_semaphore_signal(mq_sem); } }
     break; }
@@ -248,6 +254,23 @@ static void setRate(AudioObjectID d,Float64 r){ AudioObjectPropertyAddress p={kA
   Float64 cur=0; UInt32 s=sizeof cur; AudioObjectGetPropertyData(d,&p,0,0,&s,&cur); if(cur==r) return;
   OSStatus e=AudioObjectSetPropertyData(d,&p,0,0,sizeof r,&r); if(e) fprintf(stderr,"warn: set 48k on dev %u failed %d\n",(unsigned)d,(int)e); }
 
+
+// ---------- 3.1 on-demand gating ----------
+static UInt32 runSomewhere(AudioObjectID d){ UInt32 v=0,z=sizeof v; AudioObjectPropertyAddress p={kAudioDevicePropertyDeviceIsRunningSomewhere,kAudioObjectPropertyScopeGlobal,kAudioObjectPropertyElementMain};
+  if(!d) return 1; AudioObjectGetPropertyData(d,&p,0,0,&z,&v); return v; }
+static void npu_cmd(const char*c){ if(!npu_wake) return; char b[200]; snprintf(b,sizeof b,"/usr/bin/sudo -n /usr/local/bin/meownpu-ctl %s >>/tmp/x2-mic-denoise-npu.log 2>&1 &",c); system(b); }
+static void cap_start(void){ if(cap_on) return; cap_req_t=mach_absolute_time(); await_mic=1; await_clean=1;
+  __atomic_store_n(&cleanRing.r,__atomic_load_n(&cleanRing.w,__ATOMIC_ACQUIRE),__ATOMIC_RELEASE); cleanRS.primed=0;
+  OSStatus e1=AudioDeviceStart(g_dout,g_po), e2=AudioDeviceStart(g_di,g_pi); cap_on=1; cap_idle=0; cap_wakes++;
+  last_start_ms=(mach_absolute_time()-cap_req_t)*ticks_ms; fprintf(stderr,"gate: capture ON (device start %.1f ms, rc %d/%d)\n",last_start_ms,(int)e1,(int)e2); npu_cmd("boot"); }
+static void cap_stop(void){ if(!cap_on) return; AudioDeviceStop(g_di,g_pi); AudioDeviceStop(g_dout,g_po); cap_on=0; fprintf(stderr,"gate: capture OFF\n"); npu_cmd("sleep"); }
+static void play_start(void){ if(play_on||!g_dspk) return; __atomic_store_n(&playRing.r,__atomic_load_n(&playRing.w,__ATOMIC_ACQUIRE),__ATOMIC_RELEASE); playRS.primed=0;
+  AudioDeviceStart(g_dhw,g_ph); AudioDeviceStart(g_dspk,g_ps); play_on=1; play_idle=0; play_wakes++; fprintf(stderr,"gate: playback ON\n"); }
+static void play_stop(void){ if(!play_on) return; AudioDeviceStop(g_dspk,g_ps); AudioDeviceStop(g_dhw,g_ph); play_on=0; fprintf(stderr,"gate: playback OFF\n"); }
+static void gate_eval(int timer){ // runs on gq only; start at once, stop after 2 s idle (timer ticks every 250 ms)
+  if(!gate_on){ play_start(); cap_start(); return; }
+  if(runSomewhere(g_hs)){ play_idle=0; play_start(); } else if(play_on && timer && ++play_idle>=8) play_stop();
+  if(runSomewhere(g_cm)){ cap_idle=0; cap_start(); } else if(cap_on && timer && ++cap_idle>=8) cap_stop(); }
 static void onsig(int s){running=0;}
 static double cpu_s(void){ struct rusage u; getrusage(RUSAGE_SELF,&u); return u.ru_utime.tv_sec+u.ru_stime.tv_sec+(u.ru_utime.tv_usec+u.ru_stime.tv_usec)/1e6; }
 int main(int argc,char**argv){
@@ -267,12 +290,12 @@ int main(int argc,char**argv){
     else if(!strcmp(argv[i],"--m1")&&i+1<argc)m1=argv[++i]; else if(!strcmp(argv[i],"--m2")&&i+1<argc)m2=argv[++i];
     else if(!strcmp(argv[i],"--clean-target")&&i+1<argc)clean_target=atof(argv[++i]); else if(!strcmp(argv[i],"--play-target")&&i+1<argc)play_target=atof(argv[++i]);
     else if(!strcmp(argv[i],"--bypass-dsp"))dsp_bypass=1; else if(!strcmp(argv[i],"--stats")&&i+1<argc)stat_s=atoi(argv[++i]);
-    else if(!strcmp(argv[i],"-v")) verbose=1;
+    else if(!strcmp(argv[i],"-v")) verbose=1; else if(!strcmp(argv[i],"--always-on")) gate_on=0; else if(!strcmp(argv[i],"--npu-wake")) npu_wake=1;
     else {fprintf(stderr,"usage: %s [--in N] [--hw N] [--tap-uid U] [--feed-uid U] [--gain dB] [--wet 0..1] [--ch avg|left|right]\n"
       "  [--peq type:f:gain:q]... [--thr dB] [--ratio r] [--makeup dB] [--ceil dBFS] [--bypass-dsp]\n"
       "  [--no-aec3] [--aec3-ns -1..3] [--lead frames] [--delay-hint ms] [--no-dtln] [--dtln-lead frames] [--m1 f --m2 f] [--no-rnnoise]\n"
       "  [--play-target frames] [--clean-target frames] [--stats s] [-v]\n",argv[0]);return 1;} }
-  { mach_timebase_info_data_t tb; mach_timebase_info(&tb); tick2frame = (double)tb.numer/tb.denom*48000.0/1e9; }
+  { mach_timebase_info_data_t tb; mach_timebase_info(&tb); tick2frame = (double)tb.numer/tb.denom*48000.0/1e9; ticks_ms=(double)tb.numer/tb.denom/1e6; }
   fir_design(); rn=rnnoise_create(NULL);
   if(!custom_peq){ add_bq(BQ_HPF,95,0,0.7071); add_bq(BQ_PEAK,160,2.5,0.9); add_bq(BQ_PEAK,3200,2.0,1.2); add_bq(BQ_HSHELF,10000,3.0,0.7071); }
   drc_att=1-expf(-1.f/(0.005f*SR)); drc_rel=1-expf(-1.f/(0.150f*SR)); lim_rel=1-expf(-1.f/(0.060f*SR)); ceil_lin=powf(10,ceil_db/20);
@@ -289,14 +312,19 @@ int main(int argc,char**argv){
   AudioDeviceIOProcID pi,po,ps=0,ph=0;
   if(AudioDeviceCreateIOProcID(di,micProc,0,&pi)||AudioDeviceCreateIOProcID(dout,cleanProc,0,&po)){fprintf(stderr,"IOProc create failed\n");return 4;}
   if(dspk && (AudioDeviceCreateIOProcID(dspk,spkProc,0,&ps)||AudioDeviceCreateIOProcID(dhw,outProc,0,&ph))){fprintf(stderr,"playback IOProc create failed\n");return 4;}
-  if(dspk){ if(AudioDeviceStart(dhw,ph)) fprintf(stderr,"start %s failed\n",hw); if(AudioDeviceStart(dspk,ps)) fprintf(stderr,"start tap failed\n"); }
-  if(AudioDeviceStart(dout,po)){fprintf(stderr,"start feed failed\n");return 5;}
-  if(AudioDeviceStart(di,pi)){fprintf(stderr,"start in failed (mic permission?)\n");return 6;}
-  fprintf(stderr,"x2-mic-denoise 3.0 running: playback tap -> DSP(%s, %d biquads, thr %.1f ratio %.1f makeup %.1f ceil %.1f) -> drift-locked -> %s | capture %s -> %s -> %s -> %s -> X2 Clean Mic\n",
+  g_di=di; g_dout=dout; g_dspk=dspk; g_dhw=dhw; g_pi=pi; g_po=po; g_ps=ps; g_ph=ph;
+  g_cm=findDev("X2 Clean Mic",1,0); g_hs=findDev("X2 Harman Speaker",0,1); // public devices: IsRunningSomewhere = some app uses them (our twins don't count)
+  if(!g_cm){ fprintf(stderr,"X2 Clean Mic not found: gating off\n"); gate_on=0; }
+  gq=dispatch_queue_create("x2.gate",0);
+  { AudioObjectPropertyAddress rp={kAudioDevicePropertyDeviceIsRunningSomewhere,kAudioObjectPropertyScopeGlobal,kAudioObjectPropertyElementMain};
+    if(g_cm) AudioObjectAddPropertyListenerBlock(g_cm,&rp,gq,^(UInt32 n,const AudioObjectPropertyAddress*ad){ gate_eval(0); });
+    if(g_hs) AudioObjectAddPropertyListenerBlock(g_hs,&rp,gq,^(UInt32 n,const AudioObjectPropertyAddress*ad){ gate_eval(0); }); }
+  dispatch_sync(gq,^{ gate_eval(0); });
+  fprintf(stderr,"x2-mic-denoise 3.1 (%s) running", gate_on?"on-demand":"always-on"); fprintf(stderr,": playback tap -> DSP(%s, %d biquads, thr %.1f ratio %.1f makeup %.1f ceil %.1f) -> drift-locked -> %s | capture %s -> %s -> %s -> %s -> X2 Clean Mic\n",
     dsp_bypass?"bypass":"on", nbq, drc_thr, drc_ratio, makeup, ceil_db, dspk?hw:"(off)", in, use_aec3?"AEC3":"-", use_dtln?"DTLN-aec128":"-", use_rnn?"RNNoise":"-");
   double c0=cpu_s(); int t=0;
   signal(SIGUSR2,onusr2);
-  while(running){ usleep(250000); if(++t%4) { if(!stats_now) continue; }
+  while(running){ usleep(250000); dispatch_sync(gq,^{ gate_eval(1); }); if(++t%4) { if(!stats_now) continue; }
     { static long lm=0; struct stat sb; if(!stat("/tmp/x2-mic-denoise.ctl",&sb) && sb.st_mtime!=lm){ lm=sb.st_mtime; FILE*cf=fopen("/tmp/x2-mic-denoise.ctl","r"); int a1,a2,a3; if(cf){ if(fscanf(cf,"%d %d %d",&a1,&a2,&a3)==3){ use_aec3=a1&&use_aec3>=0?a1:use_aec3; use_dtln=a2; use_rnn=a3; fprintf(stderr,"ctl: aec3=%d dtln=%d rnn=%d\n",use_aec3,use_dtln,use_rnn);} fclose(cf);} } }
     int sec=t/4;
     if(stats_now || sec%(verbose?2:stat_s)==0){ double c1=cpu_s(); static double tl=0; double now=t/4.0, dt=now-tl; tl=now; if(dt<0.25)dt=0.25; stats_now=0;
@@ -304,6 +332,8 @@ int main(int argc,char**argv){
       fprintf(stderr,"stats: %.0fs cpu=%.1f%% mic=%.1fdBFS aec3=%.1fdBFS dtln=%.1fdBFS clean=%.1fdBFS dtln_frames=%lu aec3_erle=%.1fdB aec3_delay=%dms proc=%.2f/%.2fms play_peak=%.1fdBFS lim_hits=%lu play_underruns=%lu play_trims=%lu play_ppm=%.0f clean_underruns=%lu clean_trims=%lu clean_ppm=%.0f q_over=%lu reanchors=%lu ref_missing=%lu spk_idle=%d\n",
         dt, 100*(c1-c0)/dt, 10*log10(st_mic/n1+1e-20), 10*log10(st_aec/n1+1e-20), 10*log10(st_dtln/n1+1e-20), 10*log10(st_clean/n1+1e-20), dtln_frames, use_aec3?aec3_erle():0, use_aec3?aec3_delay():-1,
         proc_n?proc_us_sum/proc_n/1000:0, proc_us_max/1000, 20*log10f(play_peak+1e-9f), lim_hits, play_underruns, play_trims, playRS.ppm, clean_underruns, clean_trims, cleanRS.ppm, q_overruns, reanchors, ref_missing, spk_silent_frames>100);
+      fprintf(stderr,"gate: mode=%s cap=%d play=%d cap_wakes=%lu play_wakes=%lu last_wake: device_start=%.1fms first_mic=%.1fms first_clean=%.1fms npu_wake=%d\n",
+        gate_on?"on-demand":"always-on",cap_on,play_on,cap_wakes,play_wakes,last_start_ms,last_first_mic_ms,last_first_clean_ms,npu_wake);
       c0=c1; play_peak=0; st_mic=st_clean=st_aec=st_dtln=0; dtln_frames=0; st_n=0; proc_us_sum=proc_us_max=0; proc_n=0; } }
   AudioDeviceStop(di,pi); AudioDeviceStop(dout,po); if(dspk){ AudioDeviceStop(dspk,ps); AudioDeviceStop(dhw,ph); }
   rnnoise_destroy(rn); return 0; }
