@@ -1,7 +1,9 @@
 // meownpu_uc.h - user client ABI shared by MeowNPU.kext and meownpu-ctl
 #pragma once
 #include <stdint.h>
-enum { kMeowNPUStatus = 0, kMeowNPUBoot = 1, kMeowNPUPing = 2, kMeowNPUSleep = 3, kMeowNPUMethodCount = 4 };
+enum { kMeowNPUStatus = 0, kMeowNPUBoot = 1, kMeowNPUPing = 2, kMeowNPUSleep = 3, kMeowNPUFlags = 4, kMeowNPUQuiesce = 5, kMeowNPUMethodCount = 6 };
+// kMeowNPUFlags (scalar in: new flags, scalar out: previous flags). Default 0 = safe: sleep leaves MSI attached and PCI CMD as is (0.2.0 behaviour).
+enum { kMeowFlagSleepDetachMsi = 1, kMeowFlagSleepRestoreCmd = 2 };
 enum { kMeowStateOff = 0, kMeowStatePowered = 1, kMeowStateBooted = 2, kMeowStateFailed = 3 };
 struct MeowNPUStatus {
     uint32_t state, last_err_stage, last_err;

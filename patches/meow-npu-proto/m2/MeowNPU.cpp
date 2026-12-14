@@ -169,6 +169,7 @@ public:
     IOReturn cmdSleep();
     void cmdStatus(MeowNPUStatus *st);
     IOReturn quiesce();
+    u32 sleepFlags = 0; // kMeowFlagSleep* (test switches, default 0)
     void systemWillShutdown(IOOptionBits specifier) override;
     IOReturn setPowerState(unsigned long state, IOService *dev) override;
     IOCommandGate *gate = nullptr;
@@ -714,11 +715,11 @@ IOReturn MeowNPU::cmdSleep() {
     int r = powerDown();
     // pci bus master off before freeing DMA memory
     pci->setBusMasterEnable(false);
-    irqDetach();
+    if (sleepFlags & kMeowFlagSleepDetachMsi) irqDetach(); // test switch; default off (0.2.0 behaviour)
     freeAll();
     state = kMeowStateOff; setProperty("MeowNPUState", "off");
-    LOGN("sleep: power_down rc %d, VPU_STATUS 0x%08x D0I3 0x%x", r, rb(VPU_HW_BTRS_LNL_VPU_STATUS), rb(VPU_HW_BTRS_LNL_D0I3_CONTROL));
-    cmdRestore(); // MEM + BME off again (firmware value)
+    LOGN("sleep: power_down rc %d, VPU_STATUS 0x%08x D0I3 0x%x flags %u", r, rb(VPU_HW_BTRS_LNL_VPU_STATUS), rb(VPU_HW_BTRS_LNL_D0I3_CONTROL), sleepFlags);
+    if (sleepFlags & kMeowFlagSleepRestoreCmd) cmdRestore(); // test switch; default off
     return r ? kIOReturnIOError : kIOReturnSuccess;
 }
 IOReturn MeowNPU::cmdBoot(mach_vm_address_t uaddr, u64 len, task_t task) {
@@ -813,6 +814,7 @@ IOReturn MeowNPUUserClient::clientClose() { terminate(); return kIOReturnSuccess
 struct BootArgs { MeowNPU *o; mach_vm_address_t a; u64 l; task_t t; };
 static IOReturn gBoot(OSObject *, void *p, void *, void *, void *) { BootArgs *b = (BootArgs *)p; return b->o->cmdBoot(b->a, b->l, b->t); }
 static IOReturn gPing(OSObject *o, void *p, void *, void *, void *) { return ((MeowNPU *)o)->cmdPing((MeowNPUPing *)p); }
+static IOReturn gQuiesceUC(OSObject *o, void *, void *, void *, void *) { return ((MeowNPU *)o)->quiesce(); }
 static IOReturn gSleep(OSObject *o, void *, void *, void *, void *) { return ((MeowNPU *)o)->cmdSleep(); }
 static IOReturn gStatus(OSObject *o, void *p, void *, void *, void *) { ((MeowNPU *)o)->cmdStatus((MeowNPUStatus *)p); return kIOReturnSuccess; }
 IOReturn MeowNPUUserClient::externalMethod(uint32_t sel, IOExternalMethodArguments *a, IOExternalMethodDispatch *, OSObject *, void *) {
@@ -832,6 +834,12 @@ IOReturn MeowNPUUserClient::externalMethod(uint32_t sel, IOExternalMethodArgumen
         a->structureOutputSize = sizeof(MeowNPUPing);
         return owner->gate->runAction(gPing, a->structureOutput);
     case kMeowNPUSleep: return owner->gate->runAction(gSleep);
+    case kMeowNPUFlags: {
+        if (a->scalarOutputCount < 1) return kIOReturnBadArgument;
+        a->scalarOutput[0] = owner->sleepFlags;
+        if (a->scalarInputCount >= 1) owner->sleepFlags = (u32)a->scalarInput[0] & (kMeowFlagSleepDetachMsi | kMeowFlagSleepRestoreCmd);
+        return kIOReturnSuccess; }
+    case kMeowNPUQuiesce: return owner->gate->runAction(gQuiesceUC);
     }
     return kIOReturnUnsupported;
 }

@@ -5,16 +5,16 @@ Status (2026-12-13): **Milestone 1 PASSED** (read-only BTRS probe, real register
 
 ## Why Milestone 1 used a userspace probe, not the kext
 X2 loads third-party kexts only from the AuxKC (MeowXE3, AGDC, Accel, BT transport live there).
-\`kmutil load\` of a new kext would rebuild the AuxKC and only take effect after a reboot, which breaks the
-"no reboot / no persistent change" rule. So \`MeowNPU.kext\` was **built and verified, but not loaded**.
-The same reads were done from userspace through IOPCIFamily's \`IOPCIDiagnosticsClient\`
-(\`kIOPCIDiagnosticsClientType 0x99000001\` on \`AppleACPIPCI\`, x86_64 enables it): config read/write + 64-bit MMIO read.
+`kmutil load` of a new kext would rebuild the AuxKC and only take effect after a reboot, which breaks the
+"no reboot / no persistent change" rule. So `MeowNPU.kext` was **built and verified, but not loaded**.
+The same reads were done from userspace through IOPCIFamily's `IOPCIDiagnosticsClient`
+(`kIOPCIDiagnosticsClientType 0x99000001` on `AppleACPIPCI`, x86_64 enables it): config read/write + 64-bit MMIO read.
 Nothing gets loaded into the kernel and nothing persists.
 
 Files:
-- \`meownpu-probe.c\`: userspace M1 probe. \`sudo /tmp/meownpu-probe --enable-mem [--regv]\`. It sets PCI CMD.MEM only for the reads, then puts CMD back to its original value (0x0000).
-- \`MeowNPU.kext\` source (\`MeowNPU.cpp\`, \`Info.plist\`, \`build-meownpu.sh\`): the same probe as an IOService on \`IOPCIMatch 0xb03e8086\`.
-  Build result on the Mac build host: UUID 740FF814-3E66-3D34-B986-5783945D71B7, \`_kmod_info\` present, \`nindirectsyms 0\` (ld_classic), 0 warnings.
+- `meownpu-probe.c`: userspace M1 probe. `sudo /tmp/meownpu-probe --enable-mem [--regv]`. It sets PCI CMD.MEM only for the reads, then puts CMD back to its original value (0x0000).
+- `MeowNPU.kext` source (`MeowNPU.cpp`, `Info.plist`, `build-meownpu.sh`): the same probe as an IOService on `IOPCIMatch 0xb03e8086`.
+  Build result on the Mac build host: UUID 740FF814-3E66-3D34-B986-5783945D71B7, `_kmod_info` present, `nindirectsyms 0` (ld_classic), 0 warnings.
   It refuses MMIO unless the device is in D0, and stop() restores CMD and unmaps the BARs. Use it as the base for M2 when a reboot window is allowed.
 
 ## Milestone 1 result (X2, BAR4 = REGB = BTRS, offsets from Linux ivpu_hw_btrs_reg.h, LNL generation)
@@ -39,15 +39,15 @@ REGV (BAR0, IP block) was deliberately **not** read: the IP is clock- and power-
 
 ## Offline compile on N5 (no NPU hardware)
 - venv (uv, py3.12) with openvino 2026.5.1. The pip wheel ships only the NPU plugin; offline compile fails with
-  "Plugin compiler is absent". The fix is the public npu_compiler release \`npu_ud_2026_44_rc1\`
-  (l_vpux_compiler_l0_linux_ubuntu_24_04-7_10_1): copy \`libopenvino_intel_npu_compiler{,_loader}.so\` + \`libopenvino_intel_npu_vm_runtime.so\` into openvino/libs.
-- \`core.compile_model(m, "NPU", {"NPU_PLATFORM": "NPU5010"})\` + \`export_model\`:
+  "Plugin compiler is absent". The fix is the public npu_compiler release `npu_ud_2026_44_rc1`
+  (l_vpux_compiler_l0_linux_ubuntu_24_04-7_10_1): copy `libopenvino_intel_npu_compiler{,_loader}.so` + `libopenvino_intel_npu_vm_runtime.so` into openvino/libs.
+- `core.compile_model(m, "NPU", {"NPU_PLATFORM": "NPU5010"})` + `export_model`:
   - tiny MatMul+ReLU: 65,665 B
   - DTLN-aec model_128_1.onnx (in [1,1,257]x2 + state [1,2,128,2], out [1,1,257] + state): **1,462,422 B**
   - DTLN-aec model_128_2.onnx (in [1,1,512]x2 + state, out [1,1,512] + state): **3,059,862 B**
-  - The blobs are ELF64 (\`\x7fELF\`, VPUX ELF). On Linux they load through zeGraphCreate (Level Zero graph ext, ZE_GRAPH_FORMAT_NATIVE);
+  - The blobs are ELF64 (`\x7fELF`, VPUX ELF). On Linux they load through zeGraphCreate (Level Zero graph ext, ZE_GRAPH_FORMAT_NATIVE);
     the UMD turns them into JSM command buffers that run through ivpu job submission (doorbell + JOB_QUEUE).
-- \`NPU_PLATFORM=5010\` without the NPU prefix is rejected. \`NPU_COMPILER_TYPE=DRIVER\` needs a real device.
+- `NPU_PLATFORM=5010` without the NPU prefix is rejected. `NPU_COMPILER_TYPE=DRIVER` needs a real device.
 
 ## What remains (M2 and later)
 1. Boot (kext, reboot needed to load it): BTRS workpoint request -> host_ss reset/clock/NOC enable -> AON power island -> IP MMU (SMMUv3-like, ivpu_mmu.c) page tables -> load vpu_50xx_v1.bin (Feb 19 2026 build f693e2c0dc3) + boot params -> MSI -> JSM ping / heartbeat. That is about 3-5k lines of C++.
@@ -60,15 +60,15 @@ REGV (BAR0, IP block) was deliberately **not** read: the IP is clock- and power-
 
 # Milestone 2: MeowNPU.kext 0.2.0 (staged, not yet loaded)
 
-Source: \`m2/\`. Build it with \`m2/build-meownpu-m2.sh\` on the Mac build host (192.168.50.244); the output goes to \`/tmp/meow-build-npu2/out\`.
+Source: `m2/`. Build it with `m2/build-meownpu-m2.sh` on the Mac build host (192.168.50.244); the output goes to `/tmp/meow-build-npu2/out`.
 
 ## Safety design: firmware boot only happens when userspace asks
-- At boot, \`start()\` only does a few things. It matches \`0xb03e8086\`, maps BAR0 and BAR4, and reads the BTRS fuses (read-only). It also registers the MSI and a command gate, then stays idle.
+- At boot, `start()` only does a few things. It matches `0xb03e8086`, maps BAR0 and BAR4, and reads the BTRS fuses (read-only). It also registers the MSI and a command gate, then stays idle.
   It does **not** power the NPU, enable bus master, allocate DMA memory, or touch the firmware.
 - So if any part of power-up, MMU setup or firmware boot is wrong, X2 still boots to the desktop exactly as before. Nothing happens until someone runs
-  \`sudo meownpu-ctl boot\` after login.
-- If a boot fails, the kext calls \`cmdSleep()\`. That does IP reset, workpoint disable and D0i3, clears bus master and frees all DMA memory. The service then stays in the \`failed\` state.
-- \`stop()\` (kextunload) powers the NPU down first, then frees memory and restores PCI CMD.
+  `sudo meownpu-ctl boot` after login.
+- If a boot fails, the kext calls `cmdSleep()`. That does IP reset, workpoint disable and D0i3, clears bus master and frees all DMA memory. The service then stays in the `failed` state.
+- `stop()` (kextunload) powers the NPU down first, then frees memory and restores PCI CMD.
 - The user client requires an administrator, and every command is serialized through an IOCommandGate.
 
 ## Bring-up sequence (ported from Linux drivers/accel/ivpu, LNL buttress + 40xx/50xx IP path)
@@ -89,37 +89,37 @@ Source: \`m2/\`. Build it with \`m2/build-meownpu-m2.sh\` on the Mac build host 
 | sleep | ivpu_hw_power_down | IP reset, then workpoint disable (wait CDYN=0), then D0I3 enable, bus master off, free DMA |
 
 Not ported yet: warm boot (D0i3 save/restore, which would make waking faster), HWS priority bands, DCT, FW log reader, job submit (doorbell/JOB_QUEUE), user BO contexts.
-DMA buffers are \`IOBufferMemoryDescriptor::inTaskWithPhysicalMask\` with a 40-bit mask and write-combined, so no clflush is needed. Page tables are 4K contiguous pages.
+DMA buffers are `IOBufferMemoryDescriptor::inTaskWithPhysicalMask` with a 40-bit mask and write-combined, so no clflush is needed. Page tables are 4K contiguous pages.
 
 ## Static verification (2026-12-13)
-- Compile: 0 errors, 0 compiler warnings (\`-Wall -Wextra\`). The only notes are 3 \`ld:\` notes: ld_classic deprecated, plus libkmodc++ being built for 26.5. Both also show up on the existing MeowXE3 builds.
-- Binary: UUID F69E862E-DB42-3FE0-A244-C2495ED253EC, 74,080 B, \`_kmod_info\` present, \`nindirectsyms 0\`, 354 undefined symbols.
-- On X2 (read-only checks): \`kmutil libraries -p MeowNPU.kext --undef-symbols\` resolves **all 354 symbols** against the BootKC.
-  They come from IOPCIFamily 2.9 (5), kpi.iokit 25.6.0 (284), kpi.libkern (61) and kpi.mach (4). \`kmutil print-diagnostics\`: "Dependencies: OK".
+- Compile: 0 errors, 0 compiler warnings (`-Wall -Wextra`). The only notes are 3 `ld:` notes: ld_classic deprecated, plus libkmodc++ being built for 26.5. Both also show up on the existing MeowXE3 builds.
+- Binary: UUID F69E862E-DB42-3FE0-A244-C2495ED253EC, 74,080 B, `_kmod_info` present, `nindirectsyms 0`, 354 undefined symbols.
+- On X2 (read-only checks): `kmutil libraries -p MeowNPU.kext --undef-symbols` resolves **all 354 symbols** against the BootKC.
+  They come from IOPCIFamily 2.9 (5), kpi.iokit 25.6.0 (284), kpi.libkern (61) and kpi.mach (4). `kmutil print-diagnostics`: "Dependencies: OK".
   The only diagnostics are ownership (501:20, because it sits in the staging dir) and the ad-hoc signature, which is the same as the other AuxKC kexts. Installing it fixes ownership.
 
 ## Staged on X2: ~/meowxe3-backups/meownpu-m2-20261213/
 MeowNPU.kext, meownpu-ctl, vpu_50xx_v1.bin (725,040 B, linux-firmware, build f693e2c0dc3, 2026-02-19), undef.txt
 
 ## Install for the reboot window (adds MeowNPU to the AuxKC; it will not power anything at boot)
-\`\`\`
+```
 cd ~/meowxe3-backups/meownpu-m2-20261213
 sudo cp -R MeowNPU.kext /Library/Extensions/ && sudo chown -R root:wheel /Library/Extensions/MeowNPU.kext && sudo chmod -R 755 /Library/Extensions/MeowNPU.kext
 sudo mkdir -p /usr/local/share/meownpu /usr/local/bin && sudo cp vpu_50xx_v1.bin /usr/local/share/meownpu/ && sudo cp meownpu-ctl /usr/local/bin/
 sudo kmutil load -p /Library/Extensions/MeowNPU.kext     # rebuilds AuxKC (keeps MeowXE3/AGDC/Accel/BT); approve if asked
 sudo reboot
-\`\`\`
+```
 ## Test after login
-\`\`\`
+```
 sudo meownpu-ctl status                 # state=off, fuses
 sudo meownpu-ctl boot                   # power-up + MMU + fw boot; prints kr and ms
 sudo meownpu-ctl status                 # state=booted, fw version, MMU CR0ACK=0x0d (CMDQEN|EVTQEN|SMMUEN)+ATSCHK
 sudo meownpu-ctl ping 10                # JSM heartbeat + latency
 sudo meownpu-ctl sleep                  # D0i3 power-down
 log show --last 2m --predicate 'eventMessage CONTAINS "MeowNPU"'     # filtered only
-\`\`\`
+```
 ## Rollback (no EFI change involved)
-\`sudo rm -rf /Library/Extensions/MeowNPU.kext && sudo kmutil load -p /Library/Extensions/MeowXE3.kext && sudo reboot\` rebuilds the AuxKC without it.
+`sudo rm -rf /Library/Extensions/MeowNPU.kext && sudo kmutil load -p /Library/Extensions/MeowXE3.kext && sudo reboot` rebuilds the AuxKC without it.
 
 
 ---
@@ -151,3 +151,34 @@ log show --last 2m --predicate 'eventMessage CONTAINS "MeowNPU"'     # filtered 
 - Built UUID DAB631C3-C25F-3D92-B7DF-151A38ECD3F2, 0 warnings, nindirectsyms 0. AuxKC rebuilt with `kmutil load -z` keeping
   MeowXE3 1.0.21, Accel 1.0.18, AGDC 1.0.15, IntelPCIeBT 0.2.0, HighPointIOP/RR + MeowNPU 0.2.1. Takes effect on next boot.
 
+
+
+---
+
+# MeowNPU 0.2.2: sleep path fix (2026-12-13/14)
+
+## Finding on 0.2.1
+Isolated test (graphics idle, MeowXE3 1.0.21): boot 157 ms OK, ping 10/10 OK, then `meownpu-ctl sleep` -> X2 hard reset in the same second
+(23:42:39 ET; no panic report, no shutdown-stall, "Previous shutdown cause: 5"). 0.2.0 sleep (same powerDown) never reset. The only sleep-path
+differences in 0.2.1 were irqDetach() (MSI removal) and cmdRestore() (CMD <- 0x0000) at the end of cmdSleep.
+
+## 0.2.2
+- cmdSleep = 0.2.0 device-state behaviour by default: power down (IP reset, WP off, D0i3), BME off, free DMA memory, **MSI stays attached, CMD left as is**
+  (CMD after sleep reads 0x0402 = MEM on, BME off, INTx-disable on).
+- Test switches (default 0): `meownpu-ctl flags [n]` bit0 = sleep also detaches MSI, bit1 = sleep also restores CMD (0x0000). `flags 3` = 0.2.1 behaviour.
+  Runtime only, not persistent.
+- MSI detach + CMD restore remain in quiesce() = systemWillShutdown, setPowerState(0), stop(). `meownpu-ctl quiesce` runs the same function for testing.
+- start() still restores CMD to 0x0000 and defers MSI to boot (the 0.2.1 warm-reboot fix).
+
+## Results on X2 (flags 0)
+- AuxKC rebuilt (kmutil load -z, all kexts, 1 "requires reboot" rc 28, no approval prompt), warm reboot OK (up in ~40 s).
+- 1 isolated cycle, then 10 cycles with 4 s gaps (per-step sync'd logs in meownpu-m2-20261213/iso-v022-*.log): 11/11 boot OK
+  (boot 109-371 ms, typically 120-300), 110/110 pings OK (first ~540 us, steady 60-120 us), sleep OK every time, no reset.
+  CMD: 0x0000 -> 0x0406 booted -> 0x0402 after sleep.
+- Warm reboot right after a cycle (state off, MSI attached, CMD 0x0402): OK, came back with state off and CMD restored to 0x0000 in the attach log.
+
+
+## Open item (0.2.2)
+`meownpu-ctl quiesce` run at runtime (boot, ping, sleep, quiesce-from-off sequence, started ~23:53 ET) was followed by X2 becoming unreachable (no route to host for 8+ min, i.e. hung or stuck at boot).
+Per-step log: meownpu-m2-20261213/iso-v022-quiesce-*.log on X2 shows the last step reached. The same quiesce work during a real warm reboot completed fine, so
+the runtime `quiesce` ioctl (MSI detach + CMD restore while the system is running) is the suspect, not sleep.

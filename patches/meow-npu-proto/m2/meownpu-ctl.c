@@ -8,7 +8,7 @@
 #include "meownpu_uc.h"
 static const char *stname(uint32_t s) { return s == 0 ? "off" : s == 1 ? "powered" : s == 2 ? "booted" : "failed"; }
 int main(int argc, char **argv) {
-  if (argc < 2) { fprintf(stderr, "usage: meownpu-ctl status|boot <vpu_50xx_v1.bin>|ping [count]|sleep\n"); return 64; }
+  if (argc < 2) { fprintf(stderr, "usage: meownpu-ctl status|boot <fw>|ping [n]|sleep|flags [n]|quiesce\n"); return 64; }
   io_service_t s = IOServiceGetMatchingService(kIOMainPortDefault, IOServiceMatching("MeowNPU"));
   if (!s) { fprintf(stderr, "MeowNPU service not found (kext not loaded?)\n"); return 1; }
   io_connect_t c; kern_return_t kr = IOServiceOpen(s, mach_task_self(), 0, &c);
@@ -42,6 +42,13 @@ int main(int argc, char **argv) {
   } else if (!strcmp(cmd, "sleep")) {
     kr = IOConnectCallScalarMethod(c, kMeowNPUSleep, NULL, 0, NULL, NULL);
     printf("sleep: kr=0x%x\n", kr); if (kr) return 2;
+  } else if (!strcmp(cmd, "flags")) {
+    uint64_t in = argc > 2 ? strtoull(argv[2], NULL, 0) : 0, out = 0; uint32_t oc = 1;
+    kr = IOConnectCallScalarMethod(c, kMeowNPUFlags, &in, argc > 2 ? 1 : 0, &out, &oc);
+    printf("flags: kr=0x%x previous=%llu (1=sleep detaches MSI, 2=sleep restores CMD)%s\n", kr, (unsigned long long)out, argc > 2 ? " new set" : ""); if (kr) return 2;
+  } else if (!strcmp(cmd, "quiesce")) {
+    kr = IOConnectCallScalarMethod(c, kMeowNPUQuiesce, NULL, 0, NULL, NULL);
+    printf("quiesce: kr=0x%x\n", kr); if (kr) return 2;
   } else { fprintf(stderr, "unknown command\n"); return 64; }
   IOServiceClose(c); return 0;
 }

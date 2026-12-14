@@ -2,7 +2,7 @@
 # MeowNPU M2 build on Mac build host: CLT clang, MacKernelSDK, _kmod_info stub, ld_classic. Output /tmp/meow-build-npu2/out
 set -u
 R=/tmp/meow-build-npu2; SDK=$(xcrun --show-sdk-path); KSDK=/tmp/meow-build-joj45/MacKernelSDK
-P=MeowNPU; ID=com.meowxe3.MeowNPU; V=0.2.1
+P=MeowNPU; ID=com.meowxe3.MeowNPU; V=0.2.2
 rm -rf $R/out $R/obj; mkdir -p $R/out $R/obj; LOG=$R/out/build.log; : > $LOG
 COMMON="-target x86_64-apple-macos10.15 -isysroot $SDK -mkernel -nostdinc -fno-modules -I$KSDK/Headers -I$R/src -DKERNEL -DKERNEL_PRIVATE -DDRIVER_PRIVATE -DAPPLE -DNeXT -fno-builtin -fno-common -Os"
 CXXF="-x c++ -std=c++17 -fapple-kext -fno-exceptions -fno-rtti -Wall -Wextra -Wno-unused-parameter -Wno-deprecated-declarations -Wno-inconsistent-missing-override -Wno-misleading-indentation -Wno-missing-field-initializers"
