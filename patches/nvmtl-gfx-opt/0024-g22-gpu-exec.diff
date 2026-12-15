@@ -1,0 +1,46 @@
+diff --git a/NVMTLEventSync.m b/NVMTLEventSync.m
+index 7dce8ad..b3d2567 100644
+--- a/NVMTLEventSync.m
++++ b/NVMTLEventSync.m
+@@ -31,12 +31,15 @@ static void nvmtl_g21_note(uint64_t ns) {
+    or /private/tmp/nvmtl-g22-stats-off. */
+ #include <pthread.h>
+ static _Atomic uint64_t g22_last, g22_h[6], g22_n, g22_lat_ns, g22_lat_max;
++static _Atomic uint64_t g24_n, g24_exec_ns, g24_exec_max;   /* gfx-opt 0024: GPU execution time of frame command buffers */
++static double g24_period_ns(void); static unsigned g24_ts_bits(void);   /* nvmtl_vk.c */
+ static int g22_stats_on(void) { static int v = -1; if (v < 0) v = access("/var/db/nvmtl-g22-stats-off", F_OK) != 0 && access("/private/tmp/nvmtl-g22-stats-off", F_OK) != 0; return v; }
+ static void *g22_thread(void *arg) {
+     char nm[64]; pthread_setname_np("nvg22 -");
+     for (;;) { sleep(2); uint64_t h[6]; for (int i = 0; i < 6; i++) h[i] = atomic_exchange(&g22_h[i], 0);
+         const uint64_t n = atomic_exchange(&g22_n, 0), l = atomic_exchange(&g22_lat_ns, 0), m = atomic_exchange(&g22_lat_max, 0);
+-        snprintf(nm, sizeof nm, "nvg22 %llu/%llu/%llu/%llu/%llu/%llu L%.1f M%.1f", h[0], h[1], h[2], h[3], h[4], h[5], n ? l / 1e6 / n : 0.0, m / 1e6);
++        const uint64_t en = atomic_exchange(&g24_n, 0), es = atomic_exchange(&g24_exec_ns, 0), em = atomic_exchange(&g24_exec_max, 0);
++        snprintf(nm, sizeof nm, "nvg22 %llu/%llu/%llu/%llu/%llu/%llu L%.1f M%.1f E%.1f X%.1f", h[0], h[1], h[2], h[3], h[4], h[5], n ? l / 1e6 / n : 0.0, m / 1e6, en ? es / 1e6 / en : 0.0, em / 1e6);
+         pthread_setname_np(nm); }
+     return NULL;
+ }
+@@ -401,6 +404,12 @@ - (void)nvmtlFinishExecution:(NSError *)error {
+     _cbError = error; _cbstatus = error ? MTLCommandBufferStatusError : MTLCommandBufferStatusCompleted;
+     _executionDone = YES;
+     if (_g22Frame && _g21CommitNs) { _g22Frame = NO; g22_done(clock_gettime_nsec_np(CLOCK_UPTIME_RAW) - _g21CommitNs); }
++    if (g22_stats_on() && _gpuTimingSeen && !_gpuTimingInvalid && _surfAll.count) {
++        const unsigned bits = g24_ts_bits(); const uint64_t mask = bits >= 64 ? ~0ull : ((1ull << bits) - 1);
++        const uint64_t ns = (uint64_t)((double)((_gpuTiming.end_tick - _gpuTiming.start_tick) & mask) * g24_period_ns());
++        if (ns < 1000000000ull) { atomic_fetch_add(&g24_n, 1); atomic_fetch_add(&g24_exec_ns, ns);
++            uint64_t m = atomic_load(&g24_exec_max); while (ns > m && !atomic_compare_exchange_weak(&g24_exec_max, &m, ns)) {} }
++    }
+     [_completionCondition unlock];
+     [_parts removeAllObjects];
+     // A finished command buffer lets go of everything only its GPU work needed: the setBytes ring and the scratch
+diff --git a/nvmtl_vk.c b/nvmtl_vk.c
+index 41616b9..5a770cd 100644
+--- a/nvmtl_vk.c
++++ b/nvmtl_vk.c
+@@ -8202,3 +8202,7 @@ void nvmtl_vk_pipeline_destroy(nvk_pipeline *p)
+     const unsigned long long k = atomic_fetch_add(&freed, 1) + 1;
+     if (!(k & (k - 1))) nvlog("psofree: %llu pipeline state(s) freed after their last command buffer completed", k);
+ }
++
++/* gfx-opt 0024: for the g22 stats in NVMTLEventSync.m */
++static double g24_period_ns(void) { return (double)g_lim.timestampPeriod; }
++static unsigned g24_ts_bits(void) { return g_timestamp_bits; }
