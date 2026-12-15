@@ -1,0 +1,40 @@
+--- /private/tmp/meow-build-gpurot/bak129/nmx_fb_bridge.c.1028	2026-12-14 12:14:57
++++ nmx_fb_bridge.c	2026-12-14 13:39:15
+@@ -1260,14 +1260,31 @@
+                 return 0;
+             }
+             nmx_trace("fb: power (on)", on);
+-            mutex_lock(&fbs[i].fb->hp_lock);           /* 0118: not in the middle of a hotplug reconfiguration */
+-            if (fbs[i].fb->flip_wq != NULL)
+-                flush_work(&fbs[i].fb->flip_work);     /* no flip commit racing the power change */
+-            int err = -drm_client_modeset_dpms(&fbs[i].fb->client, on ? DRM_MODE_DPMS_ON : DRM_MODE_DPMS_OFF);
++            struct nmx_fb *pf = fbs[i].fb;
++            mutex_lock(&pf->hp_lock);           /* 0118: not in the middle of a hotplug reconfiguration */
++            /* 1.0.29: hold flips across the power change, not just flush them: a frame queued after the flush used to
++             * start a blocking flip commit while the DPMS commit turned the pipe off; it took ~870 ms, over kFlipMaxNs,
++             * and turned flips (and so gpurot/direct scan-out) off until reboot after the first display sleep */
++            flips_hold(pf);
++            int err = -drm_client_modeset_dpms(&pf->client, on ? DRM_MODE_DPMS_ON : DRM_MODE_DPMS_OFF);
+             nmx_trace("fb: power done (err)", err);
+             if (err == 0)
+-                fbs[i].fb->dpms_on = !!on;
+-            mutex_unlock(&fbs[i].fb->hp_lock);
++                pf->dpms_on = !!on;
++            if (err == 0 && on && pf->flip_wq != NULL && pf->nslots >= 2) {
++                mutex_lock(&pf->flip_lock);
++                int was = pf->flips_ok;
++                if (!was) {
++                    for (int k = 0; k < pf->nslots; k++)
++                        if (k != pf->front)
++                            pf->slot_state[k] = SLOT_FREE;
++                    pf->flips_ok = 1;
++                }
++                mutex_unlock(&pf->flip_lock);
++                if (!was)
++                    printf("NullMoth display: power on: flips re-armed (a failed or slow flip had turned them off)\n");
++            }
++            flips_release(pf);
++            mutex_unlock(&pf->hp_lock);
+             return err;
+         }
+     return ENODEV;

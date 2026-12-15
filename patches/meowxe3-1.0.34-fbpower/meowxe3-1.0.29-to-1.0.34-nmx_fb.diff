@@ -1,0 +1,187 @@
+--- bak130/nmx_fb.cpp.1029	2026-12-14 12:14:57
++++ kw/build/gpu-src/xkpi/xnu/nmx_fb.cpp	2026-12-14 15:49:10
+@@ -12,6 +12,7 @@
+ #include <pexpert/pexpert.h>
+ #include <IOKit/graphics/IOFramebuffer.h>
+ #include <IOKit/graphics/IODisplay.h>
++#include <IOKit/IOService.h>
+ #include <IOKit/IODeviceMemory.h>
+ #include <IOKit/IOBufferMemoryDescriptor.h>
+ #include <IOKit/pci/IOPCIDevice.h>
+@@ -360,6 +361,24 @@
+ 
+ 
+ 
++
++/* 1.0.32 diag: the first 8 open() calls of a head, kept in its ioreg property MeowXE3OpenDiag */
++static void nmxOpenDiag(IOService *fb, volatile SInt32 *n, IOReturn r, bool opened)
++{
++    SInt32 k = OSIncrementAtomic(n);
++    if (k >= 8) return;
++    char line[96];
++    uint64_t ms = 0; absolutetime_to_nanoseconds(mach_absolute_time(), &ms); ms /= 1000000ull;
++    snprintf(line, sizeof(line), "#%d t=%llums r=0x%x opened=%d pid=%d", (int)k, (unsigned long long)ms, r, (int)opened,
++             proc_selfpid());
++    OSArray *a = OSDynamicCast(OSArray, fb->getProperty("MeowXE3OpenDiag"));
++    OSArray *na = a ? OSArray::withArray(a) : OSArray::withCapacity(8);
++    OSString *str = OSString::withCString(line);
++    if (na && str) { na->setObject(str); fb->setProperty("MeowXE3OpenDiag", na); }
++    OSSafeReleaseNULL(str); OSSafeReleaseNULL(na);
++    FBLOG("open diag %s", line);
++}
++
+ static IOPMPowerState kFbPowerStates[2] = {
+     { kIOPMPowerStateVersion1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0 },
+     { kIOPMPowerStateVersion1, kIOPMDeviceUsable, kIOPMPowerOn, kIOPMPowerOn, 0, 0, 0, 0, 0, 0, 0, 0 },
+@@ -457,6 +476,15 @@
+     thread_call_t fVblTimer = nullptr;
+     uint64_t fVblNext = 0;
+     thread_call_t fMemTimer = nullptr;      /* MeowXE3: per-app GPU memory report, every 5 s (memFire) */
++    /* MeowXE3 1.0.30: boot power hold (pmHoldFire). 0 off, 1 holding, 2 released (display child powered), 3 timeout */
++    thread_call_t fPmHoldCall = nullptr;
++    volatile int fPmHold = 0;
++    /* 1.0.34: delayed power-down (pwrDelayFire) */
++    thread_call_t fPwrDelay = nullptr;
++    unsigned long fPwrDelayOrd = 0;
++    IOService *fPwrDelayDev = nullptr;
++    volatile SInt32 fPwrDelays = 0;
++    int fPmHoldTicks = 0;
+     NMXBacklightHandler *fBacklight = nullptr;  /* MeowXE3: the panel's brightness control (NMXBacklightHandler) */
+     volatile bool fStopping = false;
+     int fFlags = 0;
+@@ -828,6 +856,45 @@
+         uint64_t d;
+         clock_interval_to_deadline(5, kSecondScale, &d);
+         thread_call_enter_delayed(me->fMemTimer, d);
++    }
++
++    /*
++     * MeowXE3 1.0.30: the highest power state of this framebuffer's IODisplay power children (0 with none). IODisplay's
++     * states 2 and 3 need kIOPMPowerOn from the framebuffer, so with one there the children keep the fb at 2 by themselves.
++     */
++    unsigned long pmDisplayState() {
++        unsigned long best = 0;
++        OSIterator *it = getChildIterator(gIOPowerPlane);
++        if (it == nullptr) return 0;
++        while (OSObject *o = it->getNextObject()) {
++            IORegistryEntry *conn = OSDynamicCast(IORegistryEntry, o);
++            IODisplay *d = conn ? OSDynamicCast(IODisplay, conn->getChildEntry(gIOPowerPlane)) : nullptr;
++            if (d != nullptr) { unsigned long st = d->getPowerState(); if (st > best) best = st; }
++        }
++        it->release();
++        return best;
++    }
++    static void pwrDelayFire(thread_call_param_t p0, thread_call_param_t) {
++        NMXGPUFB *me = (NMXGPUFB *)p0;
++        IOReturn r = me->IOFramebuffer::setPowerState(me->fPwrDelayOrd, me->fPwrDelayDev ? me->fPwrDelayDev : me);
++        if (r == kIOPMAckImplied) me->acknowledgeSetPowerState();
++        me->setProperty("MeowXE3PwrDelays", (unsigned long long)me->fPwrDelays, 32);
++    }
++    void pmHoldRelease(int why) {
++        fPmHold = why;
++        setProperty("MeowXE3PMHold", (unsigned long long)why, 32);
++        changePowerStateTo(0);          /* the device desire goes; the IODisplay child's desire decides from now on */
++        FBLOG("boot power hold released (%s): fb state %lu, display state %lu", why == 2 ? "display powered" : "timeout",
++              (unsigned long)getPowerState(), pmDisplayState());
++    }
++    static void pmHoldFire(thread_call_param_t p0, thread_call_param_t) {
++        NMXGPUFB *me = (NMXGPUFB *)p0;
++        if (me->fStopping || me->fPmHold != 1) return;
++        if (me->getPowerState() >= 2 && me->pmDisplayState() >= 2) { me->pmHoldRelease(2); return; }
++        if (++me->fPmHoldTicks >= 120) { me->pmHoldRelease(3); return; }
++        uint64_t d;
++        clock_interval_to_deadline(500, kMillisecondScale, &d);
++        thread_call_enter_delayed(me->fPmHoldCall, d);
+     }
+ 
+     static void vblFire(thread_call_param_t p0, thread_call_param_t) {
+@@ -1035,6 +1102,18 @@
+         if (!(fFlags & kFbNoPower))
+             registerPowerDriver(this, (fFlags & kFbIOGraphicsPower) ? kFbPowerStates3 : kFbPowerStates,
+                                 (fFlags & kFbIOGraphicsPower) ? 3 : 2);
++        /* MeowXE3 1.0.30: on at boot, as the panel is (see pmHoldFire); NVRAM meowxe3-fbpm-hold=2 skips it */
++        if (!(fFlags & kFbNoPower) && (fFlags & kFbIOGraphicsPower) && nmx_xnu_nvram_int("meowxe3-fbpm-hold") != 2 &&
++            (fPmHoldCall = thread_call_allocate(pmHoldFire, this)) != nullptr) {
++            if (nmx_xnu_nvram_int("meowxe3-fbpwr-delay") != 2) fPwrDelay = thread_call_allocate(pwrDelayFire, this);   /* 1.0.34 */
++            fPmHold = 1;
++            setProperty("MeowXE3PMHold", 1ULL, 32);
++            changePowerStateTo(2);
++            uint64_t d;
++            clock_interval_to_deadline(500, kMillisecondScale, &d);
++            thread_call_enter_delayed(fPmHoldCall, d);
++            FBLOG("boot power hold: fb state %lu, desire 2 until the display child is powered", (unsigned long)getPowerState());
++        }
+         nmx_trace("publish: start: done", 0);
+         FBLOG("framebuffer %ux%u (physical %ux%u, rot %u deg) at %u.%02u Hz",
+               fLogWidth, fLogHeight, fInfo.width, fInfo.height, fRotateDeg,
+@@ -1069,6 +1148,15 @@
+             while (!thread_call_free(fMemTimer)) { thread_call_cancel(fMemTimer); IOSleep(5); }
+             fMemTimer = nullptr;
+         }
++        if (fPwrDelay) {                 /* 1.0.34: a pending power-down still runs (PM waits for its ack) */
++            while (!thread_call_free(fPwrDelay)) IOSleep(5);
++            fPwrDelay = nullptr;
++        }
++        if (fPmHoldCall) {               /* 1.0.30 */
++            thread_call_cancel(fPmHoldCall);
++            while (!thread_call_free(fPmHoldCall)) { thread_call_cancel(fPmHoldCall); IOSleep(5); }
++            fPmHoldCall = nullptr;
++        }
+         nmxGsStop(fDev);                /* 1.0.28 */
+         OSSafeReleaseNULL(fAccel);
+         IOFramebuffer::stop(provider);
+@@ -1079,6 +1167,7 @@
+         nmx_trace("publish: cb open", 0);
+         IOReturn r = IOFramebuffer::open();
+         nmx_trace("publish: cb open done (ret)", (long)r);
++        { static volatile SInt32 n = 0; nmxOpenDiag(this, &n, r, opened); }   /* 1.0.32 diag */
+         /* 0x200: only an opened framebuffer may be registered with the accelerator's display machine (registering
+            before open panicked in IOFramebuffer::getAttributeExt); NMXAccel registers this head here, on WindowServer's
+            thread, before open returns, so WindowServer finds its display pipe (ericek111's NMXVGAFB::open) */
+@@ -1489,8 +1578,19 @@
+     /* power acknowledged at once; left to IOFramebuffer it waits on a shared thread (seen with NVRMFB) */
+     IOReturn setPowerState(unsigned long ordinal, IOService *whatDevice) override {
+         nmx_trace("publish: cb setPowerState", (long)ordinal);
+-        if (fFlags & kFbIOGraphicsPower)
++        if (fFlags & kFbIOGraphicsPower) {
++            /* 1.0.34: leaving the on state: let IOGraphics tell WindowServer first (pwrDelayFire) */
++            if (ordinal < 2 && getPowerState() >= 2 && fPwrDelay != nullptr && !fStopping) {
++                fPwrDelayOrd = ordinal;
++                fPwrDelayDev = whatDevice;
++                OSIncrementAtomic(&fPwrDelays);
++                uint64_t d;
++                clock_interval_to_deadline(750, kMillisecondScale, &d);
++                thread_call_enter_delayed(fPwrDelay, d);
++                return 45 * 1000 * 1000;    /* acknowledged by IOFramebuffer's checkPowerWork (or pwrDelayFire) */
++            }
+             return IOFramebuffer::setPowerState(ordinal, whatDevice);
++        }
+         pipePowerEvent(ordinal != 0);
+         return kIOPMAckImplied;
+     }
+@@ -1835,6 +1935,15 @@
+     bool isConsoleDevice() override { return false; }
+     IOReturn open() override {
+         IOReturn r = IOFramebuffer::open();
++        { static volatile SInt32 n = 0; nmxOpenDiag(this, &n, r, opened); }   /* 1.0.32 diag */
++        /* 1.0.33: IOFramebuffer::open hands back a stray err from an optional query once it has opened an offline head;
++           a later open of the same (opened) head returns success, so report this one the same way. A failed open
++           left the boot WindowServer without kIOFBWSStartAttribute for this head, and the controller (shared with the
++           panel head) then never told it of display sleep (fWsWait) - the first display sleep's watchdog kill. */
++        if (r != kIOReturnSuccess && opened && !isInactive()) {
++            FBLOG("external head: open returned 0x%x after opening: reported as success", r);
++            r = kIOReturnSuccess;
++        }
+         /* registered with the accelerator only once opened (registering before open panicked for head 0); a head
+            opened before the accelerator's phase 2 is registered by phase 2 (NMXVGAFBOpen) */
+         if (r == kIOReturnSuccess && opened && OSCompareAndSwap(0, 1, &fOpenedOnce)) {
+@@ -2016,6 +2125,9 @@
+     }
+     IOReturn getAttribute(IOSelect attribute, uintptr_t *value) override {
+         if (attribute == kIOWindowServerActiveAttribute) { if (value) *value = 1; return kIOReturnSuccess; }
++        /* 1.0.33: no hardware cursor on this head - answered, not Unsupported: IOFramebuffer::open of an offline head
++           returns this call's result, and an error there failed WindowServer's open (see open) */
++        if (attribute == kIOHardwareCursorAttribute) { if (value) *value = 0; return kIOReturnSuccess; }
+         return IOFramebuffer::getAttribute(attribute, value);
+     }
+     IOReturn setAttributeForConnection(IOIndex idx, IOSelect attribute, uintptr_t value) override {
