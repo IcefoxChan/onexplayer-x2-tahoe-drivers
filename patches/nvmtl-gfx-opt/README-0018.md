@@ -18,3 +18,9 @@ touch /var/db/nvmtl-cpuopt-off (or NVMTL_CPUOPT=0), restart WindowServer.
 ## Result
 A/B with the same binary, fresh WS each, login screen, meas.sh 20 s: off 7.44 / 8.12 ms/frame; on 8.26 / 7.04 / 7.09 ms/frame. Gain is within noise (~0.2 ms expected). Output identical (pure caching).
 
+
+## 0019 (on top of 0018): file switch /var/db/nvmtl-gsub-wake for the existing blocking GPU wait (gfx-opt 0003 wake-up mode)
+The pump worker otherwise polls fences in 1 ms slices (syncobj wait + device-status ioctl + libdrm fstat each).
+A/B at the login screen (fresh WS each, meas.sh 20 s): poll 83 fps, 34-40% CPU, 4.2-4.7 ms/frame; wake 73-81 fps, 25-30% CPU, 3.0-4.0 ms/frame.
+Earlier worker saw +0.3 ms p50 commit CPU on the committing thread with wake; net WS CPU is still ~10 points lower here. fps 73-81 vs 83 needs a recheck.
+Kernel-side finding for damage work: gpurot flip flushes the whole 1600x2560 companion (16 MB clflush) on a kernel thread call, ~1.2 ms CPU per frame (debug.nmxaccel_gpu_rotate_flush_us), plus the full-frame nvrot compute pass on the GPU.

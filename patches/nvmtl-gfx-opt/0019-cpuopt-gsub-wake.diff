@@ -1,0 +1,57 @@
+diff --git a/NVMTLEventSync.m b/NVMTLEventSync.m
+index c1c8abc..ee3aedd 100644
+--- a/NVMTLEventSync.m
++++ b/NVMTLEventSync.m
+@@ -57,7 +57,10 @@ static id nvmtl_surface_writers_lock(void) {
+         nvlog("gfx-opt: surface-writer map lock %s", lock == (id)[NVMTLCommandBuffer class] ? "SHARED with the class lock (NVMTL_WRITERS_LOCK=class)" : "split from the class lock"); });
+     return lock;
+ }
+-static NSString *nvmtl_surface_writer_key(NVMTLTexture *t) {
++int nvmtl_cpuopt_on(void);
++static id nvmtl_surface_writer_key(NVMTLTexture *t) {
++    /* cpuopt 0018: an NSNumber key instead of a formatted string (same identity: surface id + plane) */
++    if (nvmtl_cpuopt_on()) return @(((unsigned long long)(unsigned)IOSurfaceGetID(t->_surf) << 16) | ((unsigned long long)t->_plane & 0xFFFFull));
+     return [NSString stringWithFormat:@"%u:%lu", (unsigned)IOSurfaceGetID(t->_surf), (unsigned long)t->_plane];
+ }
+ static BOOL nvmtl_surface_pending_write(NVMTLCommandBuffer *cb, NVMTLTexture *t) {
+@@ -635,7 +638,7 @@ static unsigned nvmtl_submit_poll_us(void) {
+ // ahead pass itself, so submission order and threading are unchanged. Default OFF (measured: +0.3 ms p50 commit CPU on the committing thread from waking the worker per commit); NVMTL_GSUB_WAKE=1 enables it.
+ static dispatch_semaphore_t gFeedWake;
+ static _Atomic int gFeedWaiting;
+-static int nvmtl_gsub_wake_on(void) { static int v = -1; if (v < 0) { const char *e = getenv("NVMTL_GSUB_WAKE"); v = e && e[0] == '1';
++static int nvmtl_gsub_wake_on(void) { static int v = -1; if (v < 0) { const char *e = getenv("NVMTL_GSUB_WAKE"); v = e && *e ? e[0] == '1' : access("/var/db/nvmtl-gsub-wake", F_OK) == 0;   /* cpuopt 0019: file switch for A/B */
+     if (v) gFeedWake = dispatch_semaphore_create(0);
+     nvlog("gfx-opt: worker GPU wait %s (NVMTL_GSUB_WAKE=%s)", v ? "blocking + wake-up" : "sliced polling", e ? e : "unset"); } return v; }
+ static void nvmtl_gsub_wake_worker(void) { if (gFeedWake && atomic_load(&gFeedWaiting)) dispatch_semaphore_signal(gFeedWake); }
+diff --git a/NVMTLObjects.m b/NVMTLObjects.m
+index 2aa124c..ec0be32 100644
+--- a/NVMTLObjects.m
++++ b/NVMTLObjects.m
+@@ -5019,10 +5019,27 @@ - (void)encodeWaitForEvent:(id<MTLEvent>)e value:(uint64_t)v { [self nvmtlRecord
+ // (NMXAccel: the flip waits until the surface's copy-out moved its lock seed,
+ // debug.nmxfb_blob_ordered) needs no wait here, and WindowServer's main thread
+ // then prepares the next frame while the GPU draws this one.
++int nvmtl_cpuopt_on(void) {
++    static int v = -1;
++    if (v < 0) { const char *e = getenv("NVMTL_CPUOPT");
++        v = e && *e ? (e[0] != '0') : access("/var/db/nvmtl-cpuopt-off", F_OK) != 0;
++        nvlog("cpuopt 0018: per-commit CPU trims %s", v ? "ON" : "off (/var/db/nvmtl-cpuopt-off or NVMTL_CPUOPT=0)"); }
++    return v;
++}
+ static int nvmtl_flips_ordered(void) {
+     int v = 0; size_t n = sizeof v;
+     static int test = -1; if (test < 0) { const char *e = getenv("NVMTL_TEST_ORDERED"); test = e && e[0] == '1'; }
+     if (test) return 1;   /* gfx-opt 0009b: a test client takes the ordered-flip path without touching the live sysctl */
++    /* cpuopt 0018: up to 3 sysctls per commit were ~3% of WindowServer CPU; the kernel setting is re-read every 100 ms.
++       touch /var/db/nvmtl-cpuopt-off (or NVMTL_CPUOPT=0) for the old per-call read. */
++    static _Atomic uint64_t next; static _Atomic int cached;
++    if (nvmtl_cpuopt_on()) {
++        const uint64_t now = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
++        if (now < atomic_load_explicit(&next, memory_order_acquire)) return atomic_load_explicit(&cached, memory_order_relaxed);
++        const int on = nvmtl_sysctl_quiet("debug.nmxfb_blob_ordered", &v, &n) == 0 && v == 1;
++        atomic_store_explicit(&cached, on, memory_order_relaxed); atomic_store_explicit(&next, now + 100000000ull, memory_order_release);
++        return on;
++    }
+     return nvmtl_sysctl_quiet("debug.nmxfb_blob_ordered", &v, &n) == 0 && v == 1;
+ }
+ // MeowXE3: with ordered flips WindowServer does not wait at all. Here a command buffer counts as scheduled only when
