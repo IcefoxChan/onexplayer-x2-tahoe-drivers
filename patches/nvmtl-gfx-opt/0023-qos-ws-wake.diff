@@ -1,0 +1,69 @@
+diff --git a/NVMTLEventSync.m b/NVMTLEventSync.m
+index 27794f9..7dce8ad 100644
+--- a/NVMTLEventSync.m
++++ b/NVMTLEventSync.m
+@@ -61,6 +61,22 @@ static int g22_wake_default(void) {
+     for (NSString *arg in [[NSProcessInfo processInfo] arguments]) if ([arg isEqualToString:@"--type=gpu-process"]) return 1;
+     return 0;
+ }
++/* gfx-opt 0023: the pump worker (nvmtl.execution) and the GPU-wait helpers (nvmtl.gpu-wait) were default-QoS queues: in
++   WindowServer (main threads at priority 79, realtime) a wake-up from the GPU could wait behind other work, which is why
++   the gsub-wake blocking wait lost fps there (83 -> 73-81). They now run at user-interactive QoS.
++   Off: /var/db/nvmtl-g23-qos-off (read at process start). */
++static dispatch_queue_attr_t g23_attr(dispatch_queue_attr_t base) {
++    static int on = -1; if (on < 0) on = access("/var/db/nvmtl-g23-qos-off", F_OK) != 0;
++    return on ? dispatch_queue_attr_make_with_qos_class(base, QOS_CLASS_USER_INTERACTIVE, 0) : base;
++}
++/* gfx-opt 0023: WindowServer can use the blocking GPU wait too, switched live: /var/db/nvmtl-g23-ws-wake present = on
++   (checked at most once a second; WindowServer is not sandboxed). */
++static int g23_ws_wake(void) {
++    static _Atomic uint64_t next; static _Atomic int v;
++    const uint64_t now = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
++    if (now >= atomic_load(&next)) { atomic_store(&v, access("/var/db/nvmtl-g23-ws-wake", F_OK) == 0); atomic_store(&next, now + 1000000000ull); }
++    return atomic_load(&v);
++}
+ @implementation NVMTLQueueReservation @end
+ @interface NVMTLSubmissionPart : NSObject {
+ @public
+@@ -733,9 +749,11 @@ static unsigned nvmtl_submit_poll_us(void) {
+ // ahead pass itself, so submission order and threading are unchanged. Default OFF (measured: +0.3 ms p50 commit CPU on the committing thread from waking the worker per commit); NVMTL_GSUB_WAKE=1 enables it.
+ static dispatch_semaphore_t gFeedWake;
+ static _Atomic int gFeedWaiting;
+-static int nvmtl_gsub_wake_on(void) { static int v = -1; if (v < 0) { const char *e = getenv("NVMTL_GSUB_WAKE"); v = e && *e ? e[0] == '1' : (access("/var/db/nvmtl-gsub-wake", F_OK) == 0 || g22_wake_default());   /* cpuopt 0019: file switch for A/B */
+-    if (v) gFeedWake = dispatch_semaphore_create(0);
++static int nvmtl_gsub_wake_on0(void) { static int v = -1; if (v < 0) { const char *e = getenv("NVMTL_GSUB_WAKE"); v = e && *e ? e[0] == '1' : (access("/var/db/nvmtl-gsub-wake", F_OK) == 0 || g22_wake_default());   /* cpuopt 0019: file switch for A/B */
++    gFeedWake = dispatch_semaphore_create(0);
+     nvlog("gfx-opt: worker GPU wait %s (NVMTL_GSUB_WAKE=%s)", v ? "blocking + wake-up" : "sliced polling", e ? e : "unset"); } return v; }
++static int nvmtl_gsub_wake_on(void) { static int ws = -1; if (ws < 0) { const char *me = getprogname(); ws = me && !strcmp(me, "WindowServer"); }
++    return nvmtl_gsub_wake_on0() || (ws && g23_ws_wake()); }
+ static void nvmtl_gsub_wake_worker(void) { if (gFeedWake && atomic_load(&gFeedWaiting)) dispatch_semaphore_signal(gFeedWake); }
+ static void nvmtl_gsub_wait_feeding(NVMTLSubmissionPart *part) {
+     const unsigned us = nvmtl_submit_poll_us();
+@@ -746,7 +764,7 @@ static void nvmtl_gsub_wait_feeding(NVMTLSubmissionPart *part) {
+         _Atomic int *fin = calloc(1, sizeof *fin);
+         dispatch_semaphore_t done = dispatch_semaphore_create(0);
+         static dispatch_queue_t waiters; static dispatch_once_t once;
+-        dispatch_once(&once, ^{ waiters = dispatch_queue_create("nvmtl.gpu-wait", DISPATCH_QUEUE_CONCURRENT); });
++        dispatch_once(&once, ^{ waiters = dispatch_queue_create("nvmtl.gpu-wait", g23_attr(DISPATCH_QUEUE_CONCURRENT)); });
+         atomic_store(&gFeedWaiting, 1);
+         dispatch_async(waiters, ^{ (void)nvmtl_vk_inflight_poll(inf, budget); atomic_store(fin, 1);
+                                    dispatch_semaphore_signal(gFeedWake); dispatch_semaphore_signal(done); });
+@@ -898,8 +916,8 @@ - (void)nvmtlSubmitWithEvents {
+             if ([o isKindOfClass:[NVMTLSubmissionPart class]] && ((NVMTLSubmissionPart *)o)->waitEvent) { _scheduleAfterPublish = NO; atomic_fetch_add(&g21_evskip, 1); break; }
+         _g21CommitNs = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
+         if (_surfAll.count) atomic_fetch_add(&g21_surfcbs, 1);
+-        if (_surfAll.count || _present) { _g22Frame = YES; g22_commit(); }
+         nvmtl_surface_register_writes(self);
++        if (_surfAll.count || _present) { _g22Frame = YES; g22_commit(); }
+         if (!nvmtl_pending_buffers) nvmtl_pending_buffers = [NSMutableArray new];
+         [nvmtl_pending_buffers addObject:self];
+         nvmtl_pump_buffers();
+@@ -934,7 +952,7 @@ static void nvmtl_pump_buffers_sync(void) {
+ static void nvmtl_pump_buffers(void) {
+     static dispatch_once_t once; static dispatch_queue_t worker;
+     const BOOL async = nvmtl_async_commit_on();
+-    if (async) dispatch_once(&once, ^{ worker = dispatch_queue_create("nvmtl.execution", DISPATCH_QUEUE_SERIAL); });
++    if (async) dispatch_once(&once, ^{ worker = dispatch_queue_create("nvmtl.execution", g23_attr(DISPATCH_QUEUE_SERIAL)); });
+     if (!async) { nvmtl_vk_clock_refresh(); nvmtl_pump_buffers_sync(); return; }
+     @synchronized ([NVMTLCommandBuffer class]) {
+         if (!nvmtl_pending_buffers.count) return;
