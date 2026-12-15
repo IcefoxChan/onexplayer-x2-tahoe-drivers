@@ -1,0 +1,99 @@
+diff --git a/NVMTLEventSync.m b/NVMTLEventSync.m
+index de72649..ca62841 100644
+--- a/NVMTLEventSync.m
++++ b/NVMTLEventSync.m
+@@ -5,6 +5,25 @@
+  */
+ 
+ @interface NVMTLQueueReservation : NSObject { @public __weak NVMTLCommandBuffer *buffer; } @end
++#include <os/log.h>
++/* gfx-opt 0021 counters: os_log (sandboxed browser GPU processes cannot write nvmtl.log). Read with
++   log show --last 5m --predicate 'eventMessage CONTAINS "nvmtl-g21"' */
++static int g21_after_on;
++static _Atomic unsigned long long g21_ordered, g21_evskip, g21_surfcbs, g21_deferred, g21_defer_ns, g21_defer_max;
++static int nvmtl_g21_on(void) { static int v = -1; if (v < 0) { v = access("/var/db/nvmtl-g21-off", F_OK) != 0; } return v; }
++static void nvmtl_g21_note(uint64_t ns) {
++    atomic_fetch_add(&g21_deferred, 1); atomic_fetch_add(&g21_defer_ns, ns);
++    unsigned long long m = atomic_load(&g21_defer_max); while (ns > m && !atomic_compare_exchange_weak(&g21_defer_max, &m, ns)) {}
++    static _Atomic uint64_t next; const uint64_t now = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
++    uint64_t n = atomic_load(&next);
++    if (now >= n && atomic_compare_exchange_strong(&next, &n, now + 5000000000ull)) {
++        const unsigned long long d = atomic_load(&g21_deferred);
++        os_log(OS_LOG_DEFAULT, "nvmtl-g21 %{public}s: surface CBs %llu, scheduled-after-writes %llu (avg %.2f ms, max %.2f ms), ordered-behind %llu, event-skipped %llu",
++               getprogname() ?: "?", atomic_load(&g21_surfcbs), d, d ? atomic_load(&g21_defer_ns) / 1e6 / d : 0.0,
++               atomic_load(&g21_defer_max) / 1e6, atomic_load(&g21_ordered), atomic_load(&g21_evskip));
++        atomic_store(&g21_defer_max, 0);
++    }
++}
+ @implementation NVMTLQueueReservation @end
+ @interface NVMTLSubmissionPart : NSObject {
+ @public
+@@ -172,6 +191,7 @@ - (void)nvmtlSealPartWithSignal:(id)event value:(uint64_t)value restart:(BOOL)re
+             after = !ws && access("/var/db/nvmtl-sched-after-surf-off", F_OK) != 0
+                     && (gpu || access("/var/db/nvmtl-sched-after-surf-all", F_OK) == 0);
+         }
++        g21_after_on = after;
+         nvlog("gfx-opt 0020: scheduled after surface writes %s (%s)", after ? "ON" : "off", getprogname() ?: "?"); }
+     NVMTLTexture *drawable = _present ? (_present->_parent ?: _present) : nil;
+     for (NVMTLTexture *s in part->surfaces) if (after && s != drawable) _scheduleAfterPublish = YES;
+@@ -253,6 +273,24 @@ - (void)nvmtlDispatchHandlers:(NSArray *)handlers scheduled:(BOOL)scheduled {
+ }
+ - (void)nvmtlMarkScheduled {
+     if (_scheduleAfterPublish) return;
++    /* gfx-opt 0021: Metal schedules a queue's command buffers in order. With 0020 a command buffer that writes a surface
++       reports scheduled only once its writes are done, so a later one on the same queue (often the one the browser calls
++       waitUntilScheduled on) must not report before it: it waits for its own completion instead. Not for one that waits
++       on an event (the app may signal it from the CPU after waitUntilScheduled). */
++    if (g21_after_on && nvmtl_g21_on() && !_g21Final && !_executionDone && _queue) {
++        BOOL hasWait = NO;
++        for (id o in _parts) if ([o isKindOfClass:[NVMTLSubmissionPart class]] && ((NVMTLSubmissionPart *)o)->waitEvent) { hasWait = YES; break; }
++        if (!hasWait) {
++            BOOL earlier = NO;
++            @synchronized ([NVMTLCommandBuffer class]) {
++                for (NVMTLCommandBuffer *o in nvmtl_pending_buffers) {
++                    if (o == self) break;
++                    if (o->_queue == _queue && o->_scheduleAfterPublish && !o->_wasScheduled) { earlier = YES; break; }
++                }
++            }
++            if (earlier) { _scheduleAfterPublish = YES; _g21Ordered = YES; atomic_fetch_add(&g21_ordered, 1); return; }
++        }
++    }
+     [_completionCondition lock];
+     if (!_wasScheduled) {
+         _wasScheduled = YES; _cbstatus = MTLCommandBufferStatusScheduled;
+@@ -271,7 +309,11 @@ - (void)nvmtlCollectDeviceTiming:(nvk_cmdbuf *)commands {
+     }
+ }
+ - (void)nvmtlFinishExecution:(NSError *)error {
+-    if (_scheduleAfterPublish) { _scheduleAfterPublish = NO; [self nvmtlMarkScheduled]; }
++    if (_scheduleAfterPublish) {
++        _scheduleAfterPublish = NO; _g21Final = YES;
++        if (_g21CommitNs) nvmtl_g21_note(clock_gettime_nsec_np(CLOCK_UPTIME_RAW) - _g21CommitNs);
++        [self nvmtlMarkScheduled];
++    }
+     for (NSUInteger i = _nextPart; i < _parts.count; i++) {
+         NVMTLSubmissionPart *p = _parts[i];
+         if (![p isKindOfClass:[NVMTLSubmissionPart class]] || !p->inflight) continue;
+@@ -815,7 +857,9 @@ - (void)nvmtlSubmitWithEvents {
+         /* gfx-opt 0020: a command buffer that waits on an event keeps the old meaning (the app may signal it from the
+            CPU after waitUntilScheduled) */
+         if (_scheduleAfterPublish) for (id o in _parts)
+-            if ([o isKindOfClass:[NVMTLSubmissionPart class]] && ((NVMTLSubmissionPart *)o)->waitEvent) { _scheduleAfterPublish = NO; break; }
++            if ([o isKindOfClass:[NVMTLSubmissionPart class]] && ((NVMTLSubmissionPart *)o)->waitEvent) { _scheduleAfterPublish = NO; atomic_fetch_add(&g21_evskip, 1); break; }
++        _g21CommitNs = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
++        if (_surfAll.count) atomic_fetch_add(&g21_surfcbs, 1);
+         nvmtl_surface_register_writes(self);
+         if (!nvmtl_pending_buffers) nvmtl_pending_buffers = [NSMutableArray new];
+         [nvmtl_pending_buffers addObject:self];
+diff --git a/NVMTLObjects.h b/NVMTLObjects.h
+index 9bff068..ad016d7 100644
+--- a/NVMTLObjects.h
++++ b/NVMTLObjects.h
+@@ -137,6 +137,7 @@ extern id gNVMTLMainDevice;
+   NSCondition *_completionCondition;
+   dispatch_group_t _callbackGroup, _scheduledGroup;
+   BOOL _wasScheduled, _executionDone, _completionReady, _scheduleAfterPublish;
++  uint64_t _g21CommitNs; BOOL _g21Ordered, _g21Final;
+   NSMutableArray *_signals;
+   NSMutableArray *_waits;
+ }
