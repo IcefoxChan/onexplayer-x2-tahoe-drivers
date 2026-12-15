@@ -1,0 +1,1 @@
+set -e; cd ~/sbtest/trace; PH=$1; T=$2; sudo -n nvram meowxe3-vbl-phase-us=$PH; sleep 3; (sudo -n python3 nmxcollect.py $((T+4)) /tmp/ab_$PH.bin >/dev/null &); sleep 1; ./cvdl $T >/dev/null; sleep 4; echo "== phase $PH"; python3 ab.py /tmp/ab_$PH.bin
