@@ -1,0 +1,86 @@
+diff --git a/NVMTLEventSync.m b/NVMTLEventSync.m
+index ca62841..27794f9 100644
+--- a/NVMTLEventSync.m
++++ b/NVMTLEventSync.m
+@@ -24,6 +24,43 @@ static void nvmtl_g21_note(uint64_t ns) {
+         atomic_store(&g21_defer_max, 0);
+     }
+ }
++/* gfx-opt 0022: frame pacing stats. Sandboxed browser GPU processes can neither write nvmtl.log nor os_log, so every 2 s a
++   thread of ours renames itself "nvg22 a/b/c/d/e/f L<avg> M<max>": a..f = commits of frame command buffers (IOSurface
++   writers or presents) whose gap from the previous one was <4, 4-12, 12-25, 25-38, 38-50, >=50 ms; L/M = commit -> done
++   ms. Read from outside with ~/sbtest/cpuopt/g22/g22 <pid> (proc_pidinfo thread names). Off: /var/db/nvmtl-g22-stats-off
++   or /private/tmp/nvmtl-g22-stats-off. */
++#include <pthread.h>
++static _Atomic uint64_t g22_last, g22_h[6], g22_n, g22_lat_ns, g22_lat_max;
++static int g22_stats_on(void) { static int v = -1; if (v < 0) v = access("/var/db/nvmtl-g22-stats-off", F_OK) != 0 && access("/private/tmp/nvmtl-g22-stats-off", F_OK) != 0; return v; }
++static void *g22_thread(void *arg) {
++    char nm[64]; pthread_setname_np("nvg22 -");
++    for (;;) { sleep(2); uint64_t h[6]; for (int i = 0; i < 6; i++) h[i] = atomic_exchange(&g22_h[i], 0);
++        const uint64_t n = atomic_exchange(&g22_n, 0), l = atomic_exchange(&g22_lat_ns, 0), m = atomic_exchange(&g22_lat_max, 0);
++        snprintf(nm, sizeof nm, "nvg22 %llu/%llu/%llu/%llu/%llu/%llu L%.1f M%.1f", h[0], h[1], h[2], h[3], h[4], h[5], n ? l / 1e6 / n : 0.0, m / 1e6);
++        pthread_setname_np(nm); }
++    return NULL;
++}
++static void g22_commit(void) {
++    if (!g22_stats_on()) return;
++    static dispatch_once_t once; dispatch_once(&once, ^{ pthread_t t; if (!pthread_create(&t, NULL, g22_thread, NULL)) pthread_detach(t); });
++    const uint64_t now = clock_gettime_nsec_np(CLOCK_UPTIME_RAW), last = atomic_exchange(&g22_last, now);
++    if (!last) return; const double ms = (now - last) / 1e6;
++    atomic_fetch_add(&g22_h[ms < 4 ? 0 : ms < 12 ? 1 : ms < 25 ? 2 : ms < 38 ? 3 : ms < 50 ? 4 : 5], 1);
++}
++static void g22_done(uint64_t ns) {
++    if (!g22_stats_on()) return;
++    atomic_fetch_add(&g22_n, 1); atomic_fetch_add(&g22_lat_ns, ns);
++    uint64_t m = atomic_load(&g22_lat_max); while (ns > m && !atomic_compare_exchange_weak(&g22_lat_max, &m, ns)) {}
++}
++/* gfx-opt 0022: in a browser GPU process the pump worker waits for the GPU with one blocking wait plus a wake-up
++   (gsub-wake) instead of 1 ms fence-poll slices (each slice = syncobj-wait + device-status ioctl + fstat; Chrome ran
++   ~13.5k fstat/s). Off: /var/db/nvmtl-g22-wake-off or /private/tmp/nvmtl-g22-wake-off (read at process start). */
++static int g22_wake_default(void) {
++    if (access("/var/db/nvmtl-g22-wake-off", F_OK) == 0 || access("/private/tmp/nvmtl-g22-wake-off", F_OK) == 0) return 0;
++    const char *me = getprogname(); if (me && !strcmp(me, "WindowServer")) return 0;
++    for (NSString *arg in [[NSProcessInfo processInfo] arguments]) if ([arg isEqualToString:@"--type=gpu-process"]) return 1;
++    return 0;
++}
+ @implementation NVMTLQueueReservation @end
+ @interface NVMTLSubmissionPart : NSObject {
+ @public
+@@ -347,6 +384,7 @@ - (void)nvmtlFinishExecution:(NSError *)error {
+     _legacyKernelEnd = clock_gettime_nsec_np(CLOCK_UPTIME_RAW) / 1e9;
+     _cbError = error; _cbstatus = error ? MTLCommandBufferStatusError : MTLCommandBufferStatusCompleted;
+     _executionDone = YES;
++    if (_g22Frame && _g21CommitNs) { _g22Frame = NO; g22_done(clock_gettime_nsec_np(CLOCK_UPTIME_RAW) - _g21CommitNs); }
+     [_completionCondition unlock];
+     [_parts removeAllObjects];
+     // A finished command buffer lets go of everything only its GPU work needed: the setBytes ring and the scratch
+@@ -695,7 +733,7 @@ static unsigned nvmtl_submit_poll_us(void) {
+ // ahead pass itself, so submission order and threading are unchanged. Default OFF (measured: +0.3 ms p50 commit CPU on the committing thread from waking the worker per commit); NVMTL_GSUB_WAKE=1 enables it.
+ static dispatch_semaphore_t gFeedWake;
+ static _Atomic int gFeedWaiting;
+-static int nvmtl_gsub_wake_on(void) { static int v = -1; if (v < 0) { const char *e = getenv("NVMTL_GSUB_WAKE"); v = e && *e ? e[0] == '1' : access("/var/db/nvmtl-gsub-wake", F_OK) == 0;   /* cpuopt 0019: file switch for A/B */
++static int nvmtl_gsub_wake_on(void) { static int v = -1; if (v < 0) { const char *e = getenv("NVMTL_GSUB_WAKE"); v = e && *e ? e[0] == '1' : (access("/var/db/nvmtl-gsub-wake", F_OK) == 0 || g22_wake_default());   /* cpuopt 0019: file switch for A/B */
+     if (v) gFeedWake = dispatch_semaphore_create(0);
+     nvlog("gfx-opt: worker GPU wait %s (NVMTL_GSUB_WAKE=%s)", v ? "blocking + wake-up" : "sliced polling", e ? e : "unset"); } return v; }
+ static void nvmtl_gsub_wake_worker(void) { if (gFeedWake && atomic_load(&gFeedWaiting)) dispatch_semaphore_signal(gFeedWake); }
+@@ -860,6 +898,7 @@ - (void)nvmtlSubmitWithEvents {
+             if ([o isKindOfClass:[NVMTLSubmissionPart class]] && ((NVMTLSubmissionPart *)o)->waitEvent) { _scheduleAfterPublish = NO; atomic_fetch_add(&g21_evskip, 1); break; }
+         _g21CommitNs = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
+         if (_surfAll.count) atomic_fetch_add(&g21_surfcbs, 1);
++        if (_surfAll.count || _present) { _g22Frame = YES; g22_commit(); }
+         nvmtl_surface_register_writes(self);
+         if (!nvmtl_pending_buffers) nvmtl_pending_buffers = [NSMutableArray new];
+         [nvmtl_pending_buffers addObject:self];
+diff --git a/NVMTLObjects.h b/NVMTLObjects.h
+index ad016d7..dd64b3f 100644
+--- a/NVMTLObjects.h
++++ b/NVMTLObjects.h
+@@ -137,7 +137,7 @@ extern id gNVMTLMainDevice;
+   NSCondition *_completionCondition;
+   dispatch_group_t _callbackGroup, _scheduledGroup;
+   BOOL _wasScheduled, _executionDone, _completionReady, _scheduleAfterPublish;
+-  uint64_t _g21CommitNs; BOOL _g21Ordered, _g21Final;
++  uint64_t _g21CommitNs; BOOL _g21Ordered, _g21Final, _g22Frame;
+   NSMutableArray *_signals;
+   NSMutableArray *_waits;
+ }
