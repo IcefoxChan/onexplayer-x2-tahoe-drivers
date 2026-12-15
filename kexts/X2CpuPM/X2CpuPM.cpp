@@ -1,5 +1,5 @@
 /*
- * X2CpuPM 0.2: the X2's (Panther Lake, XCPM on a MacBookPro16,2 profile: HWP, EPP 0x80) CPU power knobs without
+ * X2CpuPM 0.3 (inert: knobs ignored, MSR dump of the calling CPU only): the X2's (Panther Lake, XCPM on a MacBookPro16,2 profile: HWP, EPP 0x80) CPU power knobs without
  * OpenCore. debug.x2cpupm_msr: per CPU IA32_PM_ENABLE (0x770), HWP_CAPABILITIES (0x771), HWP_REQUEST (0x774),
  * ENERGY_PERF_BIAS (0x1B0), PERF_STATUS (0x198). debug.x2cpupm_epp / debug.x2cpupm_min: -1 = leave XCPM's value, else a
  * timer (debug.x2cpupm_ms, default 20 ms) puts that EPP / minimum ratio into every CPU's HWP_REQUEST when it differs;
@@ -16,7 +16,7 @@
 #include <kern/thread_call.h>
 #include <sys/sysctl.h>
 #include <mach/mach_types.h>
-extern "C" { void mp_rendezvous_no_intrs(void (*action)(void *), void *arg); int cpu_number(void); }
+extern "C" { int cpu_number(void); boolean_t ml_set_interrupts_enabled(boolean_t); }
 
 static inline uint64_t rdmsr64(uint32_t m) { uint32_t lo, hi; __asm__ volatile("rdmsr" : "=a"(lo), "=d"(hi) : "c"(m)); return ((uint64_t)hi << 32) | lo; }
 static inline void wrmsr64(uint32_t m, uint64_t v) { __asm__ volatile("wrmsr" :: "c"(m), "a"((uint32_t)v), "d"((uint32_t)(v >> 32))); }
@@ -56,15 +56,16 @@ static void tick(thread_call_param_t, thread_call_param_t) {
     if (g_stopping || g_off) return;
     if (g_epp < 0 && g_min <= 0 && g_des < 0) return;           /* nothing to hold: the timer stops until a knob is set */
     OSIncrementAtomic(&g_ticks);
-    mp_rendezvous_no_intrs(enforceAction, nullptr);
+    /* 0.3: no cross-CPU calls at all (0.2's 50 Hz mp_rendezvous_no_intrs hung the X2: NMIPI spinlock timeout) */
     uint64_t d; clock_interval_to_deadline(g_ms > 0 ? g_ms : 20, kMillisecondScale, &d);
     thread_call_enter_delayed(g_tc, d);
 }
-static void kick() { if (g_tc && !g_off && (g_epp >= 0 || g_min > 0 || g_des >= 0)) thread_call_enter(g_tc); }
+static void kick() { return;
+ if (g_tc && !g_off && (g_epp >= 0 || g_min > 0 || g_des >= 0)) thread_call_enter(g_tc); }
 
 static int sysMsr(struct sysctl_oid *, void *, int, struct sysctl_req *req) {
     bzero(g_rows, sizeof(g_rows));
-    mp_rendezvous_no_intrs(readAction, nullptr);
+    { boolean_t e = ml_set_interrupts_enabled(FALSE); readAction(nullptr); ml_set_interrupts_enabled(e); }   /* 0.3: this CPU only */
     return SYSCTL_OUT(req, g_rows, sizeof(g_rows));
 }
 static int sysKnob(struct sysctl_oid *oidp, void *arg1, int, struct sysctl_req *req) {
@@ -123,7 +124,7 @@ public:
         sysctl_register_oid(&sysctl__debug_x2cpupm_ms);
         sysctl_register_oid(&sysctl__debug_x2cpupm_stats);
         g_tc = thread_call_allocate(tick, nullptr);
-        IOLog("X2CpuPM 0.2: HWP %s at start, epp %d, min %d, des %d, every %d ms%s\n", g_hwp ? "on" : "off", g_epp, g_min, g_des, g_ms, g_off ? " (x2cpupm-off=1: inactive)" : "");
+        IOLog("X2CpuPM 0.3 (inert): HWP %s at start, epp %d, min %d, des %d, every %d ms%s\n", g_hwp ? "on" : "off", g_epp, g_min, g_des, g_ms, g_off ? " (x2cpupm-off=1: inactive)" : "");
         kick();
         registerService();
         return true;

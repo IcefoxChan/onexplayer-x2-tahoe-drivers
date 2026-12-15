@@ -7,8 +7,8 @@
 <key>CFBundleInfoDictionaryVersion</key><string>6.0</string>
 <key>CFBundleName</key><string>X2CpuPM</string>
 <key>CFBundlePackageType</key><string>KEXT</string>
-<key>CFBundleShortVersionString</key><string>0.2.0</string>
-<key>CFBundleVersion</key><string>0.2.0</string>
+<key>CFBundleShortVersionString</key><string>0.3.0</string>
+<key>CFBundleVersion</key><string>0.3.0</string>
 <key>IOKitPersonalities</key><dict><key>X2CpuPM</key><dict>
 <key>CFBundleIdentifier</key><string>com.x2.X2CpuPM</string>
 <key>IOClass</key><string>X2CpuPM</string>
