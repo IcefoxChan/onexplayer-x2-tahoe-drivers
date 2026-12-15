@@ -1,0 +1,87 @@
+--- src-as/kexts/NVRM/accel/nvrm-accel.cpp	2026-12-14 12:17:03
++++ src-fl/kexts/NVRM/accel/nvrm-accel.cpp	2026-12-14 21:13:55
+@@ -2991,7 +2991,7 @@
+ static SInt64 gCntGpuRotFlips, gCntGpuRotNoComp, gCntGpuRotStale, gCntGpuRotRefused, gCntGpuRotLookups, gCntGpuRotLookupFail,
+               gCntGpuRotFlushUs, gCntGpuRotFlipUs;
+ static unsigned gGpuRotLogs;
+-struct NmxRotComp { unsigned id; IOSurface *s; IOMemoryDescriptor *md; IOMemoryMap *map; uint64_t used; };
++struct NmxRotComp { unsigned id; IOSurface *s; IOMemoryDescriptor *md; IOMemoryMap *map; uint64_t used; unsigned flushed; };
+ static constexpr unsigned kNmxRotComp = 8;
+ static NmxRotComp gNmxRotComp[kNmxRotComp];
+ static unsigned gNmxRotPanel[4];
+@@ -3004,13 +3004,34 @@
+     if (!gNmxGpuRot) { strlcpy(gNmxGpuRotInfo, "v1 0", sizeof gNmxGpuRotInfo); return; }
+     snprintf(gNmxGpuRotInfo, sizeof gNmxGpuRotInfo, "v1 1 %u %u %u %u %u %u %u %u %u %u", gNmxRotFront, gNmxRotGeom[0], gNmxRotGeom[1],
+              gNmxRotGeom[2], gNmxRotGeom[3], gNmxRotGeom[4], gNmxRotPanel[0], gNmxRotPanel[1], gNmxRotPanel[2], gNmxRotPanel[3]);
++}
++static int gNmxGpuRotFlushAlways = 0;   // 1.0.25
++static int gNmxGpuRotVerify = 0;        // 1.0.25: frames left to verify
++static SInt64 gCntGpuRotVerified, gCntGpuRotVerifyBad, gCntGpuRotVerifyRows;
++static void nmxGpuRotVerifyComp(NmxRotComp *c, unsigned h, unsigned pitch)
++{
++    gNmxGpuRotVerify--;
++    IOMemoryMap *uc = c->md->map(kIOMapReadOnly | kIOMapInhibitCache);
++    if (!uc) { OSAddAtomic64(1000000, &gCntGpuRotVerifyBad); return; }
++    const volatile uint64_t *u = (const volatile uint64_t *)uc->getVirtualAddress();
++    const volatile uint64_t *w = (const volatile uint64_t *)c->map->getVirtualAddress();
++    SInt64 bad = 0, rows = 0;
++    for (unsigned y = 0; y < h; y += 8) {
++        const unsigned off = (y * pitch) / 8, n = pitch / 8;
++        bool rowbad = false;
++        for (unsigned i = 0; i < n; i++) if (u[off + i] != w[off + i]) { rowbad = true; break; }
++        rows++; if (rowbad) bad++;
++    }
++    uc->release();
++    OSAddAtomic64(1, &gCntGpuRotVerified); OSAddAtomic64(rows, &gCntGpuRotVerifyRows); OSAddAtomic64(bad, &gCntGpuRotVerifyBad);
++    if (bad && gGpuRotLogs++ < 8) ALOG("gpurot: verify companion 0x%x: %lld of %lld rows differ uncached vs cached", c->id, (long long)bad, (long long)rows);
+ }
+ static void nmxGpuRotDropComp(NmxRotComp *c)
+ {
+     if (c->map) c->map->release();
+     if (c->md) { c->md->complete(); c->md->release(); }
+     if (c->s) ((OSObject *)c->s)->release();
+-    c->id = 0; c->s = nullptr; c->md = nullptr; c->map = nullptr; c->used = 0;
++    c->id = 0; c->s = nullptr; c->md = nullptr; c->map = nullptr; c->used = 0; c->flushed = 0;
+ }
+ static void nmxGpuRotReset(void)
+ {
+@@ -3237,7 +3258,15 @@
+     const unsigned w = (unsigned)c->s->getWidth(), h = (unsigned)c->s->getHeight(), pitch = (unsigned)c->s->getBytesPerRow();
+     const uint64_t t0 = mach_absolute_time();
+     // display reads through an uncached PAT: the GPU's writes must leave the LLC first (as for every direct flip)
+-    if (gNmxDirectFlush) nmxFlushLines((const volatile void *)c->map->getVirtualAddress(), (unsigned long long)h * pitch);
++    /* 1.0.25 gpurot-noflush: on this part the GPU's writes reach memory at the end of the batch (its L3 is flushed; the
++       CPU caches are not in the GPU's write path), so a full CLFLUSHOPT of the 16 MB companion (~1.2 ms CPU a frame) only
++       matters for lines the CPU itself dirtied (the zero-fill when the surface was made). Each companion is flushed on its
++       first 2 flips, then not. debug.nmxaccel_gpurot_flush_always=1 (or boot-arg meowxe3-gpurot-flush=1) flushes every
++       frame as before. debug.nmxaccel_gpurot_verify=N compares the next N unflushed frames read through an uncached
++       mapping (what the display reads) with the cached view, every 8th row; mismatching rows count in gpurot_verify_bad. */
++    const bool doFlush = gNmxDirectFlush && (gNmxGpuRotFlushAlways || c->flushed < 2);
++    if (doFlush) { nmxFlushLines((const volatile void *)c->map->getVirtualAddress(), (unsigned long long)h * pitch); c->flushed++; }
++    else if (gNmxGpuRotVerify > 0) nmxGpuRotVerifyComp(c, h, pitch);
+     const uint64_t t1 = mach_absolute_time();
+     struct NMXScanoutSurface q;
+     for (unsigned i = 0; i < sizeof q; i++) ((volatile unsigned char *)&q)[i] = 0;
+@@ -4547,6 +4576,11 @@
+ NVACCEL_CNT(nmxaccel_gpu_rotate_lookups,  gCntGpuRotLookups,   "gfx-gpurot: companion surface lookups");
+ NVACCEL_CNT(nmxaccel_gpu_rotate_lookup_fail, gCntGpuRotLookupFail, "gfx-gpurot: companion lookups that failed");
+ NVACCEL_CNT(nmxaccel_gpu_rotate_flush_us, gCntGpuRotFlushUs,   "gfx-gpurot: total microseconds flushing companions");
++SYSCTL_INT(_debug, OID_AUTO, nmxaccel_gpurot_flush_always, CTLFLAG_RW | CTLFLAG_LOCKED, &gNmxGpuRotFlushAlways, 0, "1.0.25: 1 = flush every companion flip (old), 0 = first 2 per companion");
++SYSCTL_INT(_debug, OID_AUTO, nmxaccel_gpurot_verify, CTLFLAG_RW | CTLFLAG_LOCKED, &gNmxGpuRotVerify, 0, "1.0.25: verify the next N unflushed companion flips (uncached vs cached)");
++NVACCEL_CNT(nmxaccel_gpurot_verified,    gCntGpuRotVerified,   "1.0.25: companion frames verified");
++NVACCEL_CNT(nmxaccel_gpurot_verify_rows, gCntGpuRotVerifyRows, "1.0.25: rows compared");
++NVACCEL_CNT(nmxaccel_gpurot_verify_bad,  gCntGpuRotVerifyBad,  "1.0.25: rows that differed (display would show stale pixels)");
+ NVACCEL_CNT(nmxaccel_gpu_rotate_flip_us,  gCntGpuRotFlipUs,    "gfx-gpurot: total microseconds in companion flips (commit, vblank)");
+ static void nmxScanInstallSysctls(void)
+ {
+@@ -4560,6 +4594,10 @@
+         sysctl_register_oid(&sysctl__debug_nmxaccel_gpu_rotate_stale); sysctl_register_oid(&sysctl__debug_nmxaccel_gpu_rotate_refused);
+         sysctl_register_oid(&sysctl__debug_nmxaccel_gpu_rotate_lookups); sysctl_register_oid(&sysctl__debug_nmxaccel_gpu_rotate_lookup_fail);
+         sysctl_register_oid(&sysctl__debug_nmxaccel_gpu_rotate_flush_us); sysctl_register_oid(&sysctl__debug_nmxaccel_gpu_rotate_flip_us);
++        { int fa = 0; if (PE_parse_boot_argn("meowxe3-gpurot-flush", &fa, sizeof fa)) gNmxGpuRotFlushAlways = fa == 1; }
++        sysctl_register_oid(&sysctl__debug_nmxaccel_gpurot_flush_always); sysctl_register_oid(&sysctl__debug_nmxaccel_gpurot_verify);
++        sysctl_register_oid(&sysctl__debug_nmxaccel_gpurot_verified); sysctl_register_oid(&sysctl__debug_nmxaccel_gpurot_verify_rows);
++        sysctl_register_oid(&sysctl__debug_nmxaccel_gpurot_verify_bad);
+         nmxGfxRegister();   // 1.0.24
+         ALOG("gpurot: GPU-rotated scan-out %s (meowxe3-gpu-rotate / debug.nmxaccel_gpu_rotate)", gNmxGpuRot ? "ON" : "off");
+     }
