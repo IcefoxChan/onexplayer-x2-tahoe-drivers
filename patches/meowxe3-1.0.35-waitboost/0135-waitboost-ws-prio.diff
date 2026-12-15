@@ -1,0 +1,254 @@
+--- a/linux-6.14/drivers/gpu/drm/drm_syncobj.c
++++ b/linux-6.14/drivers/gpu/drm/drm_syncobj.c
+@@ -232,11 +232,9 @@
+ 	u32 flags;
+ };
+ 
+-#if (__FreeBSD_version >= 1500508 && __FreeBSD_version < 1600000) || __FreeBSD_version >= 1600011
+ static void
+ syncobj_eventfd_entry_func(struct drm_syncobj *syncobj,
+ 			   struct syncobj_eventfd_entry *entry);
+-#endif
+ 
+ /**
+  * drm_syncobj_find - lookup and reference a sync object.
+@@ -300,7 +298,6 @@
+ 	spin_unlock(&syncobj->lock);
+ }
+ 
+-#if (__FreeBSD_version >= 1500508 && __FreeBSD_version < 1600000) || __FreeBSD_version >= 1600011
+ static void
+ syncobj_eventfd_entry_free(struct syncobj_eventfd_entry *entry)
+ {
+@@ -322,7 +319,6 @@
+ 	syncobj_eventfd_entry_func(syncobj, entry);
+ 	spin_unlock(&syncobj->lock);
+ }
+-#endif
+ 
+ /**
+  * drm_syncobj_add_point - add new timeline point to the syncobj
+@@ -355,10 +351,8 @@
+ 
+ 	list_for_each_entry_safe(wait_cur, wait_tmp, &syncobj->cb_list, node)
+ 		syncobj_wait_syncobj_func(syncobj, wait_cur);
+-#if (__FreeBSD_version >= 1500508 && __FreeBSD_version < 1600000) || __FreeBSD_version >= 1600011
+ 	list_for_each_entry_safe(ev_fd_cur, ev_fd_tmp, &syncobj->ev_fd_list, node)
+ 		syncobj_eventfd_entry_func(syncobj, ev_fd_cur);
+-#endif
+ 	spin_unlock(&syncobj->lock);
+ 
+ 	/* Walk the chain once to trigger garbage collection */
+@@ -393,10 +387,8 @@
+ 	if (fence != old_fence) {
+ 		list_for_each_entry_safe(wait_cur, wait_tmp, &syncobj->cb_list, node)
+ 			syncobj_wait_syncobj_func(syncobj, wait_cur);
+-#if (__FreeBSD_version >= 1500508 && __FreeBSD_version < 1600000) || __FreeBSD_version >= 1600011
+ 		list_for_each_entry_safe(ev_fd_cur, ev_fd_tmp, &syncobj->ev_fd_list, node)
+ 			syncobj_eventfd_entry_func(syncobj, ev_fd_cur);
+-#endif
+ 	}
+ 
+ 	spin_unlock(&syncobj->lock);
+@@ -539,10 +531,8 @@
+ 
+ 	drm_syncobj_replace_fence(syncobj, NULL);
+ 
+-#if (__FreeBSD_version >= 1500508 && __FreeBSD_version < 1600000) || __FreeBSD_version >= 1600011
+ 	list_for_each_entry_safe(ev_fd_cur, ev_fd_tmp, &syncobj->ev_fd_list, node)
+ 		syncobj_eventfd_entry_free(ev_fd_cur);
+-#endif
+ 
+ 	kfree(syncobj);
+ }
+@@ -572,9 +562,7 @@
+ 
+ 	kref_init(&syncobj->refcount);
+ 	INIT_LIST_HEAD(&syncobj->cb_list);
+-#if (__FreeBSD_version >= 1500508 && __FreeBSD_version < 1600000) || __FreeBSD_version >= 1600011
+ 	INIT_LIST_HEAD(&syncobj->ev_fd_list);
+-#endif
+ 	spin_lock_init(&syncobj->lock);
+ 
+ 	if (flags & DRM_SYNCOBJ_CREATE_SIGNALED) {
+@@ -815,11 +803,7 @@
+ void
+ drm_syncobj_open(struct drm_file *file_private)
+ {
+-#ifdef __linux__
+ 	idr_init_base(&file_private->syncobj_idr, 1);
+-#elif defined(__FreeBSD__)
+-	idr_init(&file_private->syncobj_idr);
+-#endif
+ 	spin_lock_init(&file_private->syncobj_table_lock);
+ }
+ 
+@@ -1417,7 +1401,6 @@
+ 	return ret;
+ }
+ 
+-#if (__FreeBSD_version >= 1500508 && __FreeBSD_version < 1600000) || __FreeBSD_version >= 1600011
+ static void syncobj_eventfd_entry_fence_func(struct dma_fence *fence,
+ 					     struct dma_fence_cb *cb)
+ {
+@@ -1520,7 +1503,6 @@
+ 	drm_syncobj_put(syncobj);
+ 	return ret;
+ }
+-#endif
+ 
+ int
+ drm_syncobj_reset_ioctl(struct drm_device *dev, void *data,
+--- a/xkpi/xnu/nmx_kext.cpp
++++ b/xkpi/xnu/nmx_kext.cpp
+@@ -239,11 +239,19 @@
+     return IOService::probe(provider, score);
+ }
+ 
++static IOService *gNmxGpuSvc;    /* 1.0.35: where waitboost publishes its counters */
++extern "C" void nmx_xnu_publish_u64(const char *key, uint64_t v)
++{
++    IOService *s = gNmxGpuSvc;
++    if (s != nullptr && key != nullptr)
++        s->setProperty(key, (unsigned long long)v, 64);
++}
+ bool NMXGPU::start(IOService *provider)
+ {
+     IOPCIDevice *pci = OSDynamicCast(IOPCIDevice, provider);
+     if (pci == nullptr || g_lock == nullptr || !IOService::start(provider))
+         return false;
++    if (gNmxGpuSvc == nullptr) gNmxGpuSvc = this;
+     IOLockLock(g_lock);
+     if (!g_started) {
+         int err = nmx_port_start();
+--- a/xkpi/bsdcompat/src/nmx_misc.c
++++ b/xkpi/bsdcompat/src/nmx_misc.c
+@@ -454,6 +454,10 @@
+ 
+ int priv_check(struct thread *td, int priv)
+ {
++    /* 1.0.35: xe's CAP_SYS_NICE (PRIV_SCHED_SETPRIORITY: high-priority exec queues, longer timeslices) also for
++       WindowServer (_windowserver, uid 88), as macOS gives the compositor priority on the GPU */
++    if (priv == PRIV_SCHED_SETPRIORITY && kauth_cred_getuid(kauth_cred_get()) == 88)
++        return 0;
+     return kauth_cred_issuser(kauth_cred_get()) ? 0 : EPERM;
+ }
+ 
+--- a/xkpi/override/xe/nmx_xe_module.c
++++ b/xkpi/override/xe/nmx_xe_module.c
+@@ -57,6 +57,81 @@
+  */
+ #define kNmxMinFreqDefault 1500u
+ static int nmx_xe_minfreq_done;
++
++/*
++ * MeowXE3 1.0.35 waitboost, after i915's waitboost (intel_rps_boost / SLPC boost): compositing is bursty, so GuC SLPC
++ * never raises the clock above the minimum for it. While at least one client blocks in DRM_IOCTL_SYNCOBJ_(TIMELINE_)WAIT
++ * on a fence that has not signalled, the SLPC minimum goes to RP0 (one H2G request from a work item, as xe's sysfs
++ * min_freq); when the last waiter leaves, it goes back to the floor after meowxe3-waitboost-ms (default 40 ms: longer
++ * than a 30 fps frame, so steady playback stays boosted instead of costing two H2G requests per frame). RC6 still
++ * powers the GT down when idle. NVRAM meowxe3-waitboost=2 turns it off (re-read about once a second, so it switches
++ * live). Counters: IORegistry properties MeowXE3WaitBoost* on the GPU service (ioreg -c NMXGPU).
++ */
++extern int (*nmx_waitboost_get_hook)(void);
++extern void (*nmx_waitboost_put_hook)(void);
++void nmx_xnu_publish_u64(const char *key, uint64_t v);   /* xnu/nmx_kext.cpp */
++static struct xe_guc_pc *volatile nmx_wb_pc;
++static struct xe_device *nmx_wb_xe;
++static uint32_t nmx_wb_floor, nmx_wb_rp0;
++static atomic_t nmx_wb_waiters;
++static volatile int nmx_wb_on = 1, nmx_wb_boosted;
++static unsigned nmx_wb_hyst_ms = 40;
++static uint64_t nmx_wb_boosts, nmx_wb_gets, nmx_wb_errs, nmx_wb_ns, nmx_wb_t0, nmx_wb_cfg_ns, nmx_wb_pub_ns;
++static struct delayed_work nmx_wb_work;
++static int nmx_wb_ready;
++static void nmx_wb_fn(struct work_struct *w)
++{
++    struct xe_guc_pc *pc = nmx_wb_pc;
++    const uint64_t now = (uint64_t)ktime_get_ns();
++    if (pc == NULL)
++        return;
++    if (now - nmx_wb_cfg_ns > 1000000000ull) {
++        nmx_wb_cfg_ns = now;
++        nmx_wb_on = nmx_xnu_nvram_int("meowxe3-waitboost") != 2;
++        const int ms = nmx_xnu_nvram_int("meowxe3-waitboost-ms");
++        nmx_wb_hyst_ms = ms >= 5 && ms <= 1000 ? (unsigned)ms : 40;
++    }
++    const int want = nmx_wb_on && atomic_read(&nmx_wb_waiters) > 0;
++    if (want != nmx_wb_boosted) {
++        xe_pm_runtime_get(nmx_wb_xe);
++        const int err = xe_guc_pc_set_min_freq(pc, want ? nmx_wb_rp0 : nmx_wb_floor);
++        xe_pm_runtime_put(nmx_wb_xe);
++        if (err) {
++            nmx_wb_errs++;
++            if (nmx_wb_errs <= 4)
++                printf("MeowXE3 GPU: waitboost %s failed (%d)\n", want ? "raise" : "release", err);
++        } else {
++            nmx_wb_boosted = want;
++            if (want) { nmx_wb_boosts++; nmx_wb_t0 = now; }
++            else nmx_wb_ns += now - nmx_wb_t0;
++            if (nmx_wb_boosts == 1 && want)
++                printf("MeowXE3 GPU: waitboost on (floor %u MHz, boost %u MHz, release after %u ms)\n", nmx_wb_floor, nmx_wb_rp0, nmx_wb_hyst_ms);
++        }
++    }
++    if (now - nmx_wb_pub_ns > 500000000ull) {
++        nmx_wb_pub_ns = now;
++        nmx_xnu_publish_u64("MeowXE3WaitBoostOn", (uint64_t)nmx_wb_on);
++        nmx_xnu_publish_u64("MeowXE3WaitBoosts", nmx_wb_boosts);
++        nmx_xnu_publish_u64("MeowXE3WaitBoostWaits", nmx_wb_gets);
++        nmx_xnu_publish_u64("MeowXE3WaitBoostMs", (nmx_wb_ns + (nmx_wb_boosted ? now - nmx_wb_t0 : 0)) / 1000000);
++        nmx_xnu_publish_u64("MeowXE3WaitBoostErrors", nmx_wb_errs);
++        nmx_xnu_publish_u64("MeowXE3WaitBoostActive", (uint64_t)nmx_wb_boosted);
++    }
++}
++static int nmx_wb_get(void)
++{
++    if (!nmx_wb_ready || nmx_wb_pc == NULL || !nmx_wb_on)
++        return 0;
++    nmx_wb_gets++;
++    if (atomic_inc_return(&nmx_wb_waiters) == 1 && !nmx_wb_boosted)
++        mod_delayed_work(system_highpri_wq, &nmx_wb_work, 0);
++    return 1;
++}
++static void nmx_wb_put(void)
++{
++    if (atomic_dec_return(&nmx_wb_waiters) == 0)
++        mod_delayed_work(system_highpri_wq, &nmx_wb_work, msecs_to_jiffies(nmx_wb_hyst_ms));
++}
+ static void nmx_xe_apply_minfreq(struct xe_guc_pc *pc)
+ {
+     if (nmx_xe_minfreq_done)
+@@ -78,6 +153,13 @@
+         return;     /* GuC PC not ready (start or reset): next report */
+     nmx_xe_minfreq_done = 1;
+     printf("MeowXE3 GPU: minimum clock %u MHz (RPn %u, RP0 %u; meowxe3-gpu-minfreq %d): %d\n", want, rpn, rp0, nv, err);
++    if (!err && rp0 > want) {    /* 1.0.35 waitboost: floor and boost clocks known now */
++        nmx_wb_floor = want; nmx_wb_rp0 = rp0;
++        nmx_wb_on = nmx_xnu_nvram_int("meowxe3-waitboost") != 2;
++        wmb();
++        nmx_wb_pc = pc;
++        printf("MeowXE3 GPU: waitboost %s (meowxe3-waitboost=2 turns it off)\n", nmx_wb_on ? "armed" : "off");
++    }
+ }
+ 
+ /* MeowXE3: the render GT's clock as the GuC reports it (MHz), for the 5-second report (as xe's sysfs freq0/ files). */
+@@ -92,6 +174,7 @@
+     struct xe_guc_pc *pc = &gt->uc.guc.pc;
+     memset(freq, 0, sizeof(uint32_t) * 7);
+     xe_pm_runtime_get(xe);
++    nmx_wb_xe = xe;
+     nmx_xe_apply_minfreq(pc);
+     freq[0] = xe_guc_pc_get_act_freq(pc);
+     xe_guc_pc_get_cur_freq(pc, &freq[1]);
+@@ -306,6 +389,11 @@
+     nmx_xe_backlight_hook = nmx_xe_backlight;
+     nmx_xe_gpufreq_hook = nmx_xe_gpufreq;
+     nmx_xe_gpusample_hook = nmx_xe_gpusample;
++    INIT_DELAYED_WORK(&nmx_wb_work, nmx_wb_fn);      /* 1.0.35 waitboost */
++    atomic_set(&nmx_wb_waiters, 0);
++    nmx_wb_ready = 1;
++    nmx_waitboost_get_hook = nmx_wb_get;
++    nmx_waitboost_put_hook = nmx_wb_put;
+ 	for (nmx_xe_done = 0; nmx_xe_done < (int)ARRAY_SIZE(nmx_xe_steps); nmx_xe_done++) {
+ 		int err = nmx_xe_steps[nmx_xe_done].init();
+ 		if (err) {

@@ -1,0 +1,25 @@
+diff --git a/nvmtl_vk.c b/nvmtl_vk.c
+index 5a770cd..df340b6 100644
+--- a/nvmtl_vk.c
++++ b/nvmtl_vk.c
+@@ -1095,7 +1095,19 @@ static int nvmtl_vk_initialize(void)
+     nvlog("vk: tessellation %s, vertex-stage stores %s", g_tess ? "AVAILABLE" : "ABSENT", supported.vertexPipelineStoresAndAtomics ? "on" : "off");
+     VkDeviceCreateInfo dci = { VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO, g_dyn3 ? (const void *)&dyn3 : (const void *)&v11, 0,
+                                1, &qci, 0, NULL, next, next ? exts : NULL, &enabled };
+-    VKCK(pvkCreateDevice(g_pdev, &dci, NULL, &g_dev), "vkCreateDevice");
++    /* gfx-opt 0025: WindowServer asks for a high-priority GPU queue (VK_KHR_global_priority, ANV -> xe exec queue
++       priority HIGH; MeowXE3 1.0.35 lets _windowserver have it), as macOS gives the compositor GPU priority: its frames
++       are not queued behind a browser's or a decoder's work. Not permitted -> created again at normal priority.
++       Off: /var/db/nvmtl-g25-prio-off (process start). */
++    VkDeviceQueueGlobalPriorityCreateInfoKHR g25gp = { VK_STRUCTURE_TYPE_DEVICE_QUEUE_GLOBAL_PRIORITY_CREATE_INFO_KHR, NULL, VK_QUEUE_GLOBAL_PRIORITY_HIGH_KHR };
++    { const char *me = getprogname();
++      if (me && !strcmp(me, "WindowServer") && access("/var/db/nvmtl-g25-prio-off", F_OK) != 0) qci.pNext = &g25gp; }
++    VkResult g25r = pvkCreateDevice(g_pdev, &dci, NULL, &g_dev);
++    if (qci.pNext) {
++        nvlog("vk: gfx-opt 0025: high-priority queue %s (%d)", g25r == VK_SUCCESS ? "ON" : "refused - normal priority", g25r);
++        if (g25r != VK_SUCCESS) { qci.pNext = NULL; g25r = pvkCreateDevice(g_pdev, &dci, NULL, &g_dev); }
++    }
++    VKCK(g25r, "vkCreateDevice");
+     DEVICE_FNS(LOAD_D)
+     nvmtl_pcache_init();   /* gfx-opt 0007 */
+     if (g_pstat) { p_pstat_props = (PFN_vkGetPipelineExecutablePropertiesKHR)pvkGetDeviceProcAddr(g_dev, "vkGetPipelineExecutablePropertiesKHR");
