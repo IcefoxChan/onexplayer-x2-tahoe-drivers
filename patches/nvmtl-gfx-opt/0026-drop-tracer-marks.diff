@@ -1,0 +1,33 @@
+diff --git a/NVMTLEventSync.m b/NVMTLEventSync.m
+index b3d2567..1dcbbb5 100644
+--- a/NVMTLEventSync.m
++++ b/NVMTLEventSync.m
+@@ -43,7 +43,20 @@ static void nvmtl_g21_note(uint64_t ns) {
+         pthread_setname_np(nm); }
+     return NULL;
+ }
++/* gfx-opt 0026: drop tracer marks. Every frame command buffer commit (30) and completion (31, a = commit -> done ns) is
++   written to the MeowXE3 drop tracer (debug.nmxtrace_mark, NMXAccel >= 1.0.26), so a dropped frame shows when this
++   process committed and when it saw the GPU finish. A refused write (sandbox, older kext) turns it off for the process.
++   Off: /var/db/nvmtl-g26-mark-off (process start). */
++static int g26_on = -1;
++static void g26_mark(unsigned k, uint64_t v) {
++    if (g26_on == 0) return;
++    if (g26_on < 0) g26_on = access("/var/db/nvmtl-g26-mark-off", F_OK) != 0;
++    if (!g26_on) return;
++    long long x = (long long)(((uint64_t)k << 56) | (v & 0x00ffffffffffffffull));
++    if (sysctlbyname("debug.nmxtrace_mark", NULL, NULL, &x, sizeof x) != 0) g26_on = 0;
++}
+ static void g22_commit(void) {
++    g26_mark(0, 0);
+     if (!g22_stats_on()) return;
+     static dispatch_once_t once; dispatch_once(&once, ^{ pthread_t t; if (!pthread_create(&t, NULL, g22_thread, NULL)) pthread_detach(t); });
+     const uint64_t now = clock_gettime_nsec_np(CLOCK_UPTIME_RAW), last = atomic_exchange(&g22_last, now);
+@@ -51,6 +64,7 @@ static void g22_commit(void) {
+     atomic_fetch_add(&g22_h[ms < 4 ? 0 : ms < 12 ? 1 : ms < 25 ? 2 : ms < 38 ? 3 : ms < 50 ? 4 : 5], 1);
+ }
+ static void g22_done(uint64_t ns) {
++    g26_mark(1, ns);
+     if (!g22_stats_on()) return;
+     atomic_fetch_add(&g22_n, 1); atomic_fetch_add(&g22_lat_ns, ns);
+     uint64_t m = atomic_load(&g22_lat_max); while (ns > m && !atomic_compare_exchange_weak(&g22_lat_max, &m, ns)) {}

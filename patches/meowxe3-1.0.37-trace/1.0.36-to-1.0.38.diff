@@ -1,0 +1,383 @@
+--- a/xkpi/xnu/nmx_kext.cpp
++++ b/xkpi/xnu/nmx_kext.cpp
+@@ -23,6 +23,8 @@
+ #include <mach/kmod.h>
+ #include <pexpert/pexpert.h>
+ #include <kern/thread.h>
++#include <kern/clock.h>
++#include <sys/proc.h>
+ #include "nmx_port.h"
+ #include "nmx_xnu.h"
+ 
+@@ -239,6 +241,88 @@
+     return IOService::probe(provider, score);
+ }
+ 
++/*
++ * MeowXE3 1.0.37 drop tracer: every stage of a frame writes a 32-byte record (mach time = ns, type, pid, a, b, the GT
++ * clock of the last 10 ms sample, waitboost state) into a 16384-entry ring, lock-free. When a panel (pipe 0) flip
++ * completes more than 40 ms after the previous one while the last 16 flip gaps had a median of 14-36 ms (30/60 fps
++ * content), the 1024 records before it are copied into one of 16 drop slots. Read through NMXAccel 1.0.26
++ * (debug.nmxtrace_ring / debug.nmxtrace_drops, platform function nmxTraceRead); off: debug.nmxtrace=0.
++ * Types: 1 exec (sched job pushed: a = fence ctx<<32|seqno), 2 job fence signalled (a = ctx<<32|seqno), 3 syncobj wait
++ * begins on an unsignalled fence (a = ctx<<32|seqno, b = count), 4 wait ends (a = ns from the fence callback to the
++ * waiter running, b = wait us), 5 vblank (b = pipe), 6 flip done (b = pipe), 7/8 async flip start / queued (a = ns
++ * waited for the previous flip, b = submit us, bit 31 error), 9 GuC min/max set (a = min, b = max), 10 boost (a = min,
++ * b = on), 11 AGPM setAttribute (a = attr, b = value), 12 drop (a = gap ns, b = slot), 20-29 NMXAccel, 30-39 marks.
++ */
++struct NmxTrEv { uint64_t t; uint32_t type, pid; uint64_t a; uint32_t b; uint16_t mhz; uint8_t wb, rsv; };
++#define NMX_TR_N 16384u
++#define NMX_TR_SLOTS 16u
++#define NMX_TR_SEV 1024u
++struct NmxTrSlot { uint64_t t, gap, idx; uint32_t n, seq; NmxTrEv ev[NMX_TR_SEV]; };
++struct NmxTrHdr { uint32_t magic, version, n, slots, sev, on; uint64_t idx, drops, now; };
++static NmxTrEv gNmxTr[NMX_TR_N];
++static NmxTrSlot gNmxTrSlot[NMX_TR_SLOTS];
++static volatile uint64_t gNmxTrIdx, gNmxTrDrops;
++extern "C" { volatile int nmx_tr_on = 1; volatile uint32_t nmx_tr_mhz = 0, nmx_tr_wb = 0; }
++extern "C" unsigned long long nmx_tr_now(void) { return mach_absolute_time(); }
++extern "C" void nmx_tr(unsigned int type, unsigned long long a, unsigned int b)
++{
++    if (!nmx_tr_on) return;
++    const uint64_t i = __atomic_fetch_add(&gNmxTrIdx, 1, __ATOMIC_RELAXED);
++    NmxTrEv *e = &gNmxTr[i & (NMX_TR_N - 1)];
++    __atomic_store_n(&e->type, 0u, __ATOMIC_RELAXED);
++    e->t = mach_absolute_time(); e->pid = (uint32_t)proc_selfpid(); e->a = a; e->b = b;
++    e->mhz = (uint16_t)nmx_tr_mhz; e->wb = (uint8_t)nmx_tr_wb; e->rsv = 0;
++    __atomic_store_n(&e->type, type, __ATOMIC_RELEASE);
++}
++/* 1.0.38: the panel's (pipe 0) last hardware vblank, for the VBL timer's phase (nmx_fb.cpp vblFire) */
++extern "C" { volatile uint64_t nmx_hw_vbl_t = 0, nmx_hw_vbl_n = 0; }
++extern "C" void nmx_tr_vbl(unsigned int pipe)   /* drm_vblank.c drm_handle_vblank */
++{
++    if (pipe == 0) { nmx_hw_vbl_t = mach_absolute_time(); nmx_hw_vbl_n++; }
++    nmx_tr(5, 0, pipe);
++}
++extern "C" void nmx_tr_flip(unsigned int pipe)   /* drm_vblank.c send_vblank_event, under dev->event_lock */
++{
++    nmx_tr(6, 0, pipe);
++    if (pipe != 0 || !nmx_tr_on) return;
++    static uint64_t last; static uint32_t gaps[16]; static unsigned gi;
++    const uint64_t now = mach_absolute_time(), g = last ? now - last : 0;
++    last = now;
++    if (!g) return;
++    const uint32_t gus = g > 4000000000000ull ? 0xffffffffu : (uint32_t)(g / 1000);
++    if (gus > 40000 && gus < 1000000 && gi >= 16) {
++        uint32_t s[16];
++        for (unsigned k = 0; k < 16; k++) s[k] = gaps[k];
++        for (unsigned k = 1; k < 16; k++) { const uint32_t x = s[k]; unsigned j = k; while (j > 0 && s[j - 1] > x) { s[j] = s[j - 1]; j--; } s[j] = x; }
++        const uint32_t med = (s[7] + s[8]) / 2;
++        if (med >= 14000 && med <= 36000) {
++            const uint64_t d = gNmxTrDrops;
++            NmxTrSlot *sl = &gNmxTrSlot[d % NMX_TR_SLOTS];
++            const uint64_t end = gNmxTrIdx, n = end < NMX_TR_SEV ? end : NMX_TR_SEV;
++            sl->seq = 0;
++            for (uint64_t k = 0; k < n; k++) sl->ev[k] = gNmxTr[(end - n + k) & (NMX_TR_N - 1)];
++            sl->t = now; sl->gap = g; sl->idx = end; sl->n = (uint32_t)n; sl->seq = (uint32_t)(d + 1);
++            gNmxTrDrops = d + 1;
++            nmx_tr(12, g, (uint32_t)(d % NMX_TR_SLOTS));
++        }
++    }
++    gaps[gi % 16] = gus; gi++;
++}
++/* which 0: header + ring, 1: header + drop slots, 2: on, 3: off. *len in: buffer size; out: bytes (or needed) */
++extern "C" int nmx_tr_read(int which, void *buf, uint64_t *len)
++{
++    if (which == 2 || which == 3) { nmx_tr_on = which == 2; return kIOReturnSuccess; }
++    if (len == nullptr || (which != 0 && which != 1)) return kIOReturnBadArgument;
++    NmxTrHdr h;
++    h.magic = 0x544d584eu; h.version = 1; h.n = NMX_TR_N; h.slots = NMX_TR_SLOTS; h.sev = NMX_TR_SEV; h.on = (uint32_t)nmx_tr_on;
++    h.idx = gNmxTrIdx; h.drops = gNmxTrDrops; h.now = mach_absolute_time();
++    const uint64_t body = which == 0 ? sizeof gNmxTr : sizeof gNmxTrSlot;
++    if (buf == nullptr || *len < sizeof h + body) { *len = sizeof h + body; return kIOReturnNoSpace; }
++    memcpy(buf, &h, sizeof h);
++    memcpy((char *)buf + sizeof h, which == 0 ? (const void *)gNmxTr : (const void *)gNmxTrSlot, body);
++    *len = sizeof h + body;
++    return kIOReturnSuccess;
++}
+ static IOService *gNmxGpuSvc;    /* 1.0.35: where waitboost publishes its counters */
+ extern "C" void nmx_xnu_publish_u64(const char *key, uint64_t v)
+ {
+--- a/xkpi/xnu/nmx_fb.cpp
++++ b/xkpi/xnu/nmx_fb.cpp
+@@ -109,6 +109,8 @@
+  */
+ extern "C" int nmx_fb_gpusample(void *dev, uint32_t *act, uint32_t *cst, uint32_t *rc6);
+ extern "C" void nmx_fb_async_stats(uint64_t o[10]);
++extern "C" { extern volatile uint64_t nmx_hw_vbl_t; int nmx_xnu_nvram_int(const char *key); }   /* 1.0.38 */
++extern "C" { extern volatile uint32_t nmx_tr_mhz; void nmx_tr(unsigned int, unsigned long long, unsigned int); int nmx_tr_read(int, void *, uint64_t *); }   /* 1.0.37 */
+ extern "C" int nmx_fb_async_set(int v);
+ struct NmxGfxStats { uint32_t version; int32_t setAsync; int32_t setSampleMs; uint32_t n; uint64_t v[40]; };
+ #define NMX_GFXSTATS_VERSION 1u
+@@ -132,7 +134,7 @@
+     uint32_t act = 0, cst = 0, rc6 = 0;
+     const uint64_t now = mach_absolute_time();          /* x86: the timebase is ns */
+     if (nmx_fb_gpusample(gNmxGs.dev, &act, &cst, &rc6) == 0) {
+-        gNmxGs.samples++; gNmxGs.lastAct = act; gNmxGs.lastCst = cst;
++        gNmxGs.samples++; gNmxGs.lastAct = act; gNmxGs.lastCst = cst; nmx_tr_mhz = act;
+         if (!gNmxGs.have) {
+             gNmxGs.have = true; gNmxGs.tStart = now; gNmxGs.rc6Start = rc6;
+             gNmxGs.n = gNmxGs.busy = gNmxGs.c6 = gNmxGs.actMax = 0; gNmxGs.actMinBusy = ~0u; gNmxGs.actSum = gNmxGs.actSumAll = 0;
+@@ -901,15 +903,43 @@
+         thread_call_enter_delayed(me->fPmHoldCall, d);
+     }
+ 
++    /*
++     * 1.0.38 vbl-lock: on the panel (the accelerator's head) each tick is put on the grid of the hardware vblank
++     * (drm_handle_vblank, pipe 0: nmx_hw_vbl_t) plus meowxe3-vbl-phase-us, instead of free-running from boot. The
++     * free timer's phase against the real vblank was arbitrary and drifted, so WindowServer composited at a random point
++     * of the scan-out and a frame that would have made the next vblank waited one more (24/30 fps video: 33/42/50 ms
++     * instead of an even cadence). The hardware vblank interrupt is on while frames flip; when it is off (idle) the
++     * last one keeps the grid. Off: NVRAM meowxe3-vbl-lock=2 (re-read about once a second). Trace type 13 per tick.
++     */
+     static void vblFire(thread_call_param_t p0, thread_call_param_t) {
+         NMXGPUFB *me = (NMXGPUFB *)p0;
+         if (me->fStopping) return;
++        const bool panel = (me->fFlags & kFbAccelHead) != 0;
++        if (panel) nmx_tr(13, nmx_hw_vbl_t, 0);
+         if (me->fVbl.proc) me->fVbl.proc(me->fVbl.target, me->fVbl.ref);
+         uint64_t period;
+         nanoseconds_to_absolutetime(me->fFrameNs, &period);
+         uint64_t now = mach_absolute_time();
+-        me->fVblNext = (me->fVblNext && me->fVblNext + period > now) ? me->fVblNext + period : now + period;
+-        thread_call_enter_delayed(me->fVblTimer, me->fVblNext);
++        uint64_t next = (me->fVblNext && me->fVblNext + period > now) ? me->fVblNext + period : now + period;
++        if (panel) {
++            static uint64_t cfgAt; static int lockOn = 1; static uint64_t phase = 0;
++            if (now - cfgAt > 1000000000ull) {
++                cfgAt = now;
++                lockOn = nmx_xnu_nvram_int("meowxe3-vbl-lock") != 2;
++                const int ph = nmx_xnu_nvram_int("meowxe3-vbl-phase-us");
++                phase = ph > 0 && ph < 100000 ? (uint64_t)ph * 1000ull : 0;
++            }
++            const uint64_t hw = nmx_hw_vbl_t;
++            if (lockOn && hw && period && now > hw && now - hw < 2000000000ull) {
++                const uint64_t ph = phase % period;
++                uint64_t k = (next - hw + period / 2) / period;
++                uint64_t g = hw + k * period + ph;
++                while (g <= now + period / 4) g += period;
++                next = g;
++            }
++        }
++        me->fVblNext = next;
++        thread_call_enter_delayed(me->fVblTimer, next);
+     }
+ 
+ public:
+@@ -1193,6 +1223,13 @@
+     IOReturn callPlatformFunction(const OSSymbol *fn, bool wait, void *p1, void *p2, void *p3, void *p4) override {
+         if (!(fFlags & kFbAccelHead) || fn == nullptr)
+             return IOFramebuffer::callPlatformFunction(fn, wait, p1, p2, p3, p4);
++        if (fn->isEqualTo("nmxTraceFn")) {                  /* 1.0.37 drop tracer: NMXAccel records through nmx_tr */
++            if (!p1) return kIOReturnBadArgument;
++            *(void **)p1 = (void *)&nmx_tr;
++            return kIOReturnSuccess;
++        }
++        if (fn->isEqualTo("nmxTraceRead"))
++            return (IOReturn)nmx_tr_read((int)(uintptr_t)p1, p2, (uint64_t *)p3);
+         if (fn->isEqualTo("nmxGfxStats"))                   /* 1.0.28: gfx-async switch + counters, gfx-freq sampler */
+             return nmxGfxStats((NmxGfxStats *)p1);
+         if (fn->isEqualTo("nmxDisplayReady")) {             /* NMXAccel armed this head (its phase 1) */
+--- a/kpi/drm-kmod/drivers/gpu/drm/drm_vblank.c
++++ b/kpi/drm-kmod/drivers/gpu/drm/drm_vblank.c
+@@ -38,6 +38,9 @@
+ #include <drm/drm_vblank.h>
+ 
+ #include "drm_internal.h"
++extern void nmx_tr(unsigned int, unsigned long long, unsigned int);   /* MeowXE3 1.0.37 drop tracer (xnu/nmx_kext.cpp) */
++extern void nmx_tr_flip(unsigned int);
++extern void nmx_tr_vbl(unsigned int);
+ #ifdef __linux__
+ #include "drm_trace.h"
+ #else
+@@ -1038,6 +1041,8 @@
+ {
+ 	struct timespec64 tv;
+ 
++	nmx_tr_flip(e->pipe);
++
+ 	switch (e->event.base.type) {
+ 	case DRM_EVENT_VBLANK:
+ 	case DRM_EVENT_FLIP_COMPLETE:
+@@ -1962,6 +1967,7 @@
+ 
+ 	spin_unlock(&dev->vblank_time_lock);
+ 
++	nmx_tr_vbl(pipe);
+ 	wake_up(&vblank->queue);
+ 
+ 	/* With instant-off, we defer disabling the interrupt until after
+--- a/kpi/drm-kmod/drivers/dma-buf/dma-fence.c
++++ b/kpi/drm-kmod/drivers/dma-buf/dma-fence.c
+@@ -26,6 +26,7 @@
+ 
+ #include <linux/dma-fence.h>
+ #include <linux/seq_file.h>
++void nmx_tr_fence(struct dma_fence *f);   /* MeowXE3 1.0.37 (scheduler/sched_fence.c) */
+ 
+ MALLOC_DECLARE(M_DMABUF);
+ 
+@@ -115,6 +116,7 @@
+ 
+ 	fence->timestamp = timestamp;
+ 	set_bit(DMA_FENCE_FLAG_TIMESTAMP_BIT, &fence->flags);
++	nmx_tr_fence(fence);
+ 
+ 	list_for_each_entry_safe(cur, tmp, &cb_list, node) {
+ 		INIT_LIST_HEAD(&cur->node);
+--- a/kpi/drm-kmod/drivers/gpu/drm/scheduler/sched_fence.c
++++ b/kpi/drm-kmod/drivers/gpu/drm/scheduler/sched_fence.c
+@@ -231,6 +231,13 @@
+ 		       &fence->lock, entity->fence_context + 1, seq);
+ }
+ 
++extern void nmx_tr(unsigned int, unsigned long long, unsigned int);   /* MeowXE3 1.0.37 drop tracer (xnu/nmx_kext.cpp) */
++void nmx_tr_fence(struct dma_fence *f)
++{
++	if (f->ops == &drm_sched_fence_ops_finished)
++		nmx_tr(2, ((unsigned long long)f->context << 32) | (unsigned int)f->seqno, 0);
++}
++
+ module_init(drm_sched_fence_slab_init);
+ module_exit(drm_sched_fence_slab_fini);
+ 
+--- a/kpi/drm-kmod/drivers/gpu/drm/scheduler/sched_entity.c
++++ b/kpi/drm-kmod/drivers/gpu/drm/scheduler/sched_entity.c
+@@ -611,6 +611,7 @@
+  * under common lock for the struct drm_sched_entity that was set up for
+  * @sched_job in drm_sched_job_init().
+  */
++extern void nmx_tr(unsigned int, unsigned long long, unsigned int);   /* MeowXE3 1.0.37 drop tracer (xnu/nmx_kext.cpp) */
+ void drm_sched_entity_push_job(struct drm_sched_job *sched_job)
+ {
+ 	struct drm_sched_entity *entity = sched_job->entity;
+@@ -627,6 +628,7 @@
+ 	 * Make sure to set the submit_ts first, to avoid a race.
+ 	 */
+ 	sched_job->submit_ts = submit_ts = ktime_get();
++	nmx_tr(1, ((unsigned long long)sched_job->s_fence->finished.context << 32) | (unsigned int)sched_job->s_fence->finished.seqno, 0);
+ 	first = spsc_queue_push(&entity->job_queue, &sched_job->queue_node);
+ 
+ 	/* first job wakes up scheduler */
+--- a/kpi/drm-kmod/drivers/gpu/drm/drm_syncobj.c
++++ b/kpi/drm-kmod/drivers/gpu/drm/drm_syncobj.c
+@@ -217,7 +217,10 @@
+ 	struct dma_fence *fence;
+ 	struct dma_fence_cb fence_cb;
+ 	u64    point;
++	u64    nmx_wk;   /* MeowXE3 1.0.37: when the fence callback woke the waiter */
+ };
++extern void nmx_tr(unsigned int, unsigned long long, unsigned int);   /* MeowXE3 1.0.37 drop tracer (xnu/nmx_kext.cpp) */
++extern unsigned long long nmx_tr_now(void);
+ 
+ static void syncobj_wait_syncobj_func(struct drm_syncobj *syncobj,
+ 				      struct syncobj_wait_entry *wait);
+@@ -1018,6 +1021,7 @@
+ 	struct syncobj_wait_entry *wait =
+ 		container_of(cb, struct syncobj_wait_entry, fence_cb);
+ 
++	wait->nmx_wk = nmx_tr_now();
+ 	wake_up_process(wait->task);
+ }
+ 
+@@ -1059,6 +1063,7 @@
+ 	uint64_t *points;
+ 	uint32_t signaled_count, i;
+ 	int nmx_wb = 0;
++	unsigned long long nmx_tw = 0;
+ 
+ 	if (flags & (DRM_SYNCOBJ_WAIT_FLAGS_WAIT_FOR_SUBMIT |
+ 		     DRM_SYNCOBJ_WAIT_FLAGS_WAIT_AVAILABLE)) {
+@@ -1147,12 +1152,14 @@
+ 		}
+ 	}
+ 
+-	if (timeout != 0 && nmx_waitboost_get_hook != NULL &&
+-	    !(flags & DRM_SYNCOBJ_WAIT_FLAGS_WAIT_AVAILABLE)) {
++	if (timeout != 0 && !(flags & DRM_SYNCOBJ_WAIT_FLAGS_WAIT_AVAILABLE)) {
+ 		for (i = 0; i < count; ++i) {
+ 			fence = entries[i].fence;
+ 			if (fence && !dma_fence_is_signaled(fence)) {
+-				nmx_wb = nmx_waitboost_get_hook();
++				nmx_tw = nmx_tr_now();
++				nmx_tr(3, ((unsigned long long)fence->context << 32) | (unsigned int)fence->seqno, count);
++				if (nmx_waitboost_get_hook != NULL)
++					nmx_wb = nmx_waitboost_get_hook();
+ 				break;
+ 			}
+ 		}
+@@ -1202,6 +1209,13 @@
+ 
+ done_waiting:
+ 	__set_current_state(TASK_RUNNING);
++	if (nmx_tw) {
++		unsigned long long wk = 0, now = nmx_tr_now();
++		for (i = 0; i < count; ++i)
++			if (entries[i].nmx_wk && (!wk || entries[i].nmx_wk < wk))
++				wk = entries[i].nmx_wk;
++		nmx_tr(4, wk && now > wk ? now - wk : 0, (unsigned int)((now - nmx_tw) / 1000));
++	}
+ 	if (nmx_wb && nmx_waitboost_put_hook != NULL)
+ 		nmx_waitboost_put_hook();
+ 
+--- a/xkpi/override/src/nmx_fb_bridge.c
++++ b/xkpi/override/src/nmx_fb_bridge.c
+@@ -1693,6 +1693,7 @@
+  * debug.nmxfb_async_flip, default 0). An error falls back to the blocking commit for that frame; 3 in a row turn it off.
+  */
+ int nmx_fb_async_flip;
++extern void nmx_tr(unsigned int, unsigned long long, unsigned int);   /* MeowXE3 1.0.37 drop tracer (xnu/nmx_kext.cpp) */
+ static uint64_t g_af_flips, g_af_fallbacks, g_af_waits, g_af_wait_ns, g_af_submit_ns, g_af_timeouts, g_af_wait_max, g_af_offs;
+ static int g_af_last_err, g_af_err_run;
+ 
+@@ -1727,6 +1728,7 @@
+     uint64_t t0 = (uint64_t)ktime_get_ns(), t1, dt;
+     int ret;
+ 
++    nmx_tr(7, 0, 0);
+     /* one flip in flight: the previous commit on this CRTC must have latched (a nonblocking commit is -EBUSY otherwise) */
+     spin_lock(&crtc->commit_lock);
+     pc = list_first_entry_or_null(&crtc->commit_list, struct drm_crtc_commit, commit_entry);
+@@ -1791,6 +1793,7 @@
+     drm_modeset_drop_locks(&ctx);
+     drm_modeset_acquire_fini(&ctx);
+     g_af_submit_ns += (uint64_t)ktime_get_ns() - t1;
++    nmx_tr(8, dt, (unsigned int)(((uint64_t)ktime_get_ns() - t1) / 1000) | (ret ? 0x80000000u : 0));
+     return ret;
+ }
+ 
+--- a/xkpi/override/xe/nmx_xe_module.c
++++ b/xkpi/override/xe/nmx_xe_module.c
+@@ -141,6 +141,8 @@
+     nmx_xnu_publish_u64("MeowXE3GPUMaxMHz", nmx_ag_cur_max);
+     nmx_xnu_publish_u64("MeowXE3AGPMTestCeil", nmx_ag_testceil);
+ }
++extern void nmx_tr(unsigned int, unsigned long long, unsigned int);   /* MeowXE3 1.0.37 drop tracer (xnu/nmx_kext.cpp) */
++extern volatile uint32_t nmx_tr_wb;
+ static void nmx_wb_fn(struct work_struct *w)
+ {
+     struct xe_guc_pc *pc = nmx_wb_pc;
+@@ -176,6 +178,7 @@
+     const uint32_t tmin = want ? cl : floor, tmax = cl;
+     int err = 0;
+     if (tmin != nmx_ag_cur_min || tmax != nmx_ag_cur_max) {
++        nmx_tr(9, tmin, tmax);   /* 1.0.37 */
+         xe_pm_runtime_get(nmx_wb_xe);
+         if (tmax != nmx_ag_cur_max && tmax < nmx_ag_cur_min) {
+             err = xe_guc_pc_set_min_freq(pc, tmin);
+@@ -201,6 +204,7 @@
+     }
+     if (!err && want != nmx_wb_boosted) {
+         nmx_wb_boosted = want;
++        nmx_tr_wb = (uint32_t)want; nmx_tr(10, tmin, (unsigned int)want);   /* 1.0.37 */
+         nmx_ag_dirty = 1;
+         if (want) {
+             nmx_wb_boosts++; nmx_wb_t0 = now;
+@@ -223,6 +227,7 @@
+ extern int (*nmx_agpm_attr_hook)(uint32_t, uint64_t, int, uint64_t *);   /* xnu/nmx_fb.cpp */
+ static int nmx_agpm_attr(uint32_t a, uint64_t v, int set, uint64_t *out)
+ {
++    if (set) nmx_tr(11, a, (unsigned int)v);   /* 1.0.37 */
+     switch (a) {
+     case NMX_FCC(' ','p','e','n'): case NMX_FCC(' ','p','c','p'): case NMX_FCC(' ','g','3','c'):
+     case NMX_FCC(' ','g','c','f'): case NMX_FCC(' ','g','2','f'): case NMX_FCC(' ','g','3','f'):
